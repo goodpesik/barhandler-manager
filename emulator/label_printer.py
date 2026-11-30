@@ -47,7 +47,7 @@ API_KEY = "bf11b47b-e139-4f03-8e02-9c2e692f91b8"  # manager DEFAULT_API_KEY
 _PAGE = """<!doctype html>
 <html lang="uk"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>BarHandler — емулятор лейбл-принтера</title>
+<title>__TITLE__</title>
 <style>
   :root { color-scheme: dark; }
   body { margin:0; background:#15171c; color:#c9d1d9;
@@ -65,20 +65,38 @@ _PAGE = """<!doctype html>
   .meta { color:#6e7681; font-size:12px; text-align:center; margin-top:6px; }
   #empty { color:#6e7681; text-align:center; padding:60px 20px; width:100%; }
   .pill { background:#2b2f3a; border-radius:10px; padding:2px 9px; color:#adbac7; }
+  .pill.paused { background:#5a1d1d; color:#ffb4b4; }
+  #feed { display:none; background:#f0b429; color:#15171c; border:0; border-radius:6px;
+          padding:4px 12px; font-weight:600; cursor:pointer; }
 </style></head>
 <body>
 <header>
-  🏷️ <b>BarHandler label emulator</b>
+  🏷️ <b>__HEADER__</b>
   <span class="pill" id="size">—</span>
+  <span class="pill" id="device" style="display:none"></span>
+  <button id="feed" onclick="feed()">Feed — продовжити друк</button>
   <span id="count">очікую друк…</span>
 </header>
 <div id="roll"><div id="empty">Ще нічого не надруковано.<br>
 Надішліть етикетку на принтер — вона з'явиться тут.</div></div>
 <script>
 let known = new Set();
+async function feed() {
+  try { await fetch('feed', { method: 'POST' }); } catch (e) { /* restarting */ }
+  tick();
+}
+function showDevice(d) {
+  const pill = document.getElementById('device');
+  if (!d) { pill.style.display = 'none'; return; }
+  pill.style.display = '';
+  pill.className = d.paused ? 'pill paused' : 'pill';
+  pill.textContent = d.paused ? ('Пауза: ' + d.pause_reason) : 'Готовий до друку';
+  document.getElementById('feed').style.display = d.paused ? '' : 'none';
+}
 async function tick() {
   try {
     const r = await fetch('state'); const s = await r.json();
+    showDevice(s.device);
     document.getElementById('count').textContent =
       s.labels.length ? (s.labels.length + ' етикет(ок)') : 'очікую друк…';
     if (s.labels[0]) document.getElementById('size').textContent =
@@ -106,7 +124,17 @@ setInterval(tick, 1000); tick();
 </body></html>"""
 
 
-def _make_handler(state: PrinterState):
+DEFAULT_TITLE = "BarHandler — емулятор лейбл-принтера"
+DEFAULT_HEADER = "BarHandler label emulator"
+
+
+def _make_handler(state: PrinterState, device=None, *,
+                  title: str = DEFAULT_TITLE, header: str = DEFAULT_HEADER):
+    """`device` — optional printer-side state with `snapshot()` (shown on the
+    page) and `resume(source)` (the page's Feed button), e.g. the Zebra
+    emulator's pause flag. The TSPL printer has none."""
+    page = _PAGE.replace("__TITLE__", title).replace("__HEADER__", header).encode("utf-8")
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):       # silence default access logging
             pass
@@ -122,16 +150,19 @@ def _make_handler(state: PrinterState):
         def do_GET(self):                    # noqa: N802 — stdlib signature
             path = self.path.split("?", 1)[0]
             if path == "/":
-                self._send(200, _PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                self._send(200, page, "text/html; charset=utf-8")
             elif path == "/state":
                 labels: list[Receipt] = state.snapshot()
-                body = json.dumps({
+                payload = {
                     "labels": [
                         {"id": r.id, "width": r.width, "height": r.height,
                          "paper_mm": r.paper_mm, "ts": r.ts}
                         for r in labels
                     ],
-                }).encode("utf-8")
+                }
+                if device is not None:
+                    payload["device"] = device.snapshot()
+                body = json.dumps(payload).encode("utf-8")
                 self._send(200, body, "application/json")
             elif path.startswith("/label/") and path.endswith(".png"):
                 try:
@@ -147,16 +178,26 @@ def _make_handler(state: PrinterState):
             else:
                 self._send(404, b"not found", "text/plain")
 
+        def do_POST(self):                   # noqa: N802 — stdlib signature
+            if self.path.split("?", 1)[0] == "/feed" and device is not None:
+                device.resume("Feed button in the viewer")
+                self._send(200, b"{}", "application/json")
+            else:
+                self._send(404, b"not found", "text/plain")
+
     return Handler
 
 
-def start_web_thread(host: str, port: int, state: PrinterState) -> ThreadingHTTPServer:
+def start_web_thread(host: str, port: int, state: PrinterState, device=None, *,
+                     title: str = DEFAULT_TITLE,
+                     header: str = DEFAULT_HEADER) -> ThreadingHTTPServer:
     # Viewer gets the same next-free-port fallback as the RAW sink, so a
     # second emulator on the same host doesn't die on the viewer bind (8090).
     last_exc = None
     for candidate in range(port, port + 21):
         try:
-            server = ThreadingHTTPServer((host, candidate), _make_handler(state))
+            server = ThreadingHTTPServer(
+                (host, candidate), _make_handler(state, device, title=title, header=header))
             break
         except OSError as exc:
             last_exc = exc
@@ -181,6 +222,7 @@ def _network_id(host: str, port: int) -> str:
 def _self_register(
     path: Path, host: str, port: int,
     label_width: int, label_height: int, gap: float,
+    *, protocol: str = "tspl", name: str = "Label Emulator",
 ) -> str:
     pid = _network_id(host, port)
     data = {"printers": []}
@@ -192,12 +234,12 @@ def _self_register(
     entry = {
         "descriptor": {
             "id": pid, "transport": "network",
-            "label": f"Label Emulator {host}:{port}",
+            "label": f"{name} {host}:{port}",
             "network": {"host": host, "port": port},
         },
         "kind": "label", "nickname": "Емулятор-етикетки",
         "paper_width": label_width, "render_mode": "bitmap",
-        "code_page": None, "drawer_pin": None, "protocol": "tspl",
+        "code_page": None, "drawer_pin": None, "protocol": protocol,
         "label_height": label_height, "label_gap": gap,
     }
     others = [p for p in data.get("printers", [])

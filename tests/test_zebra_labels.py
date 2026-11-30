@@ -11,7 +11,7 @@ import asyncio
 import pytest
 from PIL import Image
 
-from emulator.zebra_printer import PrinterState, host_identification, host_status
+from emulator.zebra_printer import ZebraState, host_identification, host_status
 from src.devices import zebra
 from src.devices.printer import PrinterDevice, PrinterUnavailable
 from src.devices.printer_models import protocol_for_model
@@ -210,7 +210,7 @@ def test_host_status_flags_map_to_refusal_codes(flags, code):
 
 
 def test_the_emulators_host_status_is_read():
-    state = PrinterState()
+    state = ZebraState()
     state.paused = True
     assert zebra.parse_host_status(host_status(state)).paused is True
 
@@ -592,30 +592,45 @@ def test_a_label_job_prints_its_own_size_and_falls_back_to_the_sample():
     assert label_size_mm(40, None) == SAMPLE_LABEL_SIZE_MM
 
 
+def _viewer_state(web) -> dict:
+    import json
+    import urllib.request
+
+    with urllib.request.urlopen(f"http://127.0.0.1:{web.server_port}/state", timeout=5) as r:
+        return json.loads(r.read())
+
+
+def _start_zebra_emulator():
+    from emulator.escpos_printer import PrinterState as LabelStore
+    from emulator.label_printer import start_web_thread
+    from emulator.zebra_printer import start_server_thread
+
+    store, zebra_state = LabelStore(), ZebraState()
+    raw_port = start_server_thread("127.0.0.1", 0, store, zebra_state)
+    web = start_web_thread("127.0.0.1", 0, store, zebra_state)
+    return raw_port, web, zebra_state
+
+
 def test_a_label_printer_prints_the_templates_size_on_the_emulator(
     client, auth_headers, monkeypatch,
 ):
-    """End to end over a socket: the Zebra emulator renders what the manager
-    sends. A paper width stored at registration (80) must not leak into a
-    label job; every job prints its template's size, the head still clamps."""
+    """End to end over a socket: Device Handler prints to the Zebra emulator
+    and every label shows up on the emulator's web page. A paper width stored
+    at registration (80) must not leak into a label job; every job prints its
+    template's size, the head still clamps."""
     import base64
     import io
-    import threading
     import time
+    import urllib.request
 
-    from emulator.zebra_printer import make_server
+    from src.devices import scan
+    from src.models.printer import NetworkAddress, PrinterDescriptor, PrinterTransport
 
-    printed: list[tuple[int, int]] = []
-    server = make_server("127.0.0.1", 0, PrinterState(),
-                         lambda img, _lang, _copies: printed.append(img.size))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    raw_port, web, _ = _start_zebra_emulator()
     try:
-        from src.devices import scan
-        from src.models.printer import NetworkAddress, PrinterDescriptor, PrinterTransport
-
         desc = PrinterDescriptor(
             id="net-zebra-emu", transport=PrinterTransport.network, label="ZBR3954282",
-            network=NetworkAddress(host="127.0.0.1", port=server.server_address[1]),
+            network=NetworkAddress(host="127.0.0.1", port=raw_port),
         )
         monkeypatch.setattr(scan, "discover_usb", lambda **_: [])
         monkeypatch.setattr(scan, "discover_network", lambda: [desc])
@@ -642,14 +657,46 @@ def test_a_label_printer_prints_the_templates_size_on_the_emulator(
         # A job without a size (a manual curl) gets the sample, not the 80.
         _job(58, 40, send_size=False)
         deadline = time.monotonic() + 10
-        while len(printed) < 4 and time.monotonic() < deadline:
+        while len(_viewer_state(web)["labels"]) < 4 and time.monotonic() < deadline:
             time.sleep(0.05)
+        labels = _viewer_state(web)["labels"]
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{web.server_port}/label/{labels[0]['id']}.png", timeout=5,
+        ) as r:
+            png = r.read()
     finally:
-        server.shutdown()
-        server.server_close()
+        web.shutdown()
+        web.server_close()
     # 203 dpi: 40x25 mm -> 320x200 dots; 58 mm roll -> 384 printable dots
     # by 40 mm; a 100 mm label is clamped to the LP 2824 Plus head (448).
-    assert printed == [(320, 200), (384, 320), (448, 400), (384, 320)]
+    # The page lists the newest first.
+    sizes = [(rec["width"], rec["height"]) for rec in reversed(labels)]
+    assert sizes == [(320, 200), (384, 320), (448, 400), (384, 320)]
+    assert Image.open(io.BytesIO(png)).size == (384, 320)
+
+
+def test_a_tspl_job_pauses_the_zebra_and_the_pages_feed_resumes_it():
+    import socket
+    import time
+    import urllib.request
+
+    raw_port, web, zebra_state = _start_zebra_emulator()
+    try:
+        with socket.create_connection(("127.0.0.1", raw_port), timeout=5) as sock:
+            sock.sendall(b"SIZE 40 mm, 25 mm\r\nCLS\r\nPRINT 1\r\n")
+        deadline = time.monotonic() + 5
+        while not _viewer_state(web)["device"]["paused"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        paused = _viewer_state(web)
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{web.server_port}/feed", method="POST"), timeout=5).read()
+        resumed = _viewer_state(web)
+    finally:
+        web.shutdown()
+        web.server_close()
+    assert paused["device"]["paused"] and "TSPL" in paused["device"]["pause_reason"]
+    assert paused["labels"] == []
+    assert resumed["device"]["paused"] is False and not zebra_state.paused
 
 
 def test_the_test_print_of_a_label_printer_uses_the_sample_size(
