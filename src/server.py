@@ -462,13 +462,13 @@ def create_app(config: dict) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def body_refused(request: Request, exc: RequestValidationError) -> JSONResponse:
-        # A refused request body says why in the log. Field locations and
-        # reasons only: the values may be operator text.
-        reasons = "; ".join(
-            f"{'.'.join(str(part) for part in err.get('loc', ()))}: {err.get('msg')}"
-            for err in exc.errors()
+        # Runs before the API key is checked, so it logs nothing the caller
+        # wrote: the route's path template (no ids, no query) and how many
+        # errors the body had. The 422 answer itself names the fields.
+        route = getattr(request.scope.get("route"), "path", None) or "unmatched route"
+        logger.warning(
+            "request refused %s %s: %d invalid field(s)", request.method, route, len(exc.errors()),
         )
-        logger.warning("request refused %s %s: %s", request.method, request.url.path, reasons)
         return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(DeviceListNotStored)

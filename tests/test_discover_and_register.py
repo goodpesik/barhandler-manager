@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from src.constants import DEFAULT_API_KEY
 from src.models.printer import (
     PrinterDescriptor,
+    PrinterRegistration,
     PrinterTransport,
     UsbAddress,
     make_id,
@@ -296,19 +298,65 @@ def test_a_settings_change_takes_the_paper_the_role_prints_on(
         assert listed == before
 
 
-def test_a_registration_with_a_label_printers_width_is_a_patch_away_from_a_receipt(
+def test_a_registration_with_a_label_printers_width_is_stored_on_the_paper_rule(
     client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A receipt printer stored with a label width (the apps' role change
-    re-registers with the width it had) can still be renamed."""
+    """Released apps change a role by registering again with the width the
+    printer had as a label printer: the registration still succeeds, stores
+    the nearest supported roll, and a later role change is not refused for a
+    width nobody touched."""
     pid = fake_usb_printer.id
-    _registered(client_with_usb, auth_headers, pid, kind="receipt", paper_width=40)
+    with caplog.at_level(logging.WARNING):
+        printer = _registered(client_with_usb, auth_headers, pid, kind="receipt", paper_width=43)
 
-    renamed = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"nickname": "Till"})
+    to_kitchen = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"kind": "kitchen"})
     resized = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"paper_width": 40})
 
-    assert renamed.status_code == 200, renamed.text
+    assert printer["paper_width"] == 58
+    assert any("stored as 58 mm" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    assert to_kitchen.status_code == 200, to_kitchen.text
     assert resized.status_code == 422
+
+
+def test_a_receipt_printer_speaking_a_label_language_keeps_its_label_width(
+    client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
+) -> None:
+    """A receipt job on a TSPL printer prints a label paper_width wide, so the
+    rule takes a label width there and refuses it once the language is ESC/POS."""
+    pid = fake_usb_printer.id
+    printer = _registered(client_with_usb, auth_headers, pid, kind="receipt", protocol="tspl", paper_width=40)
+
+    to_kitchen = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"kind": "kitchen"})
+    to_escpos = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"protocol": "escpos"})
+
+    assert printer["paper_width"] == 40
+    assert to_kitchen.status_code == 200, to_kitchen.text
+    assert to_escpos.status_code == 422
+
+
+def test_a_width_stored_before_the_rule_moves_to_the_nearest_roll_on_a_change(tmp_path: Path) -> None:
+    from src.devices.registry import PrinterRegistry
+    from src.models.printer import PrinterSettingsChange
+
+    registry = PrinterRegistry(tmp_path / "printers.json")
+    desc = PrinterDescriptor(id="r1", transport=PrinterTransport.network, label="Network printer 10.0.0.9")
+    registry._commit({"r1": PrinterRegistration(descriptor=desc, kind="receipt", paper_width=75)})
+
+    reg, changed = registry.change_settings("r1", PrinterSettingsChange(kind="kitchen"))
+
+    assert (reg.kind, reg.paper_width) == ("kitchen", 80)
+    assert changed["paper_width"] == (75, 80)
+
+
+def test_a_registration_takes_the_values_released_versions_sent(
+    client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
+) -> None:
+    printer = _registered(client_with_usb, auth_headers, fake_usb_printer.id, kind="label",
+                          paper_width=40, label_height=30, label_gap=25,
+                          drawer_pin=2, render_mode="text")
+
+    assert (printer["drawer_pin"], printer["render_mode"], printer["label_gap"]) == (2, "text", 25)
 
 
 def test_the_language_is_kept_chosen_or_detected_again(
@@ -324,7 +372,7 @@ def test_the_language_is_kept_chosen_or_detected_again(
         p = response.json()["printer"]
         return p["protocol"], p["protocol_source"]
 
-    # A detected language follows the role, as a registration would.
+    # A language guessed from the role follows the role, as a registration would.
     assert patch({"kind": "label", "paper_width": 40, "label_height": 30}) == ("tspl", "label-kind")
     # The operator's choice sticks across a role change ...
     assert patch({"protocol": "escpos"}) == ("escpos", "operator")
@@ -358,6 +406,25 @@ def test_a_zebra_keeps_its_reported_head_when_its_language_is_named(
     assert set(changed) == {"protocol_source", "label_gap"}
 
 
+def test_a_role_change_keeps_a_language_the_printer_reported(tmp_path: Path) -> None:
+    from src.devices.registry import PrinterRegistry
+    from src.devices.zebra import ProbeAnswer
+    from src.models.printer import PrinterSettingsChange, RegistrationRequest
+
+    registry = PrinterRegistry(tmp_path / "printers.json")
+    registry._last_discovery = {"z1": PrinterDescriptor(
+        id="z1", transport=PrinterTransport.network, label="Zebra ZD421",
+    )}
+    registry.register(
+        RegistrationRequest(id="z1", kind="label", paper_width=58, label_height=40),
+        probe=ProbeAnswer(language="zpl", model="ZD421", dots_per_mm=12),
+    )
+
+    reg, _ = registry.change_settings("z1", PrinterSettingsChange(kind="kitchen"))
+
+    assert (reg.protocol, reg.protocol_source, reg.head_dots_per_mm) == ("zpl", "printer-reply", 12)
+
+
 def test_a_settings_change_for_an_unknown_printer_or_without_the_key_is_refused(
     client_with_usb: TestClient, auth_headers: dict,
 ) -> None:
@@ -368,13 +435,48 @@ def test_a_settings_change_for_an_unknown_printer_or_without_the_key_is_refused(
     assert keyless.status_code == 401
 
 
-def test_a_fiscal_printer_keeps_its_role(client: TestClient, auth_headers: dict) -> None:
+@pytest.mark.parametrize("change, status", [
+    ({"kind": "receipt"}, 409),
+    ({"protocol": "tspl"}, 409),
+    ({"paper_width": 58}, 409),
+    ({"render_mode": "native"}, 409),
+    ({"drawer_pin": 1}, 409),
+    ({"nickname": "RT", "protocol": "auto"}, 409),
+    ({"nickname": "RT"}, 200),
+])
+def test_a_fiscal_printer_takes_only_a_new_nickname(
+    client: TestClient, auth_headers: dict, change, status,
+) -> None:
     fiscal = client.post("/devices/register-manual", headers=auth_headers,
                          json={"host": "10.0.0.30", "port": 80}).json()["printer"]
     pid = fiscal["descriptor"]["id"]
 
-    refused = client.patch(f"/devices/{pid}", headers=auth_headers, json={"kind": "receipt"})
-    renamed = client.patch(f"/devices/{pid}", headers=auth_headers, json={"nickname": "RT"})
+    response = client.patch(f"/devices/{pid}", headers=auth_headers, json=change)
 
-    assert refused.status_code == 409
-    assert renamed.status_code == 200, renamed.text
+    assert response.status_code == status, response.text
+    listed = client.get("/devices", headers=auth_headers).json()["printers"][0]
+    assert listed["protocol"] == fiscal["protocol"]
+
+
+def test_a_label_height_on_a_receipt_printer_is_bounded(
+    client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
+) -> None:
+    pid = fake_usb_printer.id
+    _registered(client_with_usb, auth_headers, pid, kind="receipt")
+
+    response = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"label_height": 99999})
+
+    assert response.status_code == 422
+
+
+def test_a_refused_body_is_logged_without_anything_the_caller_wrote(
+    client: TestClient, caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        # Broken JSON is refused before the key is checked: no key sent here.
+        client.patch("/devices/secretid?token=abc", content=b'{"nickname": "Owner Name"',
+                     headers={"Content-Type": "application/json"})
+
+    lines = [(r.levelno, r.getMessage()) for r in caplog.records if r.getMessage().startswith("request refused")]
+    assert lines == [(logging.WARNING, "request refused PATCH /devices/{printer_id}: 1 invalid field(s)")]
+    assert not any("Owner" in r.getMessage() or "secretid" in r.getMessage() for r in caplog.records)

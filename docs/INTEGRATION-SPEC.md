@@ -112,7 +112,11 @@ the same physical printer always lands on the same id.
 
 - `kind`: `receipt` | `kitchen` | `label`
 - `paper_width`: `58` (32 chars) or `80` (48 chars) for receipt and
-  kitchen printers. For a `label` printer it is the paper width in whole
+  kitchen printers that speak ESC/POS; 20–200 mm for a receipt or kitchen
+  printer that speaks a label language (`tspl` / `zpl` / `epl`), which
+  prints each job as a label that wide. Any other receipt or kitchen
+  width is accepted and stored as the nearest allowed one (58 or 80 on
+  ESC/POS, the nearer one on a tie), with a warning in `bhm.log`. For a `label` printer it is the paper width in whole
   millimetres (20–200) and is required together with `label_height`
   (10–200 mm); a request without either, or out of range, is refused
   with 422. Every `/print/label` job and the label test print use
@@ -136,8 +140,8 @@ the same physical printer always lands on the same id.
     0xF0–0xF7 (works on most Ukrainian POS printers).
   - `"cp866"` / `"cp1251"` / `"cp1125"` / ... — hand to magic_encode.
 - `drawer_pin`: `0` / `1` per the wiring; `null` disables the drawer
-  endpoint for that printer. Any other value is refused with 422.
-- `label_gap`: gap between labels, 0–20 mm (default 2.25).
+  endpoint for that printer.
+- `label_gap`: gap between labels in mm (default 2.25).
 
 ## Settings change body
 
@@ -153,8 +157,8 @@ contact, code page, render mode, label gap, Zebra head) stays as it is.
 |---|---|---|
 | `kind` | `receipt` \| `kitchen` \| `label` | refused |
 | `nickname` | text, up to 100 characters | clears the name |
-| `paper_width` | receipt / kitchen: `58` or `80`; label: 20–200 mm | refused |
-| `label_height` | label: 10–200 mm | refused |
+| `paper_width` | receipt / kitchen on ESC/POS: `58` or `80`; label, or receipt / kitchen on a label language: 20–200 mm | refused |
+| `label_height` | 10–200 mm on every role | refused |
 | `label_gap` | 0–20 mm | refused |
 | `protocol` | `escpos` \| `tspl` \| `zpl` \| `epl` (operator's choice), `auto` (detect again) | refused |
 | `code_page` | as in the registration body, up to 32 characters | clears the code page |
@@ -163,21 +167,26 @@ contact, code page, render mode, label gap, Zebra head) stays as it is.
 
 Rules:
 
-- The paper rule is checked on the printer as it will be after the
-  change, whenever `kind`, `paper_width` or `label_height` is sent: a
-  receipt or kitchen printer prints on 58 or 80 mm; a label printer on
-  20–200 × 10–200 whole mm. A printer that becomes a label printer must
-  send both `paper_width` and `label_height`. A change of other fields
-  only (for example `nickname`) does not check the stored paper.
+- The paper rule is the registration's and is checked on the printer as
+  it will be after the change, whenever `kind`, `paper_width`,
+  `label_height` or `protocol` is sent: a receipt or kitchen printer on
+  ESC/POS prints on 58 or 80 mm, on a label language on 20–200 mm; a
+  label printer on 20–200 × 10–200 whole mm. A printer that becomes a
+  label printer must send both `paper_width` and `label_height`. A stored
+  width outside the rule that the body does not name is first moved to
+  the nearest allowed one, as at registration, and is listed in
+  `changed`. A `paper_width` sent outside the rule is refused.
 - `protocol`: a named language is stored as the operator's choice and is
   kept across later role changes. `auto` drops that choice and detects
   the language as a registration without `protocol` does (model table,
   the Zebra's own answer for a label printer, otherwise TSPL for a label
-  printer and ESC/POS for the rest). A role change of a printer whose
-  language was detected detects it again for the new role. A Zebra keeps
-  the head resolution it reported at registration.
-- A `fiscal_it` printer keeps its role: `kind` is refused with 409
-  `setting_not_supported`.
+  printer and ESC/POS for the rest). A role change keeps the stored
+  language, except a language set only from the old role (`protocol_source`
+  `default`, `label-kind` or `legacy-upgrade`), which is detected again for
+  the new role. A Zebra keeps the head resolution it reported at
+  registration.
+- A `fiscal_it` printer takes only `nickname`; any other field is refused
+  with 409 `setting_not_supported`.
 - An empty body, an unknown field, a value outside the table or a paper
   the role cannot print on → 422 (`invalid_paper` for the paper rule).
   Unknown id → 404.

@@ -35,11 +35,9 @@ from src.models.printer import (
     PrinterDescriptor,
     PrinterKind,
     PrinterRegistration,
-    DrawerPin,
     LabelPaperRequest,
     PrinterSettingsChange,
     RegistrationRequest,
-    RenderMode,
 )
 
 
@@ -83,9 +81,9 @@ class ManualUsbRegistrationRequest(LabelPaperRequest):
     label: Optional[str] = None
     paper_width: int = 58
     label_height: Optional[int] = None
-    render_mode: RenderMode = "bitmap"
+    render_mode: str = "bitmap"
     code_page: Optional[str] = None
-    drawer_pin: DrawerPin = 0
+    drawer_pin: Optional[int] = 0
 
     @field_validator("vendor_id", "product_id", "in_ep", "out_ep", mode="before")
     @classmethod
@@ -330,7 +328,8 @@ async def change_settings(
     """Change settings of a registered printer without registering it again:
     only the fields sent change, every other one (drawer contact, code page,
     label gap, the Zebra head) stays as stored. Same paper rule as the
-    dashboard and registration (`check_paper`).
+    dashboard and registration (`allowed_paper_widths`). A fiscal_it printer
+    takes only a new nickname.
     """
     registry = _registry(request)
     try:

@@ -185,7 +185,7 @@ server:
 | `/devices` | GET | Список зареєстрованих принтерів. |
 | `/devices/register` | POST | Зареєструвати принтер (роль / псевдонім / ширина паперу). |
 | `/devices/register-usb-manual` | POST | Зареєструвати USB-принтер за VID/PID/ендпоінтами (коли скан не бачить). |
-| `/devices/{id}` | PATCH | Змінити налаштування зареєстрованого принтера без повторної реєстрації: роль, назва, папір (чек і кухня — 58 або 80 мм; етикетки — ширина × висота в цілих мм), мова, кодування, контакт грошової скриньки, режим друку, проміжок між етикетками. Змінюються лише передані поля. Правила — `docs/INTEGRATION-SPEC.md`, розділ «Settings change body». |
+| `/devices/{id}` | PATCH | Змінити налаштування зареєстрованого принтера без повторної реєстрації: роль, назва, папір (чек і кухня — 58 або 80 мм, на мові етикеток — 20–200 мм; етикетки — ширина × висота в цілих мм), мова, кодування, контакт грошової скриньки, режим друку, проміжок між етикетками. Змінюються лише передані поля. Правила — `docs/INTEGRATION-SPEC.md`, розділ «Settings change body». |
 | `/devices/{id}` | DELETE | Видалити з реєстру. |
 | `/devices/{id}/test-print` | POST | Демо-чек. Принтер через спулер Windows: черга, яка не може друкувати (офлайн, «Використовувати принтер автономно», пауза, помилка, немає паперу, відкрита кришка), — 503 з кодом `queue_offline` / `queue_paused` / `queue_error` / `out_of_paper` / `cover_open`, завдання не надсилається. Стан черги не прочитано — друк виконується. |
 | `/print/receipt` | POST | Нефіскальний чек. |
@@ -418,7 +418,7 @@ Paper width, drawer pin, code page — configured through the web app UI and sto
 | `/devices` | GET | List registered printers. |
 | `/devices/register` | POST | Register a printer (role / nickname / paper width). |
 | `/devices/register-usb-manual` | POST | Register a USB printer by VID/PID/endpoints (when the scan can't see it). |
-| `/devices/{id}` | PATCH | Change settings of a registered printer without registering it again: role, nickname, paper (receipt and kitchen 58 or 80 mm; label width × height in whole mm), language, code page, cash drawer contact, render mode, label gap. Only the fields sent change. Rules: `docs/INTEGRATION-SPEC.md`, «Settings change body». |
+| `/devices/{id}` | PATCH | Change settings of a registered printer without registering it again: role, nickname, paper (receipt and kitchen 58 or 80 mm, 20–200 mm on a label language; label width × height in whole mm), language, code page, cash drawer contact, render mode, label gap. Only the fields sent change. Rules: `docs/INTEGRATION-SPEC.md`, «Settings change body». |
 | `/devices/{id}` | DELETE | Unregister a printer. |
 | `/devices/{id}/test-print` | POST | Demo receipt. Windows spooler printer: a queue that cannot print (offline, «Use Printer Offline», paused, error, paper out, cover open) → 503 with code `queue_offline` / `queue_paused` / `queue_error` / `out_of_paper` / `cover_open`; the job is not sent. Queue state not readable → the job is sent. |
 | `/print/receipt` | POST | Non-fiscal receipt. |

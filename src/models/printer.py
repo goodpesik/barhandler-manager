@@ -139,8 +139,10 @@ def check_label_paper(width_mm: Optional[int], height_mm: Optional[int]) -> None
             raise ValueError(f"{name} must be {low}..{high} mm for a label printer, got {value}")
 
 
-# Receipt and kitchen printers take one of the two common rolls; the
-# dashboard offers exactly these in its paper select.
+# Receipt and kitchen printers that speak ESC/POS take one of the two common
+# rolls; the dashboard offers exactly these in its paper select. A receipt or
+# kitchen printer that speaks a label language prints each job as a label
+# `paper_width` wide (see `PrinterDevice`), so its width is a label width.
 RECEIPT_PAPER_WIDTHS_MM = (58, 80)
 PAPER_ROLES = frozenset({"receipt", "kitchen"})
 # Gap between two labels on the roll, in mm.
@@ -161,32 +163,67 @@ def check_label_gap(gap_mm: Optional[float]) -> None:
         raise ValueError(f"label_gap must be {low}..{high} mm, got {gap_mm}")
 
 
-def check_paper(kind, width_mm: Optional[int], height_mm: Optional[int]) -> None:
-    """Refuse a paper size the printer's role cannot print on.
+def check_label_height(height_mm: Optional[int]) -> None:
+    low, high = LABEL_HEIGHT_MM_RANGE
+    if height_mm is not None and not low <= height_mm <= high:
+        raise ValueError(f"label_height must be {low}..{high} mm, got {height_mm}")
 
-    A label printer needs its label size (`check_label_paper`); a receipt or
-    kitchen printer one of RECEIPT_PAPER_WIDTHS_MM. Any other role (fiscal_it)
-    prints on its own fixed roll and is not checked.
-    """
+
+def allowed_paper_widths(kind, protocol):
+    """The widths (mm) a printer of this role and language may be stored
+    with, or None when the width is not checked (fiscal_it prints on its own
+    fixed roll). This is the one paper rule: registration, the settings change
+    and the dashboard's paper select all read it."""
+    kind_value = getattr(kind, "value", kind)
+    if kind_value == PrinterKind.label.value:
+        return range(LABEL_WIDTH_MM_RANGE[0], LABEL_WIDTH_MM_RANGE[1] + 1)
+    if kind_value in PAPER_ROLES:
+        if getattr(protocol, "value", protocol) in LABEL_LANGUAGES:
+            return range(LABEL_WIDTH_MM_RANGE[0], LABEL_WIDTH_MM_RANGE[1] + 1)
+        return RECEIPT_PAPER_WIDTHS_MM
+    return None
+
+
+def supported_paper_width(kind, protocol, width_mm: int) -> int:
+    """`width_mm` when the rule allows it, else the nearest width it allows
+    (the narrower one on a tie). For widths that released apps stored or
+    still send, e.g. a label printer's width kept after a role change."""
+    allowed = allowed_paper_widths(kind, protocol)
+    if allowed is None or width_mm in allowed:
+        return width_mm
+    return min(allowed, key=lambda mm: (abs(mm - width_mm), mm))
+
+
+def check_paper(kind, protocol, width_mm: Optional[int], height_mm: Optional[int]) -> None:
+    """Refuse a paper size the printer's role and language cannot print on
+    (`allowed_paper_widths`). A label printer also names its label height."""
     kind_value = getattr(kind, "value", kind)
     if kind_value == PrinterKind.label.value:
         check_label_paper(width_mm, height_mm)
-    elif kind_value in PAPER_ROLES and width_mm not in RECEIPT_PAPER_WIDTHS_MM:
+        return
+    allowed = allowed_paper_widths(kind, protocol)
+    if allowed is not None and width_mm not in allowed:
+        shown = f"{allowed[0]}..{allowed[-1]}" if isinstance(allowed, range) else f"one of {allowed}"
         raise ValueError(
-            f"paper_width must be one of {RECEIPT_PAPER_WIDTHS_MM} mm for a {kind_value} printer, got {width_mm}"
+            f"paper_width must be {shown} mm for a {kind_value} printer "
+            f"speaking {getattr(protocol, 'value', protocol)}, got {width_mm}"
         )
 
 
 class LabelPaperRequest(BaseModel):
-    """A registration body: a label printer must name its paper size."""
+    """A registration body: a label printer must name its paper size.
+
+    A receipt or kitchen width outside the rule is not refused here: released
+    apps send one (see `supported_paper_width`); `PrinterRegistry.register`
+    stores the nearest supported width once it knows the printer's language.
+    """
 
     @model_validator(mode="after")
     def _label_paper_is_given(self):
         kind = getattr(self, "kind", None)
         if kind == PrinterKind.label:
             width = self.paper_width if "paper_width" in self.model_fields_set else None
-            check_label_paper(width, self.label_height)
-        check_label_gap(getattr(self, "label_gap", None))
+            check_paper(kind, None, width, self.label_height)
         return self
 
 
@@ -233,9 +270,11 @@ class RegistrationRequest(LabelPaperRequest):
     kind: PrinterKind = PrinterKind.receipt
     nickname: Optional[str] = None
     paper_width: int = 58
-    render_mode: RenderMode = "bitmap"
+    # Free values, as released versions sent and stored them; only the
+    # settings change (PrinterSettingsChange) narrows them.
+    render_mode: str = "bitmap"
     code_page: Optional[str] = None
-    drawer_pin: DrawerPin = 0
+    drawer_pin: Optional[int] = 0
     protocol: Optional[PrintProtocol] = None  # None → auto: tspl for label, escpos otherwise
     label_height: Optional[int] = None
     label_gap: Optional[float] = None
@@ -279,6 +318,10 @@ class PrinterSettingsChange(BaseModel):
                 raise ValueError(f"{name} cannot be null")
         if "label_gap" in given:
             check_label_gap(self.label_gap)
+        if "label_height" in given:
+            # Bounded on every role: a receipt printer that speaks a label
+            # language prints its test page this tall.
+            check_label_height(self.label_height)
         return self
 
 
