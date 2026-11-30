@@ -20,12 +20,12 @@ from pydantic import BaseModel, Field
 from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.fiscal_receipt import FiscalReceipt
-from src.models.printer import PrintProtocol, PrinterKind
+from src.models.printer import ZEBRA_LANGUAGES, PrintProtocol, PrinterKind
 from src.models.receipt import ReceiptPayload
 from src.services.bitmap_render import dots_for, image_to_gs_v_0
 from src.services.fiscal_receipt import _print_qr, render_fiscal_receipt
 from src.services.receipt import render_receipt
-from src.services.zebra_render import label_job_bytes
+from src.services.zebra_render import label_job_bytes, zebra_label_dots
 
 router = APIRouter()
 
@@ -271,7 +271,16 @@ async def print_label(
     label_width = payload.width_mm or reg.paper_width
     label_height = payload.height_mm or getattr(reg, "label_height", 25)
     gap = payload.gap_mm if payload.gap_mm is not None else getattr(reg, "label_gap", 2.25)
-    dot_width = dots_for(label_width)
+    protocol = getattr(reg, "protocol", PrintProtocol.escpos)
+    protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
+    head_dots = getattr(reg, "head_dots", None)
+    head_dots_per_mm = getattr(reg, "head_dots_per_mm", None)
+    if protocol_value in ZEBRA_LANGUAGES:
+        # Straight to the head's resolution and width: one resample, before
+        # binarizing, so thin barcode bars are not lost to a second scaling.
+        dot_width = zebra_label_dots(label_width, head_dots, head_dots_per_mm)
+    else:
+        dot_width = dots_for(label_width)
 
     try:
         raw = base64.b64decode(payload.image_base64)
@@ -291,7 +300,6 @@ async def print_label(
     # thermal stock. Pure threshold at 180 instead keeps antialiased
     # edge pixels as solid black, fattening glyphs by ~1 dot.
     img = img.convert("L").point(lambda v: 0 if v < 180 else 255, mode="1")
-    protocol = getattr(reg, "protocol", PrintProtocol.escpos)
     blob = label_job_bytes(
         protocol,
         img,
@@ -299,7 +307,8 @@ async def print_label(
         label_height_mm=label_height,
         gap_mm=gap,
         copies=1,
-        head_dots=getattr(reg, "head_dots", None),
+        head_dots=head_dots,
+        dots_per_mm=head_dots_per_mm,
     )
     if blob is None:
         blob = image_to_gs_v_0(img)

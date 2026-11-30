@@ -20,7 +20,7 @@ from typing import Awaitable, Callable, Optional
 from escpos.printer import Network, Usb
 
 from src.services.bitmap_render import dots_for, image_to_gs_v_0, render_paragraph
-from src.services.zebra_render import label_job_bytes
+from src.services.zebra_render import label_job_bytes, to_head_resolution
 from src.services.encoding import encode_ua_cp866
 from src.services import work_journal
 from src.devices import win_queue, zebra
@@ -249,14 +249,21 @@ class PrinterDevice:
 
         # 203 dpi = 8 точок/мм — та сама пітч, з якої рахує `dots_for`.
         height_mm = max(1, -(-canvas.height // 8))
+        protocol = self._protocol()
+        dots_per_mm = self._config.get("head_dots_per_mm")
+        if protocol in ZEBRA_LANGUAGES:
+            # The receipt is drawn at 8 dots/mm; a 300/600 dpi Zebra gets it
+            # enlarged so it prints at the same physical size.
+            canvas = to_head_resolution(canvas, dots_per_mm)
         self._printer._raw(label_job_bytes(
-            self._protocol(),
+            protocol,
             canvas,
             label_width_mm=self.paper_width,
             label_height_mm=height_mm,
             gap_mm=0,
             copies=1,
             head_dots=self._config.get("head_dots"),
+            dots_per_mm=dots_per_mm,
         ))
 
     @property

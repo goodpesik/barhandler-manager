@@ -20,7 +20,7 @@ from src.devices.printer_models import (
     protocol_for_model,
     tspl_model_named,
 )
-from src.devices.zebra import ProbeAnswer, head_dots_for
+from src.devices.zebra import DEFAULT_DOTS_PER_MM, ProbeAnswer, head_dots_for
 from src.devices.station_text import (
     keep_unreadable_copy,
     parse_device_list,
@@ -62,6 +62,34 @@ def _is_zebra_device(descriptor: PrinterDescriptor) -> bool:
     if descriptor.usb is not None and descriptor.usb.vendor_id == ZEBRA_USB_VENDOR_ID:
         return True
     return looks_like_zebra(descriptor.label, descriptor.manufacturer, _driver_name(descriptor))
+
+
+def _same_device(before: PrinterDescriptor, now: PrinterDescriptor) -> bool:
+    """The same physical printer at an unchanged id: same name, same USB
+    vendor and product, same network address, same Windows driver. A value
+    one side does not know (a manual entry has no manufacturer) is not a
+    difference."""
+
+    def _usb(d: PrinterDescriptor):
+        return (d.usb.vendor_id, d.usb.product_id) if d.usb else None
+
+    def _network(d: PrinterDescriptor):
+        return (d.network.host, d.network.port) if d.network else None
+
+    pairs = (
+        (before.label, now.label),
+        (before.manufacturer, now.manufacturer),
+        (before.product, now.product),
+        (_usb(before), _usb(now)),
+        (_network(before), _network(now)),
+        (_driver_name(before), _driver_name(now)),
+    )
+    for old, new in pairs:
+        if old is not None and new is not None and old != new:
+            logger.info("printer %s: device changed (%r -> %r); the operator's language "
+                        "choice no longer applies", now.id, old, new)
+            return False
+    return True
 
 
 class UnknownPrinter(Exception):
@@ -284,12 +312,18 @@ class PrinterRegistry:
         # that states the language outright. An auto-detected value is never
         # carried over from an earlier registration: a probe that got no
         # answer falls back to the name, not to what some reply said before.
-        # Only the operator's choice is sticky.
+        # Only the operator's choice is sticky, and only for the same device:
+        # another printer at the same id (a TSPL printer on the Zebra's
+        # address or USB id) is detected afresh.
         previous = self._registrations.get(descriptor.id)
         if req.protocol is not None:
             protocol = req.protocol
             protocol_source = "operator"
-        elif previous is not None and previous.protocol_source == "operator":
+        elif (
+            previous is not None
+            and previous.protocol_source == "operator"
+            and _same_device(previous.descriptor, descriptor)
+        ):
             # A re-registration that names no language (the till app never
             # sends one) keeps what the operator chose in the dashboard.
             protocol = previous.protocol
@@ -311,10 +345,13 @@ class PrinterRegistry:
                 protocol = PrintProtocol.escpos
                 protocol_source = "default"
         protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
-        head_dots = (
-            head_dots_for(probe.model if probe else None, descriptor.label, _driver_name(descriptor))
-            if protocol_value in ZEBRA_LANGUAGES else None
-        )
+        head_dots = head_dots_per_mm = None
+        if protocol_value in ZEBRA_LANGUAGES:
+            head_dots_per_mm = (probe.dots_per_mm if probe else None) or DEFAULT_DOTS_PER_MM
+            head_dots = head_dots_for(
+                probe.model if probe else None, descriptor.label, _driver_name(descriptor),
+                dots_per_mm=head_dots_per_mm,
+            )
         kwargs = dict(
             descriptor=descriptor,
             kind=req.kind,
@@ -326,6 +363,7 @@ class PrinterRegistry:
             protocol=protocol,
             protocol_source=protocol_source,
             head_dots=head_dots,
+            head_dots_per_mm=head_dots_per_mm,
         )
         if req.label_height is not None:
             kwargs["label_height"] = req.label_height
@@ -500,6 +538,7 @@ class PrinterRegistry:
             ),
             "label_gap": getattr(reg, "label_gap", 2.25),
             "head_dots": getattr(reg, "head_dots", None),
+            "head_dots_per_mm": getattr(reg, "head_dots_per_mm", None),
         }
         transport = descriptor.transport
         if isinstance(transport, PrinterTransport):

@@ -113,6 +113,49 @@ def test_a_wide_head_keeps_the_label_as_is():
     assert b"^PW576^" in blob and b"^GFA,1152,1152,72," in blob
 
 
+def _bars(width: int, step: int) -> Image.Image:
+    """A barcode-like sample: a 1-dot black bar every `step` dots, 8 rows high."""
+    img = Image.new("1", (width, 8), 1)
+    for x in range(0, width, step):
+        for y in range(8):
+            img.putpixel((x, y), 0)
+    return img
+
+
+def _black_runs(row: list[int]) -> int:
+    return sum(1 for i, v in enumerate(row) if v == 0 and (i == 0 or row[i - 1] != 0))
+
+
+@pytest.mark.parametrize("width, step", [(576, 4), (1344, 6)])
+def test_shrinking_to_the_head_keeps_every_one_dot_bar(width, step):
+    # 80 mm at 203 dpi and 112 mm at 300 dpi onto a 448-dot head: resampling
+    # the greys again with the usual threshold loses every bar of the second.
+    from src.services.zebra_render import fit_to_head
+
+    shrunk = fit_to_head(_bars(width, step), 448)
+    assert shrunk.width == 448
+    row = [shrunk.getpixel((x, shrunk.height // 2)) for x in range(448)]
+    assert _black_runs(row) == len(range(0, width, step))
+
+
+def test_a_300_dpi_head_gets_its_own_geometry():
+    zpl = image_to_zpl_graphic(_tiny(), label_width_mm=40, label_height_mm=25, gap_mm=2.25,
+                               head_dots=672, dots_per_mm=12)
+    assert b"^PW480^LL300^" in zpl
+    epl = image_to_epl_graphic(_tiny(), label_width_mm=40, label_height_mm=25, gap_mm=2.25,
+                               head_dots=672, dots_per_mm=12)
+    assert b"\nq480\nQ300,27\n" in epl
+
+
+@pytest.mark.parametrize("width_mm, head, dpmm, expected", [
+    (40, 448, 8, 320), (80, 448, 8, 448), (40, 672, 12, 480), (80, 1248, 12, 864),
+])
+def test_zebra_labels_are_rendered_at_the_heads_resolution_and_width(width_mm, head, dpmm, expected):
+    from src.services.zebra_render import zebra_label_dots
+
+    assert zebra_label_dots(width_mm, head, dpmm) == expected
+
+
 def test_tspl_is_not_clamped():
     blob = label_job_bytes("tspl", _wide(576), label_width_mm=80,
                            label_height_mm=25, gap_mm=2, head_dots=448)
@@ -194,8 +237,12 @@ _UQ_REPLY = (b"UKQ1935HLU     V4.70.1A\r\nSerial port:96,N,8,1\r\n"
 
 def test_probe_zpl_answer_to_host_identification():
     exchange, sent = _scripted({zebra.HOST_IDENTIFICATION: host_identification()})
-    assert zebra.probe_label_language(exchange) == zebra.ProbeAnswer("zpl", "LP2824 Plus")
+    assert zebra.probe_label_language(exchange) == zebra.ProbeAnswer("zpl", "LP2824 Plus", 8)
     assert sent == [zebra.HOST_IDENTIFICATION]
+
+
+def test_host_identification_reports_the_head_resolution():
+    assert zebra.zpl_identification(b"\x02ZT230,V72.20.01Z,12,8176KB\x03\r\n") == ("ZT230", 12)
 
 
 def test_probe_falls_back_to_epl_configuration():
@@ -316,21 +363,27 @@ def test_a_usb_zebra_is_known_by_its_vendor_id(tmp_path):
     assert asked == [True, False]
 
 
-@pytest.mark.parametrize("answer, label, head", [
-    (zebra.ProbeAnswer("zpl", "LP2824 Plus"), "ZBR3954282", 448),
-    (zebra.ProbeAnswer("zpl", "GK420d"), "ZBR3954282", 832),
-    (None, "Zebra Technologies ZTC GK420d", 832),
-    (None, "ZBR3954282", 448),
-    (None, "Xprinter XP-365B", None),
+@pytest.mark.parametrize("answer, label, head, dpmm", [
+    (zebra.ProbeAnswer("zpl", "LP2824 Plus", 8), "ZBR3954282", 448, 8),
+    (zebra.ProbeAnswer("zpl", "GK420d", 8), "ZBR3954282", 832, 8),
+    (zebra.ProbeAnswer("zpl", "ZT230", 12), "ZBR3954282", 1248, 12),
+    (zebra.ProbeAnswer("zpl", "ZT420", 8), "ZBR3954282", 1344, 8),
+    (zebra.ProbeAnswer("zpl", "ZQ520", 8), "ZBR3954282", 576, 8),
+    (zebra.ProbeAnswer("zpl", "ZQ510", 8), "ZBR3954282", 384, 8),
+    (zebra.ProbeAnswer("zpl", "XX9", 12), "ZBR3954282", 672, 12),
+    (zebra.ProbeAnswer("epl", "UKQ1935HLU"), "ZBR3954282", 448, 8),
+    (None, "Zebra Technologies ZTC GK420d", 832, 8),
+    (None, "ZBR3954282", 448, 8),
+    (None, "Xprinter XP-365B", None, None),
 ])
 def test_registration_stores_the_zebra_head_width(
-    client, auth_headers, monkeypatch, answer, label, head,
+    client, auth_headers, monkeypatch, answer, label, head, dpmm,
 ):
     monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: answer)
     printer_id = _discover_network(client, auth_headers, monkeypatch, f"10.1.0.{len(label)}", label)
     body = client.post("/devices/register", headers=auth_headers,
                        json={"id": printer_id, "kind": "label"}).json()["printer"]
-    assert body["head_dots"] == head
+    assert (body["head_dots"], body["head_dots_per_mm"]) == (head, dpmm)
 
 
 @pytest.mark.parametrize("protocol", ["zpl", "epl"])
@@ -361,6 +414,46 @@ def test_the_operators_language_survives_a_registration_without_one(
     again = client.post("/devices/register", headers=auth_headers,
                         json={"id": printer_id, "kind": "label"}).json()["printer"]
     assert (again["protocol"], again["protocol_source"]) == ("zpl", "operator")
+
+
+def _registry_with(tmp_path, descriptor):
+    from src.devices.registry import PrinterRegistry
+
+    reg = PrinterRegistry(tmp_path / "printers.json")
+    reg._last_discovery[descriptor.id] = descriptor
+    return reg
+
+
+@pytest.mark.parametrize("change", [
+    {"label": "Xprinter XP-365B"},
+    {"usb": {"vendor_id": 0x0A5F, "product_id": 0x0200, "in_ep": 0x81, "out_ep": 0x01}},
+    {"usb": {"vendor_id": 0x2D37, "product_id": 0x0100, "in_ep": 0x81, "out_ep": 0x01}},
+    {"network": {"host": "10.0.0.99", "port": 9100}},
+    {"windows": {"printer_name": "Labels", "driver_name": "Xprinter XP-365B"}},
+])
+def test_another_device_at_the_same_id_drops_the_operators_language(tmp_path, change):
+    from src.models.printer import PrinterDescriptor, RegistrationRequest
+
+    first = PrinterDescriptor(
+        id="p1", transport="usb", label="Zebra LP2824",
+        usb={"vendor_id": 0x0A5F, "product_id": 0x0100, "in_ep": 0x81, "out_ep": 0x01},
+        network={"host": "10.0.0.5", "port": 9100},
+        windows={"printer_name": "Labels", "driver_name": "ZDesigner LP 2824"},
+    )
+    reg = _registry_with(tmp_path, first)
+    reg.register(RegistrationRequest(id="p1", kind="label", protocol="epl"))
+    reg._last_discovery["p1"] = first.model_copy(update={
+        k: type(getattr(first, k))(**v) if isinstance(v, dict) else v for k, v in change.items()
+    })
+    again = reg.register(RegistrationRequest(id="p1", kind="label"))
+    assert again.protocol_source != "operator"
+
+    # The same device keeps it, also when a field is not known this time.
+    reg._last_discovery["p1"] = first
+    reg.register(RegistrationRequest(id="p1", kind="label", protocol="epl"))
+    reg._last_discovery["p1"] = first.model_copy(update={"windows": None})
+    kept = reg.register(RegistrationRequest(id="p1", kind="label"))
+    assert (kept.protocol.value, kept.protocol_source) == ("epl", "operator")
 
 
 def test_operator_language_choice_is_not_probed(client, auth_headers, monkeypatch):
@@ -418,9 +511,9 @@ class _Handle:
         return True
 
 
-def _zebra_device(protocol: str, monkeypatch, status_reply: bytes):
+def _zebra_device(protocol: str, monkeypatch, status_reply: bytes, **config):
     dev = PrinterDevice("z", {"enabled": True, "paper_width": 58, "protocol": protocol,
-                              "connection": "network", "host": "h"})
+                              "connection": "network", "host": "h", **config})
     handle = _Handle()
     dev._printer = handle
     asked: list[bytes] = []
@@ -473,3 +566,16 @@ async def test_a_zebra_receipt_is_one_label_job_without_escpos(monkeypatch, prot
     assert b"\x1dV" not in blob and b"\x1bp" not in blob
     marker = b"^GFA" if protocol == "zpl" else b"GW0,0"
     assert blob.count(marker) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_on_a_300_dpi_zebra_prints_at_its_physical_size(monkeypatch):
+    dev, handle, _ = _zebra_device("zpl", monkeypatch, b"", head_dots=672, head_dots_per_mm=12)
+
+    async def _job(printer):
+        printer.text("Line one\n")
+
+    await _run(dev, _job)
+    blob = b"".join(handle.raw)
+    # 58 mm = 384 dots at 8 dots/mm, 576 at 12: 72 bytes a row.
+    assert blob.split(b"^GFA,")[1].split(b",")[2] == b"72"

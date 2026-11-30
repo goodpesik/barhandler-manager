@@ -142,6 +142,9 @@ class PrinterRegistration(BaseModel):
     # Zebra print head width in dots (ZPL / EPL2 only): a wider label is
     # scaled down to it. None → the narrow 2-inch head (448).
     head_dots: Optional[int] = None
+    # Zebra head resolution in dots per mm (`~HI`: 6, 8, 12, 24); the label
+    # is rendered at it. None → 8 (203 dpi).
+    head_dots_per_mm: Optional[int] = None
 
     @property
     def chars_per_line(self) -> int:

@@ -74,15 +74,21 @@ _EPL_ID_LINE_RE = re.compile(rb"^[A-Za-z0-9].*?\s+V\d+\.\d+")
 _EPL_FORM_LINE_RE = re.compile(rb"(?m)^\s*q\d+\s+Q\d+,\d+")
 
 
-def zpl_identification_model(reply: bytes) -> Optional[str]:
-    """The model string of a real `~HI` answer, None for anything else."""
+def zpl_identification(reply: bytes) -> Optional[tuple[str, int]]:
+    """(model, head dots per mm) of a real `~HI` answer, None for anything else."""
     strings = _framed_strings(reply)
     if not strings or len(strings[0]) < 3:
         return None
     model, firmware, dots_per_mm = strings[0][:3]
     if model and _FIRMWARE_RE.match(firmware) and dots_per_mm in _HEAD_DOTS_PER_MM:
-        return model
+        return model, int(dots_per_mm)
     return None
+
+
+def zpl_identification_model(reply: bytes) -> Optional[str]:
+    """The model string of a real `~HI` answer, None for anything else."""
+    identification = zpl_identification(reply)
+    return identification[0] if identification else None
 
 
 def is_epl_configuration(reply: bytes) -> bool:
@@ -99,18 +105,44 @@ def epl_configuration_model(reply: bytes) -> str:
     return first[0].decode("ascii", "replace") if first else "?"
 
 
-# Print head width in dots at 203 dpi. A 2-inch head (LP/TLP 2824, ZD410)
-# is 448 dots; the 4-inch desktop models are 832. Unknown Zebra → 448, the
-# narrower head: a label scaled down fits, a label wider than the head does
-# not print its right edge.
-NARROW_HEAD_DOTS = 448
-_WIDE_HEAD_RE = re.compile(r"28\s?44|(?:GK|GC|GX)\s?42\d|ZD\s?(?:220|230|42\d|62\d)")
+# Print head width by model family, in millimetres (Zebra spec sheets:
+# "maximum print width"). Checked in order, the widest family first, so a
+# 6-inch ZT420 is not read as a 4-inch ZT4xx.
+# - 6-inch, 168 mm: ZT42x, ZT62x, ZM600.
+# - 4-inch, 104 mm: LP/TLP 2844, GK/GC/GX42x, GX43x, ZD22x/23x/42x/62x,
+#   ZT2xx, ZT41x, ZT51x, ZT61x, ZM400, ZQ63x.
+# - 3-inch mobile, 72 mm: ZQ22x, ZQ32x, ZQ52x, ZQ62x.
+# - 2-inch mobile, 48 mm: ZQ11x, ZQ21x, ZQ31x, ZQ51x, ZQ61x.
+# - anything else: the 2-inch desktop head, 56 mm (LP/TLP 2824, ZD41x).
+# Unknown Zebra → the narrow head: a label scaled down fits, a label wider
+# than the head does not print its right edge.
+_HEAD_WIDTH_MM: tuple[tuple[re.Pattern, int], ...] = (
+    (re.compile(r"ZT\s?[46]2\d|ZM\s?600"), 168),
+    (re.compile(r"28\s?44|(?:GK|GC|GX)\s?42\d|GX\s?43\d|ZD\s?(?:22\d|23\d|42\d|62\d)"
+                r"|ZT\s?(?:2\d\d|41\d|51\d|61\d)|ZM\s?400|ZQ\s?63\d"), 104),
+    (re.compile(r"ZQ\s?[2356]2\d"), 72),
+    (re.compile(r"ZQ\s?[12356]1\d"), 48),
+)
+NARROW_HEAD_MM = 56
+# 203 dpi. `~HI` reports 6, 8, 12 or 24 (152, 203, 300, 600 dpi); without
+# an answer the head is taken as 203 dpi, the desktop default.
+DEFAULT_DOTS_PER_MM = 8
+NARROW_HEAD_DOTS = NARROW_HEAD_MM * DEFAULT_DOTS_PER_MM
 
 
-def head_dots_for(*names: Optional[str]) -> int:
-    """Head width in dots from a `~HI` model string or the device name."""
+def head_width_mm(*names: Optional[str]) -> int:
+    """Head width in mm from a `~HI` model string or the device name."""
     text = " ".join(n for n in names if n).upper()
-    return 832 if _WIDE_HEAD_RE.search(text) else NARROW_HEAD_DOTS
+    for pattern, width_mm in _HEAD_WIDTH_MM:
+        if pattern.search(text):
+            return width_mm
+    return NARROW_HEAD_MM
+
+
+def head_dots_for(*names: Optional[str], dots_per_mm: Optional[int] = None) -> int:
+    """Head width in dots at the head's own resolution (`~HI` dots per mm,
+    203 dpi when unknown)."""
+    return head_width_mm(*names) * (dots_per_mm or DEFAULT_DOTS_PER_MM)
 
 
 def parse_host_status(reply: bytes) -> Optional[ZebraStatus]:
@@ -147,16 +179,20 @@ def status_problem(status: ZebraStatus) -> Optional[tuple[str, str]]:
 class ProbeAnswer:
     language: str          # "zpl" | "epl"
     model: Optional[str]   # model / ID code the printer reported
+    # Head resolution from `~HI` (6, 8, 12, 24); None when the answer has none
+    # (EPL2 `UQ`).
+    dots_per_mm: Optional[int] = None
 
 
 def probe_label_language(exchange: Exchange) -> Optional[ProbeAnswer]:
     """What a Zebra says about itself; None when nothing answered like one."""
     try:
         reply = exchange(HOST_IDENTIFICATION, PROBE_WAIT_S)
-        model = zpl_identification_model(reply)
-        if model is not None:
-            logger.info("label language probe: ~HI answered (%s)", model)
-            return ProbeAnswer("zpl", model)
+        identification = zpl_identification(reply)
+        if identification is not None:
+            model, dots_per_mm = identification
+            logger.info("label language probe: ~HI answered (%s, %d dots/mm)", model, dots_per_mm)
+            return ProbeAnswer("zpl", model, dots_per_mm)
         reply = exchange(EPL_CONFIGURATION, PROBE_WAIT_S)
         if is_epl_configuration(reply):
             model = epl_configuration_model(reply)

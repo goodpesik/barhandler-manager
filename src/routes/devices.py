@@ -89,7 +89,12 @@ class ManualUsbRegistrationRequest(BaseModel):
             return int(s, 16)
         return v
 from src.services.bitmap_render import dots_for, render_paragraph
-from src.services.zebra_render import label_job_bytes
+from src.services.zebra_render import (
+    DOTS_PER_MM,
+    label_job_bytes,
+    to_head_resolution,
+    zebra_label_dots,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -431,7 +436,16 @@ async def test_print(printer_id: str, request: Request) -> dict:
         label_width = reg.paper_width
         label_height = getattr(reg, "label_height", 25)
         gap = getattr(reg, "label_gap", 2.25)
-        dot_width = dots_for(label_width)
+        head_dots = getattr(reg, "head_dots", None)
+        head_dots_per_mm = getattr(reg, "head_dots_per_mm", None) or DOTS_PER_MM
+        zebra_head = protocol_value in ZEBRA_LANGUAGES
+        if zebra_head:
+            # Text at 8 dots/mm, as wide as the head allows, then enlarged
+            # to the head's resolution: the same physical size on any head.
+            dot_width = zebra_label_dots(label_width, head_dots, head_dots_per_mm)
+            dot_width = dot_width * DOTS_PER_MM // head_dots_per_mm
+        else:
+            dot_width = dots_for(label_width)
         lines = [
             "ТЕСТ ДРУКУ",
             reg.nickname or reg.descriptor.label or "label",
@@ -444,6 +458,8 @@ async def test_print(printer_id: str, request: Request) -> dict:
             bold=True,
             align="center",
         )
+        if zebra_head:
+            img = to_head_resolution(img, head_dots_per_mm)
         blob = label_job_bytes(
             protocol_value,
             img,
@@ -451,7 +467,8 @@ async def test_print(printer_id: str, request: Request) -> dict:
             label_height_mm=label_height,
             gap_mm=gap,
             copies=1,
-            head_dots=getattr(reg, "head_dots", None),
+            head_dots=head_dots,
+            dots_per_mm=head_dots_per_mm,
         )
 
         async def _label_job(esc):
