@@ -11,6 +11,7 @@ Connections are opened lazily by PrinterRegistry and reused across prints.
 
 import base64
 import io
+import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -20,12 +21,20 @@ from pydantic import BaseModel, Field
 from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.fiscal_receipt import FiscalReceipt
-from src.models.printer import ZEBRA_LANGUAGES, PrintProtocol, PrinterKind
+from src.models.printer import (
+    SAMPLE_LABEL_SIZE_MM,
+    ZEBRA_LANGUAGES,
+    PrintProtocol,
+    PrinterKind,
+    label_size_mm,
+)
 from src.models.receipt import ReceiptPayload
 from src.services.bitmap_render import dots_for, image_to_gs_v_0
 from src.services.fiscal_receipt import _print_qr, render_fiscal_receipt
 from src.services.receipt import render_receipt
 from src.services.zebra_render import label_job_bytes, zebra_label_dots
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -264,12 +273,14 @@ async def print_label(
     """
     reg, device = await _resolve_printer(request, printer_id, PrinterKind.label)
 
-    # Per-job paper size wins over the registration default. Lets the
-    # FE label designer be the source of truth for "this template is
-    # 40x25mm" without forcing operators to re-register every printer
-    # when they swap label stock.
-    label_width = payload.width_mm or reg.paper_width
-    label_height = payload.height_mm or getattr(reg, "label_height", 25)
+    # The label template in the app owns the size; the registration's paper
+    # width is a receipt setting and is never read here.
+    if not (payload.width_mm and payload.height_mm):
+        logger.warning(
+            "label job for %s carries no size, printing the %sx%s mm sample size",
+            reg.descriptor.id, *SAMPLE_LABEL_SIZE_MM,
+        )
+    label_width, label_height = label_size_mm(payload.width_mm, payload.height_mm)
     gap = payload.gap_mm if payload.gap_mm is not None else getattr(reg, "label_gap", 2.25)
     protocol = getattr(reg, "protocol", PrintProtocol.escpos)
     protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)

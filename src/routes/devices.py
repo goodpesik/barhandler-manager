@@ -27,6 +27,7 @@ from src.devices import win_queue, zebra
 from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.printer import (
+    SAMPLE_LABEL_SIZE_MM,
     LABEL_LANGUAGES,
     ZEBRA_LANGUAGES,
     PrintProtocol,
@@ -433,8 +434,13 @@ async def test_print(printer_id: str, request: Request) -> dict:
     # клієнта. Мова пристрою вирішує, чим слати; роль — лише що саме.
     protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
     if protocol_value in LABEL_LANGUAGES:
-        label_width = reg.paper_width
-        label_height = getattr(reg, "label_height", 25)
+        if reg.kind == PrinterKind.label:
+            # The label size lives in the app's label template; the test
+            # print of a label printer uses the fixed sample size.
+            label_width, label_height = SAMPLE_LABEL_SIZE_MM
+        else:
+            label_width = reg.paper_width
+            label_height = getattr(reg, "label_height", 25)
         gap = getattr(reg, "label_gap", 2.25)
         head_dots = getattr(reg, "head_dots", None)
         head_dots_per_mm = getattr(reg, "head_dots_per_mm", None) or DOTS_PER_MM

@@ -3,21 +3,16 @@
 Listens on a raw TCP port (RAW/9100) like a networked Zebra desktop label
 printer and behaves like an LP 2824 Plus: 203 dpi (8 dots/mm), 448 dots
 maximum print width, ZPL II and EPL2 co-resident with automatic language
-detection per job. Every printed label is rendered to a timestamped PNG in
-an output folder.
-
-    python -m emulator.zebra_printer                      # 127.0.0.1:9100, ./zebra-labels
-    python emulator/zebra_printer.py --host 0.0.0.0 --out C:\\labels
-
-The file is self-contained (stdlib + Pillow only) so it can be copied to a
-Windows PC and run on its own.
+detection per job. Every printed label is handed as a PNG to the live web
+viewer (`emulator.zebra_label_printer`), the way `tspl_printer` feeds
+`emulator.label_printer`. Nothing is written to disk.
 
 Language detection (per job, like the firmware):
   * first meaningful byte `^` or `~`                     -> ZPL II
   * first line is a known EPL2 command (`N`, `q320`, ...) -> EPL2
   * TSPL (`SIZE 40 mm, 25 mm`, `BITMAP`, ...) or garbage  -> the printer
     goes PAUSED: nothing is rendered, `~HS` reports the pause flag, and only
-    the Feed button (Enter in the console) or ZPL `~PS` resumes it. This is
+    the Feed button («Feed» in the viewer) or ZPL `~PS` resumes it. This is
     what a real LP 2824 Plus does with a TSPL job.
 
 Graphics polarity:
@@ -36,20 +31,21 @@ Local test tool only. Not imported by the manager app.
 
 from __future__ import annotations
 
-import argparse
+import asyncio
 import base64
-import datetime as _dt
+import io
 import logging
-import os
 import re
-import socketserver
-import sys
 import threading
 import zlib
 from pathlib import Path
 from typing import Callable, Optional
 
 from PIL import Image, ImageDraw, ImageFont
+
+# Reuse the receipt emulator's in-memory store + PNG record and its RAW
+# socket binder, exactly as tspl_printer does.
+from .escpos_printer import PrinterState as LabelStore, bind_raw_socket
 
 log = logging.getLogger("emulator.zebra")
 
@@ -349,7 +345,7 @@ class Label:
 # ---------------------------------------------------------------------------
 
 
-class PrinterState:
+class ZebraState:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.paused = False
@@ -362,7 +358,13 @@ class PrinterState:
         with self._lock:
             self.paused = True
             self.pause_reason = reason
-        log.warning("PAUSED: %s (press Enter in the console = Feed button, or send ~PS)", reason)
+        log.warning("PAUSED: %s (press Feed in the viewer, or send ~PS)", reason)
+
+    def snapshot(self) -> dict:
+        """What the live viewer shows: model and the pause flag."""
+        with self._lock:
+            return {"model": MODEL, "paused": self.paused,
+                    "pause_reason": self.pause_reason, "printed": self.printed}
 
     def resume(self, source: str) -> None:
         with self._lock:
@@ -373,7 +375,7 @@ class PrinterState:
             log.info("resumed by %s", source)
 
 
-def host_status(state: PrinterState) -> bytes:
+def host_status(state: ZebraState) -> bytes:
     """ZPL `~HS` reply: three `<STX>...<ETX><CR><LF>` strings.
 
     String 1: comm settings, paper out, PAUSE, label length, formats in
@@ -395,7 +397,7 @@ def host_identification() -> bytes:
     return STX + f"{MODEL},{FIRMWARE},{DOTS_PER_MM},8176KB".encode("ascii") + ETX + b"\r\n"
 
 
-def epl_config(state: PrinterState, codepage: str) -> bytes:
+def epl_config(state: ZebraState, codepage: str) -> bytes:
     """EPL2 `UQ` reply (configuration lines)."""
     lines = [
         f"{MODEL}     {FIRMWARE}",
@@ -441,7 +443,7 @@ class ZebraInterpreter:
     finished label fires ``on_label(image, language, copies)``.
     """
 
-    def __init__(self, state: PrinterState,
+    def __init__(self, state: ZebraState,
                  on_label: Callable[[Image.Image, str, int], None]) -> None:
         self.state = state
         self._on_label = on_label
@@ -920,108 +922,72 @@ class ZebraInterpreter:
 
 
 # ---------------------------------------------------------------------------
-# Output + TCP server
+# asyncio TCP server (raw ZPL / EPL2 sink, RAW/9100) — mirrors tspl_printer
 # ---------------------------------------------------------------------------
 
 
-class PngSink:
-    """Writes each label to ``<out>/<timestamp>_<lang>_<n>.png``."""
+async def _serve_client(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    store: LabelStore,
+    zebra: ZebraState,
+) -> None:
+    peer = writer.get_extra_info("peername")
 
-    def __init__(self, out_dir: Path, state: PrinterState) -> None:
-        self.out_dir = out_dir
-        self.state = state
-        self._lock = threading.Lock()
-        out_dir.mkdir(parents=True, exist_ok=True)
+    def _on_label(img: Image.Image, language: str, copies: int) -> None:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        zebra.printed += 1
+        log.info("PRINTED %s label: %dx%d dots (%.1f x %.1f mm), copies=%d",
+                 language, img.width, img.height, img.width / DOTS_PER_MM,
+                 img.height / DOTS_PER_MM, copies)
+        # One preview per label regardless of `copies`, as in tspl_printer.
+        store.add(buf.getvalue(), img.width, img.height)
 
-    def __call__(self, img: Image.Image, language: str, copies: int) -> Path:
-        with self._lock:
-            self.state.printed += 1
-            n = self.state.printed
-        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
-        path = self.out_dir / f"{stamp}_{language.lower()}_{n:03d}.png"
-        img.save(path, format="PNG")
-        log.info("PRINTED %s label #%d: %dx%d dots (%.1f x %.1f mm), copies=%d -> %s",
-                 language, n, img.width, img.height, img.width / DOTS_PER_MM,
-                 img.height / DOTS_PER_MM, copies, path)
-        return path
-
-
-def make_server(host: str, port: int, state: PrinterState,
-                on_label: Callable[[Image.Image, str, int], None]) -> socketserver.ThreadingTCPServer:
-    class Handler(socketserver.BaseRequestHandler):
-        def handle(self) -> None:
-            log.info("connection from %s:%s", *self.client_address[:2])
-            interp = ZebraInterpreter(state, on_label)
-            try:
-                while True:
-                    chunk = self.request.recv(65536)
-                    if not chunk:
-                        break
-                    reply = interp.feed(chunk)
-                    if reply:
-                        self.request.sendall(reply)
-                reply = interp.close()
-                if reply:
-                    self.request.sendall(reply)
-            except OSError as exc:
-                log.info("connection error: %s", exc)
-                interp.close()
-
-    class Server(socketserver.ThreadingTCPServer):
-        daemon_threads = True
-        # On Windows SO_REUSEADDR lets a second process bind the same port.
-        allow_reuse_address = os.name != "nt"
-
-    return Server((host, port), Handler)
-
-
-def _console_loop(state: PrinterState) -> None:
-    """Enter = Feed button (clears the pause); `s` + Enter = show status."""
-    for line in sys.stdin:
-        cmd = line.strip().lower()
-        if cmd == "s":
-            log.info("status: paused=%s %s printed=%d", state.paused, state.pause_reason, state.printed)
-        else:
-            if not state.paused:
-                log.info("Feed pressed: printer was not paused")
-            state.resume("Feed button")
-
-
-def main(argv: Optional[list[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="Zebra LP 2824 Plus emulator (ZPL II + EPL2)")
-    parser.add_argument("--host", default="127.0.0.1",
-                        help="bind address (0.0.0.0 to accept jobs from the LAN)")
-    parser.add_argument("--port", type=int, default=9100)
-    parser.add_argument("--out", default="zebra-labels", help="folder for label PNGs and the log")
-    parser.add_argument("--verbose", action="store_true", help="log every accepted command")
-    args = parser.parse_args(argv)
-
-    out_dir = Path(args.out).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        handlers=[logging.StreamHandler(sys.stdout),
-                  logging.FileHandler(out_dir / "zebra-emulator.log", encoding="utf-8")],
-    )
-    state = PrinterState()
+    interp = ZebraInterpreter(zebra, _on_label)
     try:
-        server = make_server(args.host, args.port, state, PngSink(out_dir, state))
-    except OSError as exc:
-        log.error("cannot listen on %s:%d (%s); is another emulator running?", args.host, args.port, exc)
-        sys.exit(1)
-    log.info("Zebra %s emulator listening on %s:%d (RAW, ZPL II + EPL2, 203 dpi, %d dots max)",
-             MODEL, args.host, args.port, MAX_WIDTH_DOTS)
-    log.info("labels -> %s", out_dir)
-    log.info("Enter = Feed button (clears pause), s + Enter = status, Ctrl+C = exit")
-    threading.Thread(target=_console_loop, args=(state,), daemon=True).start()
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        log.info("exit")
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            response = interp.feed(chunk)
+            if response:
+                writer.write(response)
+                await writer.drain()
+        response = interp.close()
+        if response:
+            writer.write(response)
+            await writer.drain()
+    except (ConnectionError, asyncio.IncompleteReadError):
+        interp.close()
     finally:
-        server.server_close()
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass
+    log.debug("connection from %s closed", peer)
 
 
-if __name__ == "__main__":
-    main()
+async def run_server(sock, store: LabelStore, zebra: ZebraState) -> None:
+    server = await asyncio.start_server(
+        lambda r, w: _serve_client(r, w, store, zebra), sock=sock
+    )
+    async with server:
+        await server.serve_forever()
+
+
+def start_server_thread(host: str, port: int, store: LabelStore, zebra: ZebraState) -> int:
+    """Bind the RAW sink (with port fallback via ``bind_raw_socket``) and run
+    the Zebra server on its own asyncio loop in a daemon thread. Returns the
+    ACTUAL bound port — may differ from ``port`` when 9100 was already taken
+    (e.g. the receipt or TSPL label emulator is already running alongside)."""
+    sock = bind_raw_socket(host, port)
+    actual_port = sock.getsockname()[1]
+
+    def _run() -> None:
+        asyncio.run(run_server(sock, store, zebra))
+
+    thread = threading.Thread(target=_run, name="zebra-emulator-server", daemon=True)
+    thread.start()
+    return actual_port

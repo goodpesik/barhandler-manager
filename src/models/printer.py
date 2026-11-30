@@ -116,6 +116,20 @@ class PrinterDescriptor(BaseModel):
     windows: Optional[WindowsSpoolerAddress] = None
 
 
+# A label's size belongs to the label template in the product app, and every
+# label job carries it. The registration keeps no label size of its own: this
+# sample size is printed only when a job comes without one (a manual `curl`)
+# and by the test print of a label printer.
+SAMPLE_LABEL_SIZE_MM = (58, 40)
+
+
+def label_size_mm(width_mm: Optional[int], height_mm: Optional[int]) -> tuple[int, int]:
+    """The label size to print: the job's own, else the sample size."""
+    if width_mm and height_mm:
+        return width_mm, height_mm
+    return SAMPLE_LABEL_SIZE_MM
+
+
 class PrinterRegistration(BaseModel):
     """User's persistent choice — which physical printer plays which role."""
 

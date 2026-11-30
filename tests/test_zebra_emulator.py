@@ -4,7 +4,7 @@ the paused state a TSPL job puts the printer in."""
 from __future__ import annotations
 
 from emulator.zebra_printer import (
-    PrinterState,
+    ZebraState,
     ZebraInterpreter,
     decode_epl_gw,
     decode_zpl_graphic,
@@ -45,7 +45,7 @@ def test_language_detection():
     assert detect_language(b"SIZE 40 mm", final=False) == ""
 
 
-def _feed(state: PrinterState, data: bytes):
+def _feed(state: ZebraState, data: bytes):
     labels = []
     interp = ZebraInterpreter(state, lambda img, lang, copies: labels.append((img, lang)))
     reply = interp.feed(data) + interp.close()
@@ -53,7 +53,7 @@ def _feed(state: PrinterState, data: bytes):
 
 
 def test_tspl_job_pauses_and_hs_reports_it_until_feed():
-    state = PrinterState()
+    state = ZebraState()
     labels, _ = _feed(state, b"SIZE 40 mm, 25 mm\r\nCLS\r\nBITMAP 0,0,1,1,0,\x00\r\nPRINT 1\r\n")
     assert labels == [] and state.paused
 
@@ -70,7 +70,7 @@ def test_tspl_job_pauses_and_hs_reports_it_until_feed():
 
 
 def test_epl_job_prints_with_gw_graphic():
-    state = PrinterState()
+    state = ZebraState()
     labels, _ = _feed(state, b"\nN\nq320\nQ200,18\nGW8,4,2,1," + _ROW + b"\nP1\n")
     assert not state.paused
     img, lang = labels[0]
@@ -80,7 +80,7 @@ def test_epl_job_prints_with_gw_graphic():
 
 def test_feed_resumes_a_connection_that_is_already_open():
     # Device Handler keeps its socket open between jobs: Feed must resume it.
-    state = PrinterState()
+    state = ZebraState()
     labels: list = []
     interp = ZebraInterpreter(state, lambda img, lang, copies: labels.append(lang))
     interp.feed(b"SIZE 40 mm, 25 mm\r\nCLS\r\n")
