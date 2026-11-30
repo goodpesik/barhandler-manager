@@ -270,7 +270,10 @@ def test_a_settings_change_keeps_every_field_it_does_not_name(
     ({"kind": "receipt"}, {"paper_width": 19}, False),             # below the range
     ({"kind": "receipt"}, {"paper_width": 201}, False),            # above the range
     ({"kind": "label", "paper_width": 40, "label_height": 30}, {"kind": "receipt"}, True),
-    ({"kind": "receipt"}, {"kind": "label"}, True),                # stored 58 x 40 is a label size
+    ({"kind": "receipt"}, {"kind": "label"}, False),               # labels name their size
+    ({"kind": "receipt"}, {"kind": "label", "paper_width": 40}, False),
+    ({"kind": "receipt"}, {"kind": "label", "label_height": 30}, False),
+    ({"kind": "label", "paper_width": 40, "label_height": 30}, {"kind": "label", "label_gap": 3}, True),
     ({"kind": "receipt"}, {"kind": "label", "paper_width": 40, "label_height": 30}, True),
     ({"kind": "label", "paper_width": 40, "label_height": 30}, {"label_height": 9}, False),
     ({"kind": "label", "paper_width": 40, "label_height": 30}, {"paper_width": 60}, True),
@@ -328,6 +331,19 @@ def test_a_settings_change_never_rewrites_a_width_it_does_not_name(
     assert to_kitchen.status_code == 200, to_kitchen.text
     assert "paper_width" not in to_escpos.json()["changed"] + to_kitchen.json()["changed"]
     assert to_kitchen.json()["printer"]["paper_width"] == 100
+
+
+def test_a_printer_that_becomes_a_label_printer_names_its_label_size(
+    client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
+) -> None:
+    pid = fake_usb_printer.id
+    _registered(client_with_usb, auth_headers, pid, kind="receipt", paper_width=80)
+
+    response = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers,
+                                     json={"kind": "label", "paper_width": 40})
+
+    assert response.status_code == 422
+    assert "label_height" in response.json()["detail"]["message"]
 
 
 def test_a_settings_change_checks_the_stored_paper_against_the_new_role(tmp_path: Path) -> None:

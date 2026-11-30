@@ -170,7 +170,10 @@ Rules:
   `label_height` or `protocol` is sent: the stored values merged with the
   fields sent, against the new role and language. Every role takes a
   width of 20–200 whole mm; a label printer also a height of 10–200 mm.
-  A field the body does not name is never changed.
+  A printer that becomes a label printer must send both `paper_width`
+  and `label_height` (422 naming the missing field otherwise); a label
+  printer keeps its stored size on other changes. A field the body does
+  not name is never changed.
 - `protocol`: a named language is stored as the operator's choice and is
   kept across later role changes. `auto` drops that choice and detects
   the language as a registration without `protocol` does (model table,

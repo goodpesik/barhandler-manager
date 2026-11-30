@@ -521,8 +521,19 @@ class PrinterRegistry:
     ) -> None:
         """Apply the paper rule to the printer as it will be after `change`:
         the stored values merged with the fields sent, against the new role
-        and language. Nothing the change did not name is rewritten."""
+        and language. Nothing the change did not name is rewritten. A
+        printer that becomes a label printer names its label size: the
+        stored one is a receipt's, not the paper the user has."""
         given = change.model_fields_set
+        becomes_label = (
+            _value(kind) == PrinterKind.label.value
+            and _value(current.kind) != PrinterKind.label.value
+        )
+        missing = sorted({"paper_width", "label_height"} - given) if becomes_label else []
+        if missing:
+            raise ValueError(
+                f"{' and '.join(missing)} (mm) must be sent when a printer becomes a label printer"
+            )
         protocol = updates.get("protocol", current.protocol)
         width = change.paper_width if "paper_width" in given else current.paper_width
         height = change.label_height if "label_height" in given else current.label_height
