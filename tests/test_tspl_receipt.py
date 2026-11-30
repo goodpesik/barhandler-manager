@@ -151,7 +151,7 @@ def test_an_unknown_label_printer_gets_tspl_not_silence(client, auth_headers, mo
 
     r = client.post(
         "/devices/register", headers=auth_headers,
-        json={"id": desc.id, "kind": "label", "paper_width": 40},
+        json={"id": desc.id, "kind": "label", "paper_width": 40, "label_height": 30, "label_height": 30},
     )
 
     assert r.status_code == 200, r.text
@@ -203,7 +203,8 @@ def test_an_operator_who_asked_for_escpos_on_a_label_printer_keeps_it(
 
     r = client.post(
         "/devices/register", headers=auth_headers,
-        json={"id": desc.id, "kind": "label", "protocol": "escpos"},
+        json={"id": desc.id, "kind": "label", "protocol": "escpos",
+              "paper_width": 58, "label_height": 40},
     )
 
     printer = r.json()["printer"]
@@ -232,7 +233,7 @@ def test_a_known_model_is_credited_to_the_table_even_when_the_role_agrees(
 
     r = client.post(
         "/devices/register", headers=auth_headers,
-        json={"id": desc.id, "kind": "label", "paper_width": 40},
+        json={"id": desc.id, "kind": "label", "paper_width": 40, "label_height": 30, "label_height": 30},
     )
 
     printer = r.json()["printer"]
@@ -259,7 +260,7 @@ def _label_entry(**over) -> dict:
             "label": "Network printer 10.0.0.12",
             "network": {"host": "10.0.0.12", "port": 9100},
         },
-        "kind": "label", "paper_width": 40,
+        "kind": "label", "paper_width": 40, "label_height": 30,
         "protocol": "escpos", "protocol_source": "default",
     }
     entry.update(over)
@@ -474,7 +475,7 @@ def _register_tspl_printer(client, auth_headers, monkeypatch, kind: str, pid: in
     client.post("/devices/discover", headers=auth_headers)
     r = client.post(
         "/devices/register", headers=auth_headers,
-        json={"id": desc.id, "kind": kind, "paper_width": 80},
+        json={"id": desc.id, "kind": kind, "paper_width": 80, "label_height": 40},
     )
     assert r.status_code == 200, r.text
     return desc.id

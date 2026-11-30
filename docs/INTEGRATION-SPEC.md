@@ -110,11 +110,14 @@ the same physical printer always lands on the same id.
 ```
 
 - `kind`: `receipt` | `kitchen` | `label`
-- `paper_width`: `58` (32 chars) or `80` (48 chars)
-  (receipt and kitchen printers). A `label` printer ignores it: every
-  `/print/label` job prints at its own `width_mm` × `height_mm` (the label
-  template size); a job without both prints at the 58 × 40 mm sample size,
-  as does the label test print.
+- `paper_width`: `58` (32 chars) or `80` (48 chars) for receipt and
+  kitchen printers. For a `label` printer it is the paper width in whole
+  millimetres (20–200) and is required together with `label_height`
+  (10–200 mm); a request without either, or out of range, is refused
+  with 422. Every `/print/label` job and the label test print use
+  `paper_width` × `label_height`; a `width_mm` / `height_mm` sent with a
+  job is ignored. A label printer stored without `label_height` prints
+  40 mm tall.
 - `render_mode`:
   - `"bitmap"` (default) — every glyph is rasterised through Noto Sans
     Mono and emitted as a `GS v 0` image. Guaranteed correct output on

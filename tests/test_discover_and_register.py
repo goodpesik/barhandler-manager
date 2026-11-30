@@ -190,6 +190,22 @@ def test_register_usb_manual_without_discovery(
     assert saved["printers"][0]["descriptor"]["id"] == expected_id
 
 
+@pytest.mark.parametrize("path, address", [
+    ("/devices/register-usb-manual",
+     {"vendor_id": "0483", "product_id": "5011", "in_ep": "0x81", "out_ep": "0x03"}),
+    ("/devices/register-manual", {"host": "10.0.0.21", "port": 9100}),
+])
+def test_a_manual_label_registration_keeps_its_paper_size(
+    client: TestClient, auth_headers: dict, tmp_registry: Path, path, address,
+) -> None:
+    response = client.post(path, headers=auth_headers, json={
+        **address, "kind": "label", "paper_width": 40, "label_height": 30,
+    })
+    assert response.status_code == 200, response.text
+    printer = response.json()["printer"]
+    assert (printer["paper_width"], printer["label_height"]) == (40, 30)
+
+
 def test_discover_reports_the_usb_scan_it_actually_ran(auth_headers, config):
     """End to end, with nothing stubbed between the scan and the response: the
     field has to describe THIS call's bus, not a report left by another one."""

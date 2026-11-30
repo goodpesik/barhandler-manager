@@ -190,10 +190,12 @@ def test_a_register_that_cannot_be_stored_changes_nothing_in_memory(
     with pytest.raises(OSError):
         registry.register(RegistrationRequest(
             id=second.id, kind=PrinterKind.label, nickname="Етикетки",
+            paper_width=58, label_height=40,
         ))
     with pytest.raises(OSError):
         registry.register(RegistrationRequest(
             id=first_id, kind=PrinterKind.label, nickname="Інша роль",
+            paper_width=58, label_height=40,
         ))
 
     assert [r.model_dump() for r in registry.all_registrations()] == before

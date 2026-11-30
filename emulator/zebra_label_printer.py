@@ -50,8 +50,9 @@ def _banner(args, web_url: str) -> None:
         f'  curl -X POST http://127.0.0.1:{args.manager_port}/devices/register \\\n'
         f'    -H "X-Api-Key: {API_KEY}" -H "Content-Type: application/json" \\\n'
         f'    -d \'{{"id":"<id>","kind":"label","protocol":"{args.protocol}",'
+        f'"paper_width":{args.label_width},"label_height":{args.label_height},'
         f'"label_gap":{args.gap:g}}}\'\n'
-        f'  # the label size comes with every job (the label template)\n\n',
+        f'  # every label job prints on this registered paper size\n\n',
         style="yellow",
     )
     body.append("Localhost (no LAN)? ", style="dim")
@@ -71,6 +72,10 @@ def main() -> None:
     parser.add_argument("--manager-port", type=int, default=9999)
     parser.add_argument("--protocol", choices=("zpl", "epl"), default="zpl",
                         help="language for the register hint / --register entry")
+    parser.add_argument("--label-width", type=int, default=58,
+                        help="label paper width mm (register hint / --register entry)")
+    parser.add_argument("--label-height", type=int, default=40,
+                        help="label paper height mm (register hint / --register entry)")
     parser.add_argument("--gap", type=float, default=2.0,
                         help="gap between labels mm (register hint)")
     parser.add_argument("--register", metavar="PRINTERS_JSON", default=None,
@@ -112,10 +117,9 @@ def main() -> None:
     web_url = f"http://{args.web_host}:{web.server_port}"
 
     if args.register:
-        # The size fields are only the registration's defaults; every label
-        # job carries its template's size.
+        # The registered paper: every label job prints at this size.
         pid = _self_register(Path(args.register), "127.0.0.1", args.port,
-                             58, 40, args.gap, protocol=args.protocol, name="Zebra Emulator")
+                             args.label_width, args.label_height, args.gap, protocol=args.protocol, name="Zebra Emulator")
         console.print(f"[green]Registered[/] id=[bold]{pid}[/] → {args.register} "
                       f"(restart the manager to load it)\n")
 

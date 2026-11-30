@@ -17,7 +17,7 @@ import hashlib
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class PrinterKind(str, Enum):
@@ -116,18 +116,39 @@ class PrinterDescriptor(BaseModel):
     windows: Optional[WindowsSpoolerAddress] = None
 
 
-# A label's size belongs to the label template in the product app, and every
-# label job carries it. The registration keeps no label size of its own: this
-# sample size is printed only when a job comes without one (a manual `curl`)
-# and by the test print of a label printer.
-SAMPLE_LABEL_SIZE_MM = (58, 40)
+# A label printer prints on the paper it was registered with: width x
+# height in whole millimetres, entered by the operator from the roll that is
+# loaded. Every label job and the test print use that size; the size of the
+# label template in the product app is not applied. Bounds match the product
+# app's registration form.
+LABEL_WIDTH_MM_RANGE = (20, 200)
+LABEL_HEIGHT_MM_RANGE = (10, 200)
+# A label printer stored without a height prints this tall.
+DEFAULT_LABEL_HEIGHT_MM = 40
 
 
-def label_size_mm(width_mm: Optional[int], height_mm: Optional[int]) -> tuple[int, int]:
-    """The label size to print: the job's own, else the sample size."""
-    if width_mm and height_mm:
-        return width_mm, height_mm
-    return SAMPLE_LABEL_SIZE_MM
+def check_label_paper(width_mm: Optional[int], height_mm: Optional[int]) -> None:
+    """Refuse a label printer registration without a sane paper size."""
+    for name, value, (low, high) in (
+        ("paper_width", width_mm, LABEL_WIDTH_MM_RANGE),
+        ("label_height", height_mm, LABEL_HEIGHT_MM_RANGE),
+    ):
+        if value is None:
+            raise ValueError(f"{name} (mm) is required for a label printer")
+        if not low <= value <= high:
+            raise ValueError(f"{name} must be {low}..{high} mm for a label printer, got {value}")
+
+
+class LabelPaperRequest(BaseModel):
+    """A registration body: a label printer must name its paper size."""
+
+    @model_validator(mode="after")
+    def _label_paper_is_given(self):
+        kind = getattr(self, "kind", None)
+        if kind == PrinterKind.label:
+            width = self.paper_width if "paper_width" in self.model_fields_set else None
+            check_label_paper(width, self.label_height)
+        return self
 
 
 class PrinterRegistration(BaseModel):
@@ -136,7 +157,7 @@ class PrinterRegistration(BaseModel):
     descriptor: PrinterDescriptor
     kind: PrinterKind = PrinterKind.receipt
     nickname: Optional[str] = None         # e.g. "Бар-чек" / "Кухня"
-    paper_width: int = 58                  # mm: 58 (32 chars) or 80 (48 chars)
+    paper_width: int = 58                  # mm: 58 (32 chars) or 80 (48 chars); label: any width
     render_mode: str = "bitmap"            # "bitmap" (default) | "native"
     code_page: Optional[str] = None        # only used when render_mode=native
     drawer_pin: Optional[int] = 0          # 0 / 1 / None to disable
@@ -149,9 +170,9 @@ class PrinterRegistration(BaseModel):
     # Видно в /devices і в dump_config, щоб підтримка не гадала, чому пристрій
     # говорить саме цією мовою.
     protocol_source: str = "default"
-    # Label-specific layout (used by `/print/label` when protocol=tspl).
-    # Default 48×25mm + 2.25mm gap matches the XP-246B factory roll.
-    label_height: int = 25                 # mm — physical label length
+    # Label paper: `paper_width` x `label_height` (mm) is the size every
+    # label job and the test print use; see check_label_paper.
+    label_height: int = DEFAULT_LABEL_HEIGHT_MM  # mm — physical label length
     label_gap: float = 2.25                # mm — gap between labels
     # Zebra print head width in dots (ZPL / EPL2 only): a wider label is
     # scaled down to it. None → the narrow 2-inch head (448).
@@ -165,7 +186,7 @@ class PrinterRegistration(BaseModel):
         return 48 if self.paper_width >= 80 else 32
 
 
-class RegistrationRequest(BaseModel):
+class RegistrationRequest(LabelPaperRequest):
     """Body for POST /devices/register — frontend sends the discovered
     descriptor back along with its chosen role / nickname / paper config."""
 
