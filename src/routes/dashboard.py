@@ -628,6 +628,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       found_terminals_title: "Знайдені термінали — оберіть банк і зареєструйте",
       fp_role: "Роль",
       fp_paper: "Папір",
+      fp_paper_from_template: "Розмір — із шаблону етикетки (тестовий друк: 58×40 мм)",
       fp_protocol: "Мова",
       proto_auto: "авто",
       ft_nickname: "Псевдонім",
@@ -786,6 +787,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       found_terminals_title: "Found terminals — pick a bank and register",
       fp_role: "Role",
       fp_paper: "Paper",
+      fp_paper_from_template: "Size — from the label template (test print: 58×40 mm)",
       fp_protocol: "Language",
       proto_auto: "auto",
       ft_nickname: "Nickname",
@@ -1061,8 +1063,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
       return "<tr data-id='" + id + "'>"
         + "<td>" + escHtml(d.label || d.product || d.id) + "</td>"
         + "<td>" + escHtml(d.transport || "") + "</td>"
-        + "<td><select class='fp-role'>" + roleOpts + "</select></td>"
-        + "<td><select class='fp-paper'><option value='58'>58</option><option value='80'>80</option></select></td>"
+        + "<td><select class='fp-role' onchange=\"foundRoleChanged(this)\">" + roleOpts + "</select></td>"
+        + "<td class='fp-paper-cell'>" + paperCell("receipt") + "</td>"
         // BH-160 — мова, якою говорити з цим залізом. «Авто» = менеджер сам
         // упізнає модель; вибір руками потрібен лише тоді, коли не впізнав.
         // Селектор саме тут, а не в застосунку: менеджер один, а продуктів
@@ -1080,16 +1082,30 @@ _HTML_TEMPLATE = r"""<!doctype html>
     $("found-printers-panel").style.display = "";
   }
 
+  // A label's size comes from the label template in the product app with
+  // every print job, so a label printer gets no paper choice here.
+  function paperCell(role) {
+    if (role === "label") {
+      return "<span class='fp-paper-note'>" + escHtml(t("fp_paper_from_template")) + "</span>";
+    }
+    return "<select class='fp-paper'><option value='58'>58</option><option value='80'>80</option></select>";
+  }
+
+  function foundRoleChanged(sel) {
+    sel.closest("tr").querySelector(".fp-paper-cell").innerHTML = paperCell(sel.value);
+  }
+
   async function registerFoundPrinter(btn) {
     const tr = btn.closest("tr");
     const id = tr.getAttribute("data-id");
     const kind = tr.querySelector(".fp-role").value;
-    const paper_width = Number(tr.querySelector(".fp-paper").value) || 58;
+    const paperSel = tr.querySelector(".fp-paper");
     const protocol = tr.querySelector(".fp-protocol").value;
     btn.disabled = true;
     btn.textContent = t("btn_registering");
     try {
-      const body = { id, kind, paper_width };
+      const body = { id, kind };
+      if (paperSel) body.paper_width = Number(paperSel.value) || 58;
       // Порожнє значення означає «авто» — не шлемо поле взагалі, щоб сервер
       // узяв його з таблиці моделей, а не отримав порожній рядок як вибір.
       if (protocol) body.protocol = protocol;

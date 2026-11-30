@@ -579,3 +579,107 @@ async def test_a_receipt_on_a_300_dpi_zebra_prints_at_its_physical_size(monkeypa
     blob = b"".join(handle.raw)
     # 58 mm = 384 dots at 8 dots/mm, 576 at 12: 72 bytes a row.
     assert blob.split(b"^GFA,")[1].split(b",")[2] == b"72"
+
+
+# ---------- label size comes from the app's label template ----------
+
+def test_a_label_job_prints_its_own_size_and_falls_back_to_the_sample():
+    from src.models.printer import SAMPLE_LABEL_SIZE_MM, label_size_mm
+
+    assert label_size_mm(40, 25) == (40, 25)
+    assert label_size_mm(None, None) == SAMPLE_LABEL_SIZE_MM == (58, 40)
+    # Half a size is no size: the sample, never a mix with a guessed side.
+    assert label_size_mm(40, None) == SAMPLE_LABEL_SIZE_MM
+
+
+def test_a_label_printer_prints_the_templates_size_on_the_emulator(
+    client, auth_headers, monkeypatch,
+):
+    """End to end over a socket: the Zebra emulator renders what the manager
+    sends. A paper width stored at registration (80) must not leak into a
+    label job; every job prints its template's size, the head still clamps."""
+    import base64
+    import io
+    import threading
+    import time
+
+    from emulator.zebra_printer import make_server
+
+    printed: list[tuple[int, int]] = []
+    server = make_server("127.0.0.1", 0, PrinterState(),
+                         lambda img, _lang, _copies: printed.append(img.size))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        from src.devices import scan
+        from src.models.printer import NetworkAddress, PrinterDescriptor, PrinterTransport
+
+        desc = PrinterDescriptor(
+            id="net-zebra-emu", transport=PrinterTransport.network, label="ZBR3954282",
+            network=NetworkAddress(host="127.0.0.1", port=server.server_address[1]),
+        )
+        monkeypatch.setattr(scan, "discover_usb", lambda **_: [])
+        monkeypatch.setattr(scan, "discover_network", lambda: [desc])
+        monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: None)
+        client.post("/devices/discover", headers=auth_headers)
+        r = client.post("/devices/register", headers=auth_headers, json={
+            "id": desc.id, "kind": "label", "protocol": "zpl", "paper_width": 80,
+        })
+        assert r.status_code == 200, r.text
+
+        def _job(width_mm: int, height_mm: int, *, send_size: bool = True) -> None:
+            buf = io.BytesIO()
+            Image.new("RGB", (width_mm * 8, height_mm * 8), "white").save(buf, "PNG")
+            body = {"image_base64": base64.b64encode(buf.getvalue()).decode()}
+            if send_size:
+                body.update(width_mm=width_mm, height_mm=height_mm)
+            r = client.post("/print/label", headers=auth_headers,
+                            params={"printer_id": desc.id}, json=body)
+            assert r.status_code == 200, r.text
+
+        _job(40, 25)
+        _job(58, 40)
+        _job(100, 50)
+        # A job without a size (a manual curl) gets the sample, not the 80.
+        _job(58, 40, send_size=False)
+        deadline = time.monotonic() + 10
+        while len(printed) < 4 and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        server.shutdown()
+        server.server_close()
+    # 203 dpi: 40x25 mm -> 320x200 dots; 58 mm roll -> 384 printable dots
+    # by 40 mm; a 100 mm label is clamped to the LP 2824 Plus head (448).
+    assert printed == [(320, 200), (384, 320), (448, 400), (384, 320)]
+
+
+def test_the_test_print_of_a_label_printer_uses_the_sample_size(
+    client, auth_headers, monkeypatch,
+):
+    from src.devices.registry import PrinterRegistry
+
+    sent: list[bytes] = []
+
+    class _Device:
+        def is_connected(self):
+            return True
+
+        async def enqueue(self, job, action):
+            class _Esc:
+                def _raw(self, blob):
+                    sent.append(blob)
+            await job(_Esc())
+            return None
+
+    async def _get_device(self, _pid):
+        return _Device()
+
+    monkeypatch.setattr(PrinterRegistry, "get_device", _get_device)
+    monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: None)
+    printer_id = _discover_network(client, auth_headers, monkeypatch, "10.9.0.1")
+    client.post("/devices/register", headers=auth_headers, json={
+        "id": printer_id, "kind": "label", "protocol": "zpl", "paper_width": 80,
+    })
+    r = client.post(f"/devices/{printer_id}/test-print", headers=auth_headers)
+    assert r.status_code == 200, r.text
+    # 58x40 mm sample: 384 dots wide, 320 long; the stored 80 mm is ignored.
+    assert b"^PW384^LL320" in sent[0]
