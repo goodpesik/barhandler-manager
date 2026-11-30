@@ -21,9 +21,10 @@ Workflow (frontend-driven):
 import asyncio
 import logging
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import Field, field_validator
-from typing import Optional
+from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import Field, ValidationError, field_validator
+from typing import Any, Optional
 
 from src.devices import win_queue, zebra
 from src.devices.printer import PrinterUnavailable
@@ -323,20 +324,33 @@ async def register_usb_manual(
 
 @router.patch("/{printer_id}")
 async def change_settings(
-    printer_id: str, payload: PrinterSettingsChange, request: Request,
+    printer_id: str, request: Request, body: Any = Body(...),
 ) -> dict:
     """Change settings of a registered printer without registering it again:
     only the fields sent change, every other one (drawer contact, code page,
     label gap, the Zebra head) stays as stored. Same paper rule as the
-    dashboard and registration (`allowed_paper_widths`). A fiscal_it printer
-    takes only a new nickname.
+    dashboard and registration (`check_paper`). A fiscal_it printer takes
+    only a new nickname: any other field is refused with 409 before its
+    value is validated.
     """
     registry = _registry(request)
     try:
-        target = registry.settings_probe_target(printer_id, payload)
+        registry.check_settable(printer_id, body.keys() if isinstance(body, dict) else ())
     except UnknownPrinter as exc:
         logger.warning("printer settings change refused for %s: unknown printer", printer_id)
         raise HTTPException(status_code=404, detail=str(exc))
+    except SettingsRefused as exc:
+        logger.warning("printer settings change refused for %s: %s", printer_id, exc)
+        raise HTTPException(status_code=409, detail={
+            "code": "setting_not_supported", "message": str(exc),
+        })
+    try:
+        payload = PrinterSettingsChange.model_validate(body)
+    except ValidationError as exc:
+        # The same 422 FastAPI answers for a body it validates itself.
+        errors = exc.errors(include_url=False, include_context=False)
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])} for e in errors], body=body)
+    target = registry.settings_probe_target(printer_id, payload)
     probed = None
     if target is not None:
         probed = await asyncio.to_thread(zebra.probe_descriptor, target)

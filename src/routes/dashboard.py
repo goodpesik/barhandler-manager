@@ -927,7 +927,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
     return '<span class="badge ' + kind + '">' + escHtml(text) + "</span>";
   }
 
+  // The registered printers by id, from the last /devices answer: a scanned
+  // printer that is already registered offers its stored role and paper.
+  let registeredPrinters = {};
+
   function renderPrinters(devices, health) {
+    registeredPrinters = {};
+    (devices?.printers || []).forEach((reg) => {
+      if (reg.descriptor && reg.descriptor.id) registeredPrinters[reg.descriptor.id] = reg;
+    });
     const hmap = {};
     (health?.printers || []).forEach((p) => { hmap[p.id] = p; });
     const rows = (devices?.printers || []).map((reg) => {
@@ -1063,13 +1071,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
     if (!list.length) { $("found-printers-panel").style.display = "none"; return; }
     tb.innerHTML = list.map((d) => {
       const id = escHtml(d.id);
+      const stored = registeredPrinters[d.id] || {};
+      const role = ["receipt", "kitchen", "label"].includes(stored.kind) ? stored.kind : "receipt";
       const roleOpts = [["receipt", t("role_receipt")], ["kitchen", t("role_kitchen")], ["label", t("role_label")]]
-        .map(([v, l]) => "<option value='" + v + "'>" + escHtml(l) + "</option>").join("");
+        .map(([v, l]) => "<option value='" + v + "'" + (v === role ? " selected" : "") + ">" + escHtml(l) + "</option>").join("");
       return "<tr data-id='" + id + "'>"
         + "<td>" + escHtml(d.label || d.product || d.id) + "</td>"
         + "<td>" + escHtml(d.transport || "") + "</td>"
         + "<td><select class='fp-role' onchange=\"foundRoleChanged(this)\">" + roleOpts + "</select></td>"
-        + "<td class='fp-paper-cell'>" + paperCell("receipt") + "</td>"
+        + "<td class='fp-paper-cell'>" + paperCell(role, storedPaper(d.id)) + "</td>"
         // BH-160 — мова, якою говорити з цим залізом. «Авто» = менеджер сам
         // упізнає модель; вибір руками потрібен лише тоді, коли не впізнав.
         // Селектор саме тут, а не в застосунку: менеджер один, а продуктів
@@ -1091,7 +1101,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
   // enters the loaded roll's width and height in whole millimetres.
   const LABEL_WIDTH_MM = [__LABEL_WIDTH_MIN__, __LABEL_WIDTH_MAX__];
   const LABEL_HEIGHT_MM = [__LABEL_HEIGHT_MIN__, __LABEL_HEIGHT_MAX__];
-  // Receipt and kitchen rolls, the server's RECEIPT_PAPER_WIDTHS_MM.
+  // The common receipt rolls, the server's RECEIPT_PAPER_WIDTHS_MM. Any
+  // whole width in LABEL_WIDTH_MM is legal on every role.
   const RECEIPT_PAPER_MM = [__RECEIPT_PAPER_MM__];
 
   function mmInput(cls, title, range, value) {
@@ -1100,18 +1111,37 @@ _HTML_TEMPLATE = r"""<!doctype html>
       + "' style='width:5em'>";
   }
 
-  function paperCell(role) {
+  // The paper a registered printer has stored, else none.
+  function storedPaper(id) {
+    const reg = registeredPrinters[id];
+    if (!reg) return {};
+    return { width: reg.paper_width, height: reg.label_height };
+  }
+
+  // The receipt paper options: the common rolls plus a stored width that is
+  // none of them, so saving the row keeps the width the printer has.
+  function receiptPaperOptions(storedWidth) {
+    const widths = RECEIPT_PAPER_MM.slice();
+    if (Number.isInteger(storedWidth) && !widths.includes(storedWidth)) widths.push(storedWidth);
+    const chosen = widths.includes(storedWidth) ? storedWidth : widths[0];
+    return widths.map((mm) => ({ mm, selected: mm === chosen }));
+  }
+
+  function paperCell(role, stored) {
+    const paper = stored || {};
     if (role === "label") {
-      return mmInput("fp-label-width", t("fp_label_width"), LABEL_WIDTH_MM, 58)
-        + " × " + mmInput("fp-label-height", t("fp_label_height"), LABEL_HEIGHT_MM, 40);
+      return mmInput("fp-label-width", t("fp_label_width"), LABEL_WIDTH_MM, paper.width || 58)
+        + " × " + mmInput("fp-label-height", t("fp_label_height"), LABEL_HEIGHT_MM, paper.height || 40);
     }
     return "<select class='fp-paper'>"
-      + RECEIPT_PAPER_MM.map((mm) => "<option value='" + mm + "'>" + mm + "</option>").join("")
+      + receiptPaperOptions(paper.width).map((o) =>
+        "<option value='" + o.mm + "'" + (o.selected ? " selected" : "") + ">" + o.mm + "</option>").join("")
       + "</select>";
   }
 
   function foundRoleChanged(sel) {
-    sel.closest("tr").querySelector(".fp-paper-cell").innerHTML = paperCell(sel.value);
+    const tr = sel.closest("tr");
+    tr.querySelector(".fp-paper-cell").innerHTML = paperCell(sel.value, storedPaper(tr.getAttribute("data-id")));
   }
 
   // A whole number of millimetres inside the range, else null.
@@ -1146,7 +1176,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     btn.textContent = t("btn_registering");
     try {
       const body = { id, kind };
-      if (paperSel) body.paper_width = Number(paperSel.value) || 58;
+      if (paperSel) body.paper_width = Number(paperSel.value);
       if (labelPaper) Object.assign(body, labelPaper);
       // Порожнє значення означає «авто» — не шлемо поле взагалі, щоб сервер
       // узяв його з таблиці моделей, а не отримав порожній рядок як вибір.

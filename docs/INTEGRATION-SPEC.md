@@ -111,13 +111,11 @@ the same physical printer always lands on the same id.
 ```
 
 - `kind`: `receipt` | `kitchen` | `label`
-- `paper_width`: `58` (32 chars) or `80` (48 chars) for receipt and
-  kitchen printers that speak ESC/POS; 20–200 mm for a receipt or kitchen
-  printer that speaks a label language (`tspl` / `zpl` / `epl`), which
-  prints each job as a label that wide. Any other receipt or kitchen
-  width is accepted and stored as the nearest allowed one (58 or 80 on
-  ESC/POS, the nearer one on a tie), with a warning in `bhm.log`. For a `label` printer it is the paper width in whole
-  millimetres (20–200) and is required together with `label_height`
+- `paper_width`: the paper width in whole millimetres, 20–200 for a
+  receipt, kitchen or label printer in every language; it is stored
+  exactly as sent. A width of 80 mm or more prints 48 characters per
+  line, a narrower one 32. A width out of range is refused with 422. For
+  a `label` printer it is required together with `label_height`
   (10–200 mm); a request without either, or out of range, is refused
   with 422. Every `/print/label` job and the label test print use
   `paper_width` × `label_height`; a `width_mm` / `height_mm` sent with a
@@ -157,7 +155,7 @@ contact, code page, render mode, label gap, Zebra head) stays as it is.
 |---|---|---|
 | `kind` | `receipt` \| `kitchen` \| `label` | refused |
 | `nickname` | text, up to 100 characters | clears the name |
-| `paper_width` | receipt / kitchen on ESC/POS: `58` or `80`; label, or receipt / kitchen on a label language: 20–200 mm | refused |
+| `paper_width` | 20–200 mm on every role and language | refused |
 | `label_height` | 10–200 mm on every role | refused |
 | `label_gap` | 0–20 mm | refused |
 | `protocol` | `escpos` \| `tspl` \| `zpl` \| `epl` (operator's choice), `auto` (detect again) | refused |
@@ -169,13 +167,10 @@ Rules:
 
 - The paper rule is the registration's and is checked on the printer as
   it will be after the change, whenever `kind`, `paper_width`,
-  `label_height` or `protocol` is sent: a receipt or kitchen printer on
-  ESC/POS prints on 58 or 80 mm, on a label language on 20–200 mm; a
-  label printer on 20–200 × 10–200 whole mm. A printer that becomes a
-  label printer must send both `paper_width` and `label_height`. A stored
-  width outside the rule that the body does not name is first moved to
-  the nearest allowed one, as at registration, and is listed in
-  `changed`. A `paper_width` sent outside the rule is refused.
+  `label_height` or `protocol` is sent: the stored values merged with the
+  fields sent, against the new role and language. Every role takes a
+  width of 20–200 whole mm; a label printer also a height of 10–200 mm.
+  A field the body does not name is never changed.
 - `protocol`: a named language is stored as the operator's choice and is
   kept across later role changes. `auto` drops that choice and detects
   the language as a registration without `protocol` does (model table,
@@ -186,7 +181,7 @@ Rules:
   the new role. A Zebra keeps the head resolution it reported at
   registration.
 - A `fiscal_it` printer takes only `nickname`; any other field is refused
-  with 409 `setting_not_supported`.
+  with 409 `setting_not_supported` before its value is checked.
 - An empty body, an unknown field, a value outside the table or a paper
   the role cannot print on → 422 (`invalid_paper` for the paper rule).
   Unknown id → 404.

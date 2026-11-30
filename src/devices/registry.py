@@ -33,7 +33,6 @@ from src.models.printer import (
     OperatorRole,
     PrinterSettingsChange,
     check_paper,
-    supported_paper_width,
     PrintProtocol,
     PrinterDescriptor,
     PrinterKind,
@@ -407,20 +406,13 @@ class PrinterRegistry:
         else:
             protocol, protocol_source = _detected_protocol(descriptor, req.kind, probe)
         head_dots, head_dots_per_mm = _zebra_head(protocol, descriptor, probe)
-        # Released apps send a receipt printer the width it had as a label
-        # printer: store the nearest width the paper rule allows, so a later
-        # settings change never meets a printer that is already off the rule.
-        paper_width = supported_paper_width(req.kind, protocol, req.paper_width)
-        if paper_width != req.paper_width:
-            logger.warning(
-                "printer %s: paper width %s mm is not supported for a %s printer speaking %s; stored as %s mm",
-                descriptor.id, req.paper_width, _value(req.kind), _value(protocol), paper_width,
-            )
+        # The width is stored exactly as sent: the request model has already
+        # refused one outside the paper rule (`check_paper`).
         kwargs = dict(
             descriptor=descriptor,
             kind=req.kind,
             nickname=req.nickname,
-            paper_width=paper_width,
+            paper_width=req.paper_width,
             render_mode=req.render_mode,
             code_page=req.code_page,
             drawer_pin=req.drawer_pin,
@@ -456,6 +448,20 @@ class PrinterRegistry:
             return None
         return self._probe_target(printer_id, _changed(current, change, "kind"))
 
+    def check_settable(self, printer_id: str, names) -> PrinterRegistration:
+        """The stored printer, when every setting in `names` may be changed on
+        it. Raises UnknownPrinter, or SettingsRefused for anything but a
+        nickname on a fiscal_it printer: its language, paper and render are
+        its own protocol's, not the operator's. The route asks this before it
+        validates the values, so such a field is refused whatever it holds."""
+        current = self.get_registration(printer_id)
+        refused = set(names) - {"nickname"}
+        if _value(current.kind) not in OPERATOR_ROLES and refused:
+            raise SettingsRefused(
+                f"a {_value(current.kind)} printer takes only a new nickname, not {sorted(refused)}"
+            )
+        return current
+
     def change_settings(
         self,
         printer_id: str,
@@ -470,14 +476,8 @@ class PrinterRegistry:
         fiscal_it printer) or ValueError (paper the role and language cannot
         print on).
         """
-        current = self.get_registration(printer_id)
         given = change.model_fields_set
-        if _value(current.kind) not in OPERATOR_ROLES and given - {"nickname"}:
-            # The fiscal printer's language, paper and render are its own
-            # protocol's, not the operator's.
-            raise SettingsRefused(
-                f"a {_value(current.kind)} printer takes only a new nickname, not {sorted(given - {'nickname'})}"
-            )
+        current = self.check_settable(printer_id, given)
         kind = _changed(current, change, "kind")
         updates = {
             name: getattr(change, name)
@@ -519,38 +519,13 @@ class PrinterRegistry:
     def _check_changed_paper(
         current: PrinterRegistration, change: PrinterSettingsChange, kind, updates: dict,
     ) -> None:
-        """Apply the paper rule to the printer as it will be after `change`.
-
-        A width stored before the rule existed (released versions stored any
-        width) is first moved to the nearest one the CURRENT role and language
-        allow, as registration does now; a width the change names is taken
-        as sent. A printer that becomes a label printer names its label size:
-        the stored one is a receipt's.
-        """
+        """Apply the paper rule to the printer as it will be after `change`:
+        the stored values merged with the fields sent, against the new role
+        and language. Nothing the change did not name is rewritten."""
         given = change.model_fields_set
         protocol = updates.get("protocol", current.protocol)
-        becomes_label = (
-            _value(kind) == PrinterKind.label.value
-            and _value(current.kind) != PrinterKind.label.value
-        )
-        if "paper_width" in given:
-            width = change.paper_width
-        elif becomes_label:
-            width = None
-        else:
-            width = supported_paper_width(current.kind, current.protocol, current.paper_width)
-            if width != current.paper_width:
-                logger.warning(
-                    "printer %s: stored paper width %s mm is not supported for a %s printer speaking %s; "
-                    "stored as %s mm",
-                    current.descriptor.id, current.paper_width, _value(current.kind),
-                    _value(current.protocol), width,
-                )
-                updates["paper_width"] = width
-        if "label_height" in given:
-            height = change.label_height
-        else:
-            height = None if becomes_label else current.label_height
+        width = change.paper_width if "paper_width" in given else current.paper_width
+        height = change.label_height if "label_height" in given else current.label_height
         check_paper(kind, protocol, width, height)
 
     def _commit(self, registrations: Dict[str, PrinterRegistration]) -> None:

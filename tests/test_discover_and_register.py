@@ -266,12 +266,11 @@ def test_a_settings_change_keeps_every_field_it_does_not_name(
 
 @pytest.mark.parametrize("stored, change, accepted", [
     ({"kind": "receipt"}, {"paper_width": 80}, True),
-    ({"kind": "receipt"}, {"paper_width": 72}, False),             # not a receipt roll
-    ({"kind": "label", "paper_width": 40, "label_height": 30}, {"kind": "receipt"}, False),
-    ({"kind": "label", "paper_width": 40, "label_height": 30},
-     {"kind": "kitchen", "paper_width": 80}, True),
-    ({"kind": "receipt"}, {"kind": "label"}, False),               # labels name their size
-    ({"kind": "receipt"}, {"kind": "label", "paper_width": 40}, False),
+    ({"kind": "receipt"}, {"paper_width": 72}, True),              # the paper loaded is the paper
+    ({"kind": "receipt"}, {"paper_width": 19}, False),             # below the range
+    ({"kind": "receipt"}, {"paper_width": 201}, False),            # above the range
+    ({"kind": "label", "paper_width": 40, "label_height": 30}, {"kind": "receipt"}, True),
+    ({"kind": "receipt"}, {"kind": "label"}, True),                # stored 58 x 40 is a label size
     ({"kind": "receipt"}, {"kind": "label", "paper_width": 40, "label_height": 30}, True),
     ({"kind": "label", "paper_width": 40, "label_height": 30}, {"label_height": 9}, False),
     ({"kind": "label", "paper_width": 40, "label_height": 30}, {"paper_width": 60}, True),
@@ -298,55 +297,55 @@ def test_a_settings_change_takes_the_paper_the_role_prints_on(
         assert listed == before
 
 
-def test_a_registration_with_a_label_printers_width_is_stored_on_the_paper_rule(
+@pytest.mark.parametrize("width, status", [(43, 200), (112, 200), (19, 422), (201, 422)])
+def test_a_registration_stores_the_width_it_is_sent(
     client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
-    caplog: pytest.LogCaptureFixture,
+    width, status,
 ) -> None:
-    """Released apps change a role by registering again with the width the
-    printer had as a label printer: the registration still succeeds, stores
-    the nearest supported roll, and a later role change is not refused for a
-    width nobody touched."""
-    pid = fake_usb_printer.id
-    with caplog.at_level(logging.WARNING):
-        printer = _registered(client_with_usb, auth_headers, pid, kind="receipt", paper_width=43)
+    """Whatever paper the printer has is what is stored; only a width outside
+    the range is refused."""
+    client_with_usb.post("/devices/discover", headers=auth_headers)
+    response = client_with_usb.post("/devices/register", headers=auth_headers, json={
+        "id": fake_usb_printer.id, "kind": "receipt", "paper_width": width,
+    })
 
-    to_kitchen = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"kind": "kitchen"})
-    resized = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"paper_width": 40})
-
-    assert printer["paper_width"] == 58
-    assert any("stored as 58 mm" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
-    assert to_kitchen.status_code == 200, to_kitchen.text
-    assert resized.status_code == 422
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.json()["printer"]["paper_width"] == width
 
 
-def test_a_receipt_printer_speaking_a_label_language_keeps_its_label_width(
+def test_a_settings_change_never_rewrites_a_width_it_does_not_name(
     client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
 ) -> None:
-    """A receipt job on a TSPL printer prints a label paper_width wide, so the
-    rule takes a label width there and refuses it once the language is ESC/POS."""
     pid = fake_usb_printer.id
-    printer = _registered(client_with_usb, auth_headers, pid, kind="receipt", protocol="tspl", paper_width=40)
+    _registered(client_with_usb, auth_headers, pid, kind="receipt", protocol="tspl", paper_width=100)
 
-    to_kitchen = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"kind": "kitchen"})
     to_escpos = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"protocol": "escpos"})
+    to_kitchen = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers,
+                                       json={"kind": "kitchen", "label_height": 50})
 
-    assert printer["paper_width"] == 40
+    assert to_escpos.status_code == 200, to_escpos.text
     assert to_kitchen.status_code == 200, to_kitchen.text
-    assert to_escpos.status_code == 422
+    assert "paper_width" not in to_escpos.json()["changed"] + to_kitchen.json()["changed"]
+    assert to_kitchen.json()["printer"]["paper_width"] == 100
 
 
-def test_a_width_stored_before_the_rule_moves_to_the_nearest_roll_on_a_change(tmp_path: Path) -> None:
+def test_a_settings_change_checks_the_stored_paper_against_the_new_role(tmp_path: Path) -> None:
+    """A label height stored by an older version is fine on a receipt printer
+    and refused once the printer becomes a label printer."""
     from src.devices.registry import PrinterRegistry
     from src.models.printer import PrinterSettingsChange
 
     registry = PrinterRegistry(tmp_path / "printers.json")
     desc = PrinterDescriptor(id="r1", transport=PrinterTransport.network, label="Network printer 10.0.0.9")
-    registry._commit({"r1": PrinterRegistration(descriptor=desc, kind="receipt", paper_width=75)})
+    registry._commit({"r1": PrinterRegistration(descriptor=desc, kind="receipt", paper_width=75, label_height=5)})
 
-    reg, changed = registry.change_settings("r1", PrinterSettingsChange(kind="kitchen"))
+    _, changed = registry.change_settings("r1", PrinterSettingsChange(kind="kitchen"))
+    with pytest.raises(ValueError, match="label_height"):
+        registry.change_settings("r1", PrinterSettingsChange(kind="label"))
 
-    assert (reg.kind, reg.paper_width) == ("kitchen", 80)
-    assert changed["paper_width"] == (75, 80)
+    assert set(changed) == {"kind"}
+    assert registry.get_registration("r1").kind == "kitchen"
 
 
 def test_a_registration_takes_the_values_released_versions_sent(
@@ -441,6 +440,8 @@ def test_a_settings_change_for_an_unknown_printer_or_without_the_key_is_refused(
     ({"paper_width": 58}, 409),
     ({"render_mode": "native"}, 409),
     ({"drawer_pin": 1}, 409),
+    ({"label_height": 99999}, 409),                 # refused before its value is checked
+    ({"kind": "bogus"}, 409),
     ({"nickname": "RT", "protocol": "auto"}, 409),
     ({"nickname": "RT"}, 200),
 ])
