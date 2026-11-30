@@ -219,7 +219,8 @@ def _spooler_test_print(
     client.post("/devices/discover", headers=auth_headers)
     r = client.post(
         "/devices/register", headers=auth_headers,
-        json={"id": desc.id, "kind": kind, "paper_width": 58, "render_mode": "native"},
+        json={"id": desc.id, "kind": kind, "paper_width": 58, "label_height": 40,
+              "render_mode": "native"},
     )
     assert r.status_code == 200, r.text
 

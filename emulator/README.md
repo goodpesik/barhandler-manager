@@ -1,6 +1,6 @@
 # Emulators (local test tools)
 
-This package holds two device-side emulators so you can exercise the full
+This package holds device-side emulators so you can exercise the full
 manager flow with no hardware:
 
 | Run | Emulates | What you do |
@@ -8,6 +8,7 @@ manager flow with no hardware:
 | `python3 -m emulator` | **POS terminal** — any supported bank (SSI / Privat / PosAPI / BPOS / Oschad) | pick a bank, approve / decline / cancel charges **and refunds** from a console menu |
 | `python3 -m emulator.printer` | **ESC/POS thermal printer** (RAW/9100) | watch receipts render live in your browser |
 | `python3 -m emulator.label_printer` | **TSPL label printer** (RAW/9100) | watch labels render live in your browser |
+| `python3 -m emulator.zebra_label_printer` | **Zebra LP 2824 Plus** (ZPL II + EPL2, RAW/9100) | watch labels render live in your browser; a TSPL job pauses it like the real printer |
 | `python3 -m emulator.fiscal_epos` | **Epson RT fiscal printer** (Fiscal ePOS-Print / EpsonFPMate, HTTP) | watch Documenti Commerciali render live; test Z/X + error 17 |
 
 ---
@@ -147,6 +148,129 @@ python -m emulator.label_printer --register printers.json    # 127.0.0.1:9100 la
 
 Then print a label from the app (or `POST /devices/<id>/test-print`) and
 it appears in the viewer instantly. Wire detail → `label-emulator.log`.
+
+---
+
+# Емулятор Zebra LP 2824 Plus (ZPL II / EPL2)
+
+Те саме, що й емулятор TSPL вище, але для принтера етикеток **Zebra
+LP 2824 Plus**. Емулятор слухає RAW-порт 9100, як мережевий Zebra, сам
+визначає мову кожного завдання — ZPL II (`^XA … ^XZ`) або EPL2 (`N`, `q`,
+`Q`, `GW`, `A`, `B`, `P`) — і показує кожну етикетку на **веб-сторінці**
+(найновіша — першою). На диск нічого не пишеться, етикетки зберігаються
+лише в пам'яті.
+
+Поведінка, як у LP 2824 Plus:
+
+- 203 dpi (8 точок/мм), найбільша ширина друку 448 точок (56 мм);
+- відповідає на запити стану: `~HS` (три рядки стану, прапорець паузи),
+  `~HI` (`LP2824 Plus,V61.17.17Z,8,8176KB`), EPL2 `UQ`;
+- завдання TSPL (або нерозпізнані дані) переводить принтер у стан
+  «пауза»: нічого не друкується, наступні завдання відкидаються, `~HS`
+  повертає прапорець паузи `1`. Сторінка показує паузу та її причину і
+  кнопку **«Feed — продовжити друк»** (аналог кнопки Feed на принтері).
+
+Узгодженість з Device Handler перевіряє `tests/test_zebra_labels.py`:
+Device Handler друкує на емулятор, а тест читає етикетки зі сторінки
+емулятора.
+
+> **Лише для локальної перевірки.** Device Handler емулятор не імпортує.
+
+| Мова | Команди |
+|---|---|
+| ZPL II | `^XA ^XZ ^PW ^LL ^LH ^PO ^FO ^FT ^A ^CF ^CI (28 = UTF-8, 33 = Windows-1251) ^FH ^FD ^FS ^GB ^GFA/^GFB (hex, стиснення ZPL, :Z64:, :B64:) ~DG ^XG ^BY ^BE ^BC ^PQ ~HS ~HI ~PS ~JA`; `^MN ^MT ^MD ^PR ^MM ^LT ^LS` приймаються без впливу на зображення |
+| EPL2 | `N q Q R ZT ZB I8 A B (E30 = EAN-13, решта — Code 128) GW LO X P UQ` |
+
+Графіка: у ZPL `^GF` біт 1 — чорна точка; у EPL2 `GW` біт 0 — чорна точка.
+Штрихкоди EAN-13 і Code 128 малюються повноцінними штрихкодами з підписом.
+Текст малюється шрифтом Noto Sans Mono з репозиторію, кирилиця
+відображається при `^CI28` (ZPL) або `I8,C,001` (EPL2). Шрифти принтера не
+відтворюються точно: розміри тексту наближені.
+
+## Встановлення і запуск
+
+macOS (Термінал):
+
+```sh
+cd barhandler-manager
+python3 -m pip install -r emulator/requirements.txt
+python3 -m emulator.zebra_label_printer    # RAW 0.0.0.0:9100, сторінка на :8091
+```
+
+Windows (`cmd`; Python 3 з <https://www.python.org/downloads/>, позначка
+«Add python.exe to PATH»):
+
+```bat
+cd barhandler-manager
+pip install -r emulator\requirements.txt
+python -m emulator.zebra_label_printer
+```
+
+Відкрити сторінку, яку друкує емулятор (типово <http://127.0.0.1:8091>).
+Параметри: `--host`/`--port` (RAW-порт, типово `0.0.0.0:9100`),
+`--web-host`/`--web-port` (сторінка, типово `127.0.0.1:8091`),
+`--protocol {zpl,epl}` (мова в підказці реєстрації та в записі
+`--register`, типово `zpl`), `--label-width`/`--label-height` (розмір
+паперу в мм для підказки реєстрації та запису `--register`, типово
+58×40), `--gap` (мм, підказка реєстрації),
+`--manager-port`, `--register`. Журнал — `zebra-emulator.log` у поточній
+папці. Якщо macOS запитує дозвіл на вхідні з'єднання для Python —
+дозволити.
+
+> Усі емулятори принтерів типово слухають RAW-порт 9100. Якщо порт
+> зайнятий (наприклад, уже запущено емулятор TSPL), емулятор Zebra займає
+> наступний вільний (9101/9102) і повідомляє про це. Пошук Device Handler
+> опитує 9100–9102, тож знаходить обидва. Так само сторінка переходить на
+> наступний вільний порт, якщо 8091 зайнятий.
+
+## Підключення до Device Handler
+
+Device Handler шукає мережеві принтери в своїй мережі /24 і адресу
+`127.0.0.1` пропускає, тому емулятор слухає `0.0.0.0` і знаходиться за
+мережевою адресою комп'ютера.
+
+1. Відкрити Device Handler (`http://127.0.0.1:9999`) → «Сканувати
+   принтери». У списку знайдених — `Network printer <адреса>`.
+2. «Роль» — **Етикетка**, «Мова» — **ZPL (Zebra)** (або **EPL2 (Zebra)**)
+   → «Зареєструвати». У колонці «Папір» для етикетки вказати ширину та
+   висоту паперу в цілих міліметрах (типово 58×40) — розмір рулону, що
+   заправлений у принтер. Кожна етикетка та тестовий друк друкуються на
+   папері цього розміру; розмір шаблону етикетки Petshandler не
+   застосовується. Мову слід обрати вручну: запит ідентифікації Zebra
+   (`~HI`) Device Handler надсилає лише принтеру, назва якого вказує на
+   Zebra, а `Network printer <адреса>` такою назвою не є.
+3. Друк етикетки з Petshandler або тестовий друк —
+   етикетка з'являється на сторінці емулятора.
+
+**Лише цей комп'ютер, без мережі?** Записати реєстрацію напряму і
+перезапустити Device Handler:
+
+```sh
+python3 -m emulator.zebra_label_printer --register printers.json
+```
+
+**Windows, через диспетчер друку.** Щоб завдання проходили тим самим
+шляхом, що й у клієнта: «Принтери та сканери» → «Додати пристрій» →
+«Потрібного принтера немає в списку» → «Додати принтер за TCP/IP-адресою»
+→ «Пристрій TCP/IP», адреса `127.0.0.1`, без опитування принтера; порт
+«Особливий» → протокол **Raw**, порт **9100**; драйвер **Generic / Text
+Only**; назва з «Zebra», наприклад `Zebra LP2824 Plus (емулятор)` — за
+назвою Device Handler визначає мову ZPL. Пробну сторінку Windows не
+друкувати: вона надходить як текст і переводить емулятор у паузу.
+
+**macOS, друк з інших програм** (Device Handler черга CUPS не потрібна):
+
+```sh
+lpadmin -p ZebraEmu -E -v socket://127.0.0.1:9100 -m raw
+```
+
+Пробна сторінка CUPS теж переводить емулятор у паузу.
+
+## Як зняти паузу
+
+- кнопка **«Feed — продовжити друк»** на сторінці емулятора;
+- або ZPL-команда `~PS` (відновити друк) чи `~JA` (скасувати все);
+- або перезапуск емулятора (Ctrl+C і запуск знову).
 
 ---
 

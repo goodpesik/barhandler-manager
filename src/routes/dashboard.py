@@ -14,6 +14,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
 from src.constants import DEFAULT_API_KEY
+from src.models.printer import LABEL_HEIGHT_MM_RANGE, LABEL_WIDTH_MM_RANGE
 
 router = APIRouter()
 
@@ -628,6 +629,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
       found_terminals_title: "Знайдені термінали — оберіть банк і зареєструйте",
       fp_role: "Роль",
       fp_paper: "Папір",
+      fp_label_width: "Ширина, мм",
+      fp_label_height: "Висота, мм",
+      fp_label_size_invalid: "Вкажіть розмір паперу етикетки в цілих міліметрах: ширина {wmin}–{wmax}, висота {hmin}–{hmax}.",
       fp_protocol: "Мова",
       proto_auto: "авто",
       ft_nickname: "Псевдонім",
@@ -786,6 +790,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
       found_terminals_title: "Found terminals — pick a bank and register",
       fp_role: "Role",
       fp_paper: "Paper",
+      fp_label_width: "Width, mm",
+      fp_label_height: "Height, mm",
+      fp_label_size_invalid: "Enter the label paper size in whole millimetres: width {wmin}–{wmax}, height {hmin}–{hmax}.",
       fp_protocol: "Language",
       proto_auto: "auto",
       ft_nickname: "Nickname",
@@ -1061,8 +1068,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
       return "<tr data-id='" + id + "'>"
         + "<td>" + escHtml(d.label || d.product || d.id) + "</td>"
         + "<td>" + escHtml(d.transport || "") + "</td>"
-        + "<td><select class='fp-role'>" + roleOpts + "</select></td>"
-        + "<td><select class='fp-paper'><option value='58'>58</option><option value='80'>80</option></select></td>"
+        + "<td><select class='fp-role' onchange=\"foundRoleChanged(this)\">" + roleOpts + "</select></td>"
+        + "<td class='fp-paper-cell'>" + paperCell("receipt") + "</td>"
         // BH-160 — мова, якою говорити з цим залізом. «Авто» = менеджер сам
         // упізнає модель; вибір руками потрібен лише тоді, коли не впізнав.
         // Селектор саме тут, а не в застосунку: менеджер один, а продуктів
@@ -1071,6 +1078,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
         + "<option value=''>" + escHtml(t("proto_auto")) + "</option>"
         + "<option value='escpos'>ESC/POS</option>"
         + "<option value='tspl'>TSPL</option>"
+        + "<option value='zpl'>ZPL (Zebra)</option>"
+        + "<option value='epl'>EPL2 (Zebra)</option>"
         + "</select></td>"
         + "<td><button class='btn btn-update' onclick=\"registerFoundPrinter(this)\">" + escHtml(t("btn_register")) + "</button></td>"
         + "</tr>";
@@ -1078,16 +1087,63 @@ _HTML_TEMPLATE = r"""<!doctype html>
     $("found-printers-panel").style.display = "";
   }
 
+  // A label printer prints on the paper it is registered with: the operator
+  // enters the loaded roll's width and height in whole millimetres.
+  const LABEL_WIDTH_MM = [__LABEL_WIDTH_MIN__, __LABEL_WIDTH_MAX__];
+  const LABEL_HEIGHT_MM = [__LABEL_HEIGHT_MIN__, __LABEL_HEIGHT_MAX__];
+
+  function mmInput(cls, title, range, value) {
+    return "<input type='number' class='" + cls + "' min='" + range[0] + "' max='" + range[1]
+      + "' step='1' value='" + value + "' title='" + escHtml(title) + "' aria-label='" + escHtml(title)
+      + "' style='width:5em'>";
+  }
+
+  function paperCell(role) {
+    if (role === "label") {
+      return mmInput("fp-label-width", t("fp_label_width"), LABEL_WIDTH_MM, 58)
+        + " × " + mmInput("fp-label-height", t("fp_label_height"), LABEL_HEIGHT_MM, 40);
+    }
+    return "<select class='fp-paper'><option value='58'>58</option><option value='80'>80</option></select>";
+  }
+
+  function foundRoleChanged(sel) {
+    sel.closest("tr").querySelector(".fp-paper-cell").innerHTML = paperCell(sel.value);
+  }
+
+  // A whole number of millimetres inside the range, else null.
+  function wholeMm(raw, range) {
+    const text = String(raw).trim();
+    if (!/^[0-9]+$/.test(text)) return null;
+    const mm = Number(text);
+    return mm >= range[0] && mm <= range[1] ? mm : null;
+  }
+
   async function registerFoundPrinter(btn) {
     const tr = btn.closest("tr");
     const id = tr.getAttribute("data-id");
     const kind = tr.querySelector(".fp-role").value;
-    const paper_width = Number(tr.querySelector(".fp-paper").value) || 58;
+    const paperSel = tr.querySelector(".fp-paper");
     const protocol = tr.querySelector(".fp-protocol").value;
+    let labelPaper = null;
+    if (kind === "label") {
+      labelPaper = {
+        paper_width: wholeMm(tr.querySelector(".fp-label-width").value, LABEL_WIDTH_MM),
+        label_height: wholeMm(tr.querySelector(".fp-label-height").value, LABEL_HEIGHT_MM),
+      };
+      if (labelPaper.paper_width === null || labelPaper.label_height === null) {
+        showToast(t("fp_label_size_invalid", {
+          wmin: LABEL_WIDTH_MM[0], wmax: LABEL_WIDTH_MM[1],
+          hmin: LABEL_HEIGHT_MM[0], hmax: LABEL_HEIGHT_MM[1],
+        }), "err");
+        return;
+      }
+    }
     btn.disabled = true;
     btn.textContent = t("btn_registering");
     try {
-      const body = { id, kind, paper_width };
+      const body = { id, kind };
+      if (paperSel) body.paper_width = Number(paperSel.value) || 58;
+      if (labelPaper) Object.assign(body, labelPaper);
       // Порожнє значення означає «авто» — не шлемо поле взагалі, щоб сервер
       // узяв його з таблиці моделей, а не отримав порожній рядок як вибір.
       if (protocol) body.protocol = protocol;
@@ -1765,5 +1821,11 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
 @router.get("/", response_class=HTMLResponse, include_in_schema=False)
 async def dashboard(_request: Request) -> HTMLResponse:
-    body = _HTML_TEMPLATE.replace("__API_KEY__", DEFAULT_API_KEY)
+    body = (
+        _HTML_TEMPLATE.replace("__API_KEY__", DEFAULT_API_KEY)
+        .replace("__LABEL_WIDTH_MIN__", str(LABEL_WIDTH_MM_RANGE[0]))
+        .replace("__LABEL_WIDTH_MAX__", str(LABEL_WIDTH_MM_RANGE[1]))
+        .replace("__LABEL_HEIGHT_MIN__", str(LABEL_HEIGHT_MM_RANGE[0]))
+        .replace("__LABEL_HEIGHT_MAX__", str(LABEL_HEIGHT_MM_RANGE[1]))
+    )
     return HTMLResponse(body)

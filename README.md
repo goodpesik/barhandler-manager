@@ -53,7 +53,7 @@
 | Лейбл принтери | ESC/POS | 48 мм, 58 мм |
 | POS-термінали | SSI ECR / PrivatBank JSON / Printec PosAPI / BPOS / Oschad ECR | — |
 
-Протестовано на: STMicro-class 58 мм USB, Epson TM-i (мережа), Xprinter XP-246B (48 мм USB лейбл). ZPL/TSPL принтери (Zebra, TSC) не підтримуються.
+Протестовано на: STMicro-class 58 мм USB, Epson TM-i (мережа), Xprinter XP-246B (48 мм USB лейбл, TSPL). Принтери етикеток Zebra (ZPL II / EPL2) — на емуляторі `python3 -m emulator.zebra_label_printer` (див. `emulator/README.md`, розділ «Емулятор Zebra LP 2824 Plus»); друк на фізичному Zebra ще не перевірявся. Принтери TSC не підтримуються.
 
 ### Встановлення
 
@@ -285,7 +285,7 @@ Local HTTP bridge between a browser-based POS app and hardware on the same machi
 | Label printers | ESC/POS | 48 mm, 58 mm |
 | POS terminals | SSI ECR / PrivatBank JSON / Printec PosAPI / BPOS / Oschad ECR | — |
 
-Tested on: STMicro-class 58 mm USB, Epson TM-i (network), Xprinter XP-246B (48 mm USB label). ZPL/TSPL printers (Zebra, TSC) are not supported.
+Tested on: STMicro-class 58 mm USB, Epson TM-i (network), Xprinter XP-246B (48 mm USB label, TSPL). Zebra label printers (ZPL II / EPL2) — on the emulator `python3 -m emulator.zebra_label_printer` (see `emulator/README.md`, «Емулятор Zebra LP 2824 Plus»); not yet checked on a physical Zebra. TSC printers are not supported.
 
 ### Install
 

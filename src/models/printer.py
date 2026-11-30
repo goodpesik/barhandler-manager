@@ -17,7 +17,7 @@ import hashlib
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class PrinterKind(str, Enum):
@@ -51,10 +51,23 @@ class PrintProtocol(str, Enum):
     Operators can flip an XP-246B to ESC/POS via the Xprinter Diag
     Tool, but TSPL is the better default for label printers because
     it has proper label/gap awareness and tear-off positioning.
+
+    Zebra desktop label printers (LP/TLP 2824/2844, GK/GC/GX420, ZD...)
+    speak neither ESC/POS nor TSPL: they take ZPL II, and the older ones
+    without "Plus" in the name take EPL2 only.
     """
 
     escpos = "escpos"
     tspl = "tspl"
+    zpl = "zpl"
+    epl = "epl"
+
+
+# Protocols that print a whole label per job (one bitmap, no ESC/POS bytes).
+LABEL_LANGUAGES = frozenset({PrintProtocol.tspl.value, PrintProtocol.zpl.value, PrintProtocol.epl.value})
+# Zebra languages: the pre-job status query is ~HS (ZPL) or none (EPL2),
+# never the ESC/POS DLE EOT.
+ZEBRA_LANGUAGES = frozenset({PrintProtocol.zpl.value, PrintProtocol.epl.value})
 
 
 class UsbAddress(BaseModel):
@@ -103,13 +116,48 @@ class PrinterDescriptor(BaseModel):
     windows: Optional[WindowsSpoolerAddress] = None
 
 
+# A label printer prints on the paper it was registered with: width x
+# height in whole millimetres, entered by the operator from the roll that is
+# loaded. Every label job and the test print use that size; the size of the
+# label template in the product app is not applied. Bounds match the product
+# app's registration form.
+LABEL_WIDTH_MM_RANGE = (20, 200)
+LABEL_HEIGHT_MM_RANGE = (10, 200)
+# A label printer stored without a height prints this tall.
+DEFAULT_LABEL_HEIGHT_MM = 40
+
+
+def check_label_paper(width_mm: Optional[int], height_mm: Optional[int]) -> None:
+    """Refuse a label printer registration without a sane paper size."""
+    for name, value, (low, high) in (
+        ("paper_width", width_mm, LABEL_WIDTH_MM_RANGE),
+        ("label_height", height_mm, LABEL_HEIGHT_MM_RANGE),
+    ):
+        if value is None:
+            raise ValueError(f"{name} (mm) is required for a label printer")
+        if not low <= value <= high:
+            raise ValueError(f"{name} must be {low}..{high} mm for a label printer, got {value}")
+
+
+class LabelPaperRequest(BaseModel):
+    """A registration body: a label printer must name its paper size."""
+
+    @model_validator(mode="after")
+    def _label_paper_is_given(self):
+        kind = getattr(self, "kind", None)
+        if kind == PrinterKind.label:
+            width = self.paper_width if "paper_width" in self.model_fields_set else None
+            check_label_paper(width, self.label_height)
+        return self
+
+
 class PrinterRegistration(BaseModel):
     """User's persistent choice — which physical printer plays which role."""
 
     descriptor: PrinterDescriptor
     kind: PrinterKind = PrinterKind.receipt
     nickname: Optional[str] = None         # e.g. "Бар-чек" / "Кухня"
-    paper_width: int = 58                  # mm: 58 (32 chars) or 80 (48 chars)
+    paper_width: int = 58                  # mm: 58 (32 chars) or 80 (48 chars); label: any width
     render_mode: str = "bitmap"            # "bitmap" (default) | "native"
     code_page: Optional[str] = None        # only used when render_mode=native
     drawer_pin: Optional[int] = 0          # 0 / 1 / None to disable
@@ -122,17 +170,23 @@ class PrinterRegistration(BaseModel):
     # Видно в /devices і в dump_config, щоб підтримка не гадала, чому пристрій
     # говорить саме цією мовою.
     protocol_source: str = "default"
-    # Label-specific layout (used by `/print/label` when protocol=tspl).
-    # Default 48×25mm + 2.25mm gap matches the XP-246B factory roll.
-    label_height: int = 25                 # mm — physical label length
+    # Label paper: `paper_width` x `label_height` (mm) is the size every
+    # label job and the test print use; see check_label_paper.
+    label_height: int = DEFAULT_LABEL_HEIGHT_MM  # mm — physical label length
     label_gap: float = 2.25                # mm — gap between labels
+    # Zebra print head width in dots (ZPL / EPL2 only): a wider label is
+    # scaled down to it. None → the narrow 2-inch head (448).
+    head_dots: Optional[int] = None
+    # Zebra head resolution in dots per mm (`~HI`: 6, 8, 12, 24); the label
+    # is rendered at it. None → 8 (203 dpi).
+    head_dots_per_mm: Optional[int] = None
 
     @property
     def chars_per_line(self) -> int:
         return 48 if self.paper_width >= 80 else 32
 
 
-class RegistrationRequest(BaseModel):
+class RegistrationRequest(LabelPaperRequest):
     """Body for POST /devices/register — frontend sends the discovered
     descriptor back along with its chosen role / nickname / paper config."""
 

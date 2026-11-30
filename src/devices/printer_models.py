@@ -358,18 +358,83 @@ _USB_ID_RE = re.compile(
 )
 
 
-def protocol_for_model(label: Optional[str]) -> Optional[str]:
+# Zebra label printers. The Windows ZDesigner driver names its language:
+# "ZDesigner LP 2824 Plus (ZPL)" / "ZDesigner LP 2844 (EPL)".
+_EPL_WORD_RE = re.compile(r"\bEPL2?\b")
+_ZPL_WORD_RE = re.compile(r"\bZPL(?:\s?II)?\b")
+# The older LP/TLP 2824 and 2844 without "Plus" speak EPL2 only.
+_EPL_ONLY_MODEL_RE = re.compile(r"\bT?LP\s?-?28[24]4\b")
+# Real Zebra naming only: the brand ("Zebra Technologies" USB manufacturer,
+# "ZTC ..." USB product, "ZDesigner ..." Windows driver) or the ZebraNet
+# default host name "ZBR<digits>". A bare model family such as "GT800" or
+# "ZD220" is not enough: other vendors reuse those letters.
+_ZEBRA_RE = re.compile(r"\b(?:ZEBRA|ZDESIGNER|ZTC)\b|\bZBR[0-9A-F]{4,}\b")
+
+
+def _names(*names: Optional[str]) -> str:
+    return " ".join(n for n in names if n).upper()
+
+
+def looks_like_zebra(*names: Optional[str]) -> bool:
+    """The device or driver name says Zebra (brand, ZebraNet host name, or an
+    LP/TLP 2824 / 2844 model)."""
+    text = _names(*names)
+    return bool(_ZEBRA_RE.search(text) or _EPL_ONLY_MODEL_RE.search(text))
+
+
+def named_zebra_language(*names: Optional[str]) -> Optional[str]:
+    """The language a Zebra name states outright: an "(EPL)" / "(ZPL)" driver
+    name, or an LP/TLP 2824 / 2844 without "Plus" (EPL2 only). None when
+    the name leaves it open or is not a Zebra name."""
+    text = _names(*names)
+    if not looks_like_zebra(text):
+        return None
+    if _EPL_WORD_RE.search(text):
+        return "epl"
+    if _ZPL_WORD_RE.search(text):
+        return "zpl"
+    if _EPL_ONLY_MODEL_RE.search(text) and "PLUS" not in text:
+        return "epl"
+    return None
+
+
+def zebra_language_for(*names: Optional[str]) -> Optional[str]:
+    """`"zpl"` / `"epl"` for a printer whose name says Zebra; None otherwise.
+
+    A language stated in the name wins; any other Zebra name means ZPL
+    (the "Plus" models switch between ZPL and EPL2 on their own, so ZPL is
+    safe there).
+    """
+    if not looks_like_zebra(*names):
+        return None
+    return named_zebra_language(*names) or "zpl"
+
+
+def tspl_model_named(label: Optional[str]) -> bool:
+    """The device name carries a TSPL model core from the vendor table."""
+    if not label:
+        return False
+    tokens = _TOKEN_RE.findall(_USB_ID_RE.sub(" ", label.upper()))
+    return any(token in TSPL_MODEL_CORES for token in tokens)
+
+
+def protocol_for_model(
+    label: Optional[str], driver_name: Optional[str] = None,
+) -> Optional[str]:
     """`"4BARCODE 3B-365B"` → `"tspl"`. None, якщо модель невідома.
 
     None означає саме «не знаю», а не «ESC/POS»: викликач мусить свідомо
     обрати дефолт, а не отримати його непомітно.
+
+    The TSPL model table goes first; then a Zebra name (device or Windows
+    driver) answers "zpl" / "epl": the driver name is the only language hint
+    a write-only spooler gives.
     """
-    if not label:
-        return None
-    tokens = _TOKEN_RE.findall(_USB_ID_RE.sub(" ", label.upper()))
-    for token in tokens:
-        if token in TSPL_MODEL_CORES:
-            return "tspl"
+    if tspl_model_named(label):
+        return "tspl"
+    zebra = zebra_language_for(label, driver_name)
+    if zebra is not None:
+        return zebra
     # Свідомо БЕЗ зворотного списку «а це точно ESC/POS». Три родові чекові
     # моделі того набору (XP-58 / XP-76 / XP-80) нічого б не додали: ESC/POS
     # і так є дефолтом, а перелічувати те, що й так дефолт, означає плодити

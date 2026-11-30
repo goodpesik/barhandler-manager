@@ -20,12 +20,12 @@ from pydantic import BaseModel, Field
 from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.fiscal_receipt import FiscalReceipt
-from src.models.printer import PrintProtocol, PrinterKind
+from src.models.printer import ZEBRA_LANGUAGES, PrintProtocol, PrinterKind
 from src.models.receipt import ReceiptPayload
 from src.services.bitmap_render import dots_for, image_to_gs_v_0
 from src.services.fiscal_receipt import _print_qr, render_fiscal_receipt
 from src.services.receipt import render_receipt
-from src.services.tspl_render import image_to_tspl_bitmap
+from src.services.zebra_render import label_job_bytes, zebra_label_dots
 
 router = APIRouter()
 
@@ -231,13 +231,9 @@ async def print_lines(
 
 class LabelPayload(BaseModel):
     image_base64: str
-    # PET-182 / label-designer — the FE template knows its own paper
-    # size; pass it through so the BE doesn't have to assume. All
-    # optional: when omitted the manager falls back to the registered
-    # printer's paper_width / label_height / label_gap so a `curl` test
-    # still works without re-registering.
-    width_mm: Optional[int] = None
-    height_mm: Optional[int] = None
+    # The page size is the printer's registered paper; a `width_mm` /
+    # `height_mm` the app sends with the job is ignored. The gap falls back
+    # to the registration when the job names none.
     gap_mm: Optional[float] = None
 
 
@@ -256,20 +252,28 @@ async def print_label(
         SIZE/GAP framing so the printer aligns to the next label and
         feeds to tear-off position. This is what XP-246B / 235B etc.
         expect in their factory "LABEL" mode.
+      - `zpl` / `epl`: the same bitmap as a ZPL `^GF` graphic or an EPL2
+        `GW` graphic for Zebra printers (LP 2824 Plus, GK420...).
 
     No paper cut either way — label printers use tear-off or continuous
     stock; cutting would jam the mechanism.
     """
     reg, device = await _resolve_printer(request, printer_id, PrinterKind.label)
 
-    # Per-job paper size wins over the registration default. Lets the
-    # FE label designer be the source of truth for "this template is
-    # 40x25mm" without forcing operators to re-register every printer
-    # when they swap label stock.
-    label_width = payload.width_mm or reg.paper_width
-    label_height = payload.height_mm or getattr(reg, "label_height", 25)
+    # The paper the printer was registered with, never the template's size.
+    # The image is scaled to that paper's width below, keeping its proportions.
+    label_width, label_height = reg.paper_width, reg.label_height
     gap = payload.gap_mm if payload.gap_mm is not None else getattr(reg, "label_gap", 2.25)
-    dot_width = dots_for(label_width)
+    protocol = getattr(reg, "protocol", PrintProtocol.escpos)
+    protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
+    head_dots = getattr(reg, "head_dots", None)
+    head_dots_per_mm = getattr(reg, "head_dots_per_mm", None)
+    if protocol_value in ZEBRA_LANGUAGES:
+        # Straight to the head's resolution and width: one resample, before
+        # binarizing, so thin barcode bars are not lost to a second scaling.
+        dot_width = zebra_label_dots(label_width, head_dots, head_dots_per_mm)
+    else:
+        dot_width = dots_for(label_width)
 
     try:
         raw = base64.b64decode(payload.image_base64)
@@ -289,16 +293,17 @@ async def print_label(
     # thermal stock. Pure threshold at 180 instead keeps antialiased
     # edge pixels as solid black, fattening glyphs by ~1 dot.
     img = img.convert("L").point(lambda v: 0 if v < 180 else 255, mode="1")
-    protocol = getattr(reg, "protocol", PrintProtocol.escpos)
-    if protocol == PrintProtocol.tspl:
-        blob = image_to_tspl_bitmap(
-            img,
-            label_width_mm=label_width,
-            label_height_mm=label_height,
-            gap_mm=gap,
-            copies=1,
-        )
-    else:
+    blob = label_job_bytes(
+        protocol,
+        img,
+        label_width_mm=label_width,
+        label_height_mm=label_height,
+        gap_mm=gap,
+        copies=1,
+        head_dots=head_dots,
+        dots_per_mm=head_dots_per_mm,
+    )
+    if blob is None:
         blob = image_to_gs_v_0(img)
 
     async def _job(esc):
