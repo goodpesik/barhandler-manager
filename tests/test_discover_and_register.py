@@ -364,6 +364,23 @@ def test_a_settings_change_checks_the_stored_paper_against_the_new_role(tmp_path
     assert registry.get_registration("r1").kind == "kitchen"
 
 
+def test_a_settings_change_checks_the_merged_paper_against_the_new_role_not_the_old(tmp_path: Path) -> None:
+    """A label printer with a label height stored out of range by an older
+    version may still become a receipt printer: the receipt rule has no height."""
+    from src.devices.registry import PrinterRegistry
+    from src.models.printer import PrinterSettingsChange
+
+    registry = PrinterRegistry(tmp_path / "printers.json")
+    desc = PrinterDescriptor(id="l1", transport=PrinterTransport.network, label="Network printer 10.0.0.8")
+    stored = PrinterRegistration(descriptor=desc, kind="label", paper_width=40, label_height=30)
+    registry._commit({"l1": PrinterRegistration.model_construct(**{**dict(stored), "label_height": 5})})
+
+    _, changed = registry.change_settings("l1", PrinterSettingsChange(kind="receipt"))
+
+    assert set(changed) == {"kind"}
+    assert registry.get_registration("l1").kind == "receipt"
+
+
 def test_a_registration_takes_the_values_released_versions_sent(
     client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
 ) -> None:
