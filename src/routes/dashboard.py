@@ -1071,6 +1071,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
         + "<option value=''>" + escHtml(t("proto_auto")) + "</option>"
         + "<option value='escpos'>ESC/POS</option>"
         + "<option value='tspl'>TSPL</option>"
+        + "<option value='zpl'>ZPL (Zebra)</option>"
+        + "<option value='epl'>EPL2 (Zebra)</option>"
         + "</select></td>"
         + "<td><button class='btn btn-update' onclick=\"registerFoundPrinter(this)\">" + escHtml(t("btn_register")) + "</button></td>"
         + "</tr>";

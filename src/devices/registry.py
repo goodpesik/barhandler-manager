@@ -38,6 +38,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_PATH = Path("printers.json")
 
 
+def _driver_name(descriptor: PrinterDescriptor) -> Optional[str]:
+    """The Windows driver name captured at discovery, when there is one."""
+    return descriptor.windows.driver_name if descriptor.windows is not None else None
+
+
 class UnknownPrinter(Exception):
     """Raised when a route asks for a printer id we don't know."""
 
@@ -100,7 +105,7 @@ class PrinterRegistry:
             # unrecoverable (found by review).
             had_protocol = "protocol" in entry
             ours = entry.get("protocol_source") == "default"
-            if kind_value == "label" and reg.protocol != PrintProtocol.tspl and (
+            if kind_value == "label" and reg.protocol == PrintProtocol.escpos and (
                 not had_protocol or ours
             ):
                 reg.protocol = PrintProtocol.tspl
@@ -192,17 +197,50 @@ class PrinterRegistry:
 
     # ---------- mutations ----------
 
-    def register(self, req: RegistrationRequest) -> PrinterRegistration:
-        descriptor = self._last_discovery.get(req.id)
+    def _descriptor_for(self, printer_id: str) -> Optional[PrinterDescriptor]:
+        descriptor = self._last_discovery.get(printer_id)
+        if descriptor is None:
+            existing = self._registrations.get(printer_id)
+            descriptor = existing.descriptor if existing is not None else None
+        return descriptor
+
+    def language_probe_target(self, req: RegistrationRequest) -> Optional[PrinterDescriptor]:
+        """The printer to ask «are you a Zebra?» (`~HI` / `UQ`) before
+        registering it; None when the language is already known.
+
+        Asked only for a label printer that nobody named a language for and
+        whose name the model table does not know, over a transport that can
+        answer (USB, network). A receipt printer is never asked: an ESC/POS
+        printer prints unknown bytes as text.
+        """
+        if req.protocol is not None:
+            return None
+        kind_value = req.kind.value if hasattr(req.kind, "value") else req.kind
+        if kind_value != PrinterKind.label.value:
+            return None
+        descriptor = self._descriptor_for(req.id)
+        if descriptor is None:
+            return None
+        transport = getattr(descriptor.transport, "value", descriptor.transport)
+        if transport not in (PrinterTransport.usb.value, PrinterTransport.network.value):
+            return None
+        if protocol_for_model(descriptor.label, _driver_name(descriptor)) is not None:
+            return None
+        return descriptor
+
+    def register(
+        self, req: RegistrationRequest, probed_protocol: Optional[str] = None,
+    ) -> PrinterRegistration:
+        """`probed_protocol` is the printer's own answer to the language probe
+        (`language_probe_target`), when it was asked and answered."""
+        descriptor = self._descriptor_for(req.id)
         if descriptor is None:
             # Allow re-registering a printer we've seen before without a
             # fresh discovery (e.g. on a manager restart).
-            existing = self._registrations.get(req.id)
-            if existing is None:
-                raise UnknownPrinter(
-                    f"{req.id}: run /devices/discover first or provide a known id"
-                )
-            descriptor = existing.descriptor
+            raise UnknownPrinter(
+                f"{req.id}: run /devices/discover first or provide a known id"
+            )
+        previous = self._registrations.get(descriptor.id)
         # Which wire protocol this printer speaks, in falling order of
         # confidence, recording WHERE the answer came from so support never
         # has to guess.
@@ -221,11 +259,24 @@ class PrinterRegistry:
             protocol = req.protocol
             protocol_source = "operator"
         else:
-            detected = protocol_for_model(descriptor.label)
+            detected = protocol_for_model(descriptor.label, _driver_name(descriptor))
             kind_value = req.kind.value if hasattr(req.kind, "value") else req.kind
             if detected is not None:
                 protocol = PrintProtocol(detected)
                 protocol_source = "model-table"
+            elif probed_protocol is not None:
+                protocol = PrintProtocol(probed_protocol)
+                protocol_source = "printer-reply"
+            elif (
+                kind_value == "label"
+                and previous is not None
+                and previous.protocol_source == "printer-reply"
+            ):
+                # A re-registration whose probe got no answer (the printer is
+                # busy or holds our open connection): keep what the printer
+                # itself said last time rather than falling back to TSPL.
+                protocol = previous.protocol
+                protocol_source = "printer-reply"
             elif kind_value == "label":
                 protocol = PrintProtocol.tspl
                 protocol_source = "label-kind"

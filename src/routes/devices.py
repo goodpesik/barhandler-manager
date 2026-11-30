@@ -22,10 +22,11 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional
 
-from src.devices import win_queue
+from src.devices import win_queue, zebra
 from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.printer import (
+    LABEL_LANGUAGES,
     PrintProtocol,
     PrinterDescriptor,
     PrinterKind,
@@ -86,7 +87,7 @@ class ManualUsbRegistrationRequest(BaseModel):
             return int(s, 16)
         return v
 from src.services.bitmap_render import dots_for, render_paragraph
-from src.services.tspl_render import image_to_tspl_bitmap
+from src.services.zebra_render import label_job_bytes
 
 router = APIRouter()
 
@@ -240,8 +241,14 @@ async def scan(request: Request) -> dict:
 
 @router.post("/register")
 async def register(payload: RegistrationRequest, request: Request) -> dict:
+    registry = _registry(request)
+    probed = None
+    target = registry.language_probe_target(payload)
+    if target is not None:
+        # Blocking socket / USB reads: off the event loop.
+        probed = await asyncio.to_thread(zebra.probe_descriptor, target)
     try:
-        reg = _registry(request).register(payload)
+        reg = registry.register(payload, probed_protocol=probed)
     except UnknownPrinter as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     return {"printer": reg.model_dump()}
@@ -392,10 +399,11 @@ async def test_print(printer_id: str, request: Request) -> dict:
     if not device.is_connected():
         raise HTTPException(status_code=503, detail="printer_unavailable")
 
-    # Label printers in TSPL mode silently drop ESC/POS bytes, so the
-    # legacy demo below would return 200 with nothing physically on the
-    # roll. Send a real TSPL bitmap instead — same handshake the
-    # production /print/label uses, but with a self-describing payload.
+    # Label printers (TSPL, and Zebra ZPL / EPL2) silently drop or choke on
+    # ESC/POS bytes, so the legacy demo below would return 200 with nothing
+    # physically on the roll. Send a label job in the printer's own language
+    # instead — same builder the production /print/label uses, but with a
+    # self-describing payload.
     protocol = getattr(reg, "protocol", PrintProtocol.escpos)
     # BH-160 — гілка TSPL більше НЕ прив'язана до ролі «лейбл».
     #
@@ -404,7 +412,8 @@ async def test_print(printer_id: str, request: Request) -> dict:
     # нічого: прошивка приймає байти й мовчки їх викидає. Саме ця відповідь
     # «відправлено на друк» при порожньому ролику коштувала виїзду до
     # клієнта. Мова пристрою вирішує, чим слати; роль — лише що саме.
-    if protocol == PrintProtocol.tspl:
+    protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
+    if protocol_value in LABEL_LANGUAGES:
         label_width = reg.paper_width
         label_height = getattr(reg, "label_height", 25)
         gap = getattr(reg, "label_gap", 2.25)
@@ -413,7 +422,7 @@ async def test_print(printer_id: str, request: Request) -> dict:
             "ТЕСТ ДРУКУ",
             reg.nickname or reg.descriptor.label or "label",
             f"{label_width}x{label_height} mm",
-            f"gap {gap:g} mm  tspl",
+            f"gap {gap:g} mm  {protocol_value}",
         ]
         img = render_paragraph(
             "\n".join(lines),
@@ -421,7 +430,8 @@ async def test_print(printer_id: str, request: Request) -> dict:
             bold=True,
             align="center",
         )
-        blob = image_to_tspl_bitmap(
+        blob = label_job_bytes(
+            protocol_value,
             img,
             label_width_mm=label_width,
             label_height_mm=label_height,
@@ -429,18 +439,18 @@ async def test_print(printer_id: str, request: Request) -> dict:
             copies=1,
         )
 
-        async def _tspl_job(esc):
+        async def _label_job(esc):
             esc._raw(blob)
 
         try:
-            job_ref = await device.enqueue(_tspl_job, action="test-print")
+            job_ref = await device.enqueue(_label_job, action="test-print")
         except PrinterUnavailable as exc:
             raise HTTPException(status_code=503, detail=_printer_detail(exc))
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc))
         return await _test_print_answer(device, job_ref, {
             "printer_id": printer_id,
-            "protocol": protocol.value if hasattr(protocol, "value") else protocol,
+            "protocol": protocol_value,
         })
 
     chars = reg.chars_per_line

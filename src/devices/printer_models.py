@@ -358,12 +358,53 @@ _USB_ID_RE = re.compile(
 )
 
 
-def protocol_for_model(label: Optional[str]) -> Optional[str]:
+# Zebra label printers. The Windows ZDesigner driver names its language:
+# "ZDesigner LP 2824 Plus (ZPL)" / "ZDesigner LP 2844 (EPL)".
+_EPL_WORD_RE = re.compile(r"\bEPL2?\b")
+_ZPL_WORD_RE = re.compile(r"\bZPL(?:\s?II)?\b")
+# The older LP/TLP 2824 and 2844 without "Plus" speak EPL2 only.
+_EPL_ONLY_MODEL_RE = re.compile(r"\bT?LP\s?-?28[24]4\b")
+# Zebra brand words and ZPL desktop/industrial model families
+# (GK420d, GC420t, GX430t, ZD220, ZD421, ZT230...).
+_ZEBRA_RE = re.compile(r"\b(?:ZEBRA|ZDESIGNER)\b|\b(?:GK|GC|GX|GT|ZD|ZT|ZM|ZE)\d{3}")
+
+
+def zebra_language_for(*names: Optional[str]) -> Optional[str]:
+    """`"zpl"` / `"epl"` for a Zebra printer recognised by its device or
+    driver name; None when nothing in the names says Zebra.
+
+    An explicit language in the driver name wins; then the EPL2-only models;
+    then any other Zebra name means ZPL (the "Plus" models switch between
+    ZPL and EPL2 on their own, so ZPL is safe there).
+    """
+    text = " ".join(n for n in names if n).upper()
+    if not text:
+        return None
+    if _EPL_WORD_RE.search(text):
+        return "epl"
+    if _ZPL_WORD_RE.search(text):
+        return "zpl"
+    if _EPL_ONLY_MODEL_RE.search(text) and "PLUS" not in text:
+        return "epl"
+    if _EPL_ONLY_MODEL_RE.search(text) or _ZEBRA_RE.search(text):
+        return "zpl"
+    return None
+
+
+def protocol_for_model(
+    label: Optional[str], driver_name: Optional[str] = None,
+) -> Optional[str]:
     """`"4BARCODE 3B-365B"` → `"tspl"`. None, якщо модель невідома.
 
     None означає саме «не знаю», а не «ESC/POS»: викликач мусить свідомо
     обрати дефолт, а не отримати його непомітно.
+
+    A Zebra name (device or Windows driver) answers "zpl" / "epl" first:
+    the driver name is the only language hint a write-only spooler gives.
     """
+    zebra = zebra_language_for(label, driver_name)
+    if zebra is not None:
+        return zebra
     if not label:
         return None
     tokens = _TOKEN_RE.findall(_USB_ID_RE.sub(" ", label.upper()))

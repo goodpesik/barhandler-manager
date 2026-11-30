@@ -76,3 +76,15 @@ def test_epl_job_prints_with_gw_graphic():
     img, lang = labels[0]
     assert (img.size, lang) == ((320, 200), "EPL")
     assert [img.getpixel((x, 4)) for x in (8, 16)] == [255, 0]
+
+
+def test_feed_resumes_a_connection_that_is_already_open():
+    # Device Handler keeps its socket open between jobs: Feed must resume it.
+    state = PrinterState()
+    labels: list = []
+    interp = ZebraInterpreter(state, lambda img, lang, copies: labels.append(lang))
+    interp.feed(b"SIZE 40 mm, 25 mm\r\nCLS\r\n")
+    assert state.paused
+    state.resume("Feed button")
+    interp.feed(b"^XA^PW320^LL200^FO0,0^GFA,2,2,2,FF00^FS^XZ")
+    assert labels == ["ZPL"]

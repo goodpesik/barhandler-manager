@@ -25,7 +25,7 @@ from src.models.receipt import ReceiptPayload
 from src.services.bitmap_render import dots_for, image_to_gs_v_0
 from src.services.fiscal_receipt import _print_qr, render_fiscal_receipt
 from src.services.receipt import render_receipt
-from src.services.tspl_render import image_to_tspl_bitmap
+from src.services.zebra_render import label_job_bytes
 
 router = APIRouter()
 
@@ -256,6 +256,8 @@ async def print_label(
         SIZE/GAP framing so the printer aligns to the next label and
         feeds to tear-off position. This is what XP-246B / 235B etc.
         expect in their factory "LABEL" mode.
+      - `zpl` / `epl`: the same bitmap as a ZPL `^GF` graphic or an EPL2
+        `GW` graphic for Zebra printers (LP 2824 Plus, GK420...).
 
     No paper cut either way — label printers use tear-off or continuous
     stock; cutting would jam the mechanism.
@@ -290,15 +292,15 @@ async def print_label(
     # edge pixels as solid black, fattening glyphs by ~1 dot.
     img = img.convert("L").point(lambda v: 0 if v < 180 else 255, mode="1")
     protocol = getattr(reg, "protocol", PrintProtocol.escpos)
-    if protocol == PrintProtocol.tspl:
-        blob = image_to_tspl_bitmap(
-            img,
-            label_width_mm=label_width,
-            label_height_mm=label_height,
-            gap_mm=gap,
-            copies=1,
-        )
-    else:
+    blob = label_job_bytes(
+        protocol,
+        img,
+        label_width_mm=label_width,
+        label_height_mm=label_height,
+        gap_mm=gap,
+        copies=1,
+    )
+    if blob is None:
         blob = image_to_gs_v_0(img)
 
     async def _job(esc):

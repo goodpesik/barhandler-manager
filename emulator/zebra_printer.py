@@ -464,6 +464,10 @@ class ZebraInterpreter:
         while True:
             if self.state.paused:
                 self._mode = "paused"
+            elif self._mode == "paused":
+                # Feed pressed (or ~PS on another connection): an open
+                # connection resumes too, as on the printer.
+                self._mode = "idle"
             if self._mode == "paused":
                 if not self._paused_step(resp):
                     break
