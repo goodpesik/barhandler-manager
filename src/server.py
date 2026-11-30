@@ -12,6 +12,8 @@ from pathlib import Path
 import logging
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Security
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security.api_key import APIKeyHeader
@@ -457,6 +459,17 @@ def create_app(config: dict) -> FastAPI:
     async def verify_key(key: str = Security(API_KEY_HEADER)):
         if key != api_key:
             raise HTTPException(status_code=401, detail="Invalid API key")
+
+    @app.exception_handler(RequestValidationError)
+    async def body_refused(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # A refused request body says why in the log. Field locations and
+        # reasons only: the values may be operator text.
+        reasons = "; ".join(
+            f"{'.'.join(str(part) for part in err.get('loc', ()))}: {err.get('msg')}"
+            for err in exc.errors()
+        )
+        logger.warning("request refused %s %s: %s", request.method, request.url.path, reasons)
+        return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(DeviceListNotStored)
     async def device_list_not_stored(_request: Request, _exc: DeviceListNotStored) -> JSONResponse:

@@ -12,7 +12,8 @@ Response shape (all keys always present so the frontend can rely on it):
       "release_published_at": "2026-06-02T17:43:56Z",
       "checked_at": "2026-06-03T07:50:00Z",
       "mac_app_install": false,           // PET-1117: BH-150 uninstall button
-      "update_download_url": null         // PET-1117: BH-176 Windows installer
+      "update_download_url": null,        // PET-1117: BH-176 Windows installer
+      "features": ["printer-settings"]    // what this build can do, see FEATURES
     }
 
 `latest_version` may be null on a fresh boot before the first poll
@@ -27,12 +28,22 @@ from src.routes import system as _system
 
 router = APIRouter()
 
+# Abilities an admin app checks before showing the controls that need them;
+# a build without the list predates all of them.
+#   printer-settings — PATCH /devices/{id} changes a registered printer's
+#                      settings without registering it again.
+FEATURES = ("printer-settings",)
+
 
 @router.get("/version")
 async def version(request: Request) -> dict:
     # PET-1117 — the facts of this installation travel with every answer: this
     # is the address the dashboard asks (see `system.install_facts`).
-    return {**_version_snapshot(request), **_system.install_facts()}
+    return {
+        **_version_snapshot(request),
+        **_system.install_facts(),
+        "features": list(FEATURES),
+    }
 
 
 def _version_snapshot(request: Request) -> dict:

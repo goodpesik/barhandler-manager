@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -139,6 +139,44 @@ def check_label_paper(width_mm: Optional[int], height_mm: Optional[int]) -> None
             raise ValueError(f"{name} must be {low}..{high} mm for a label printer, got {value}")
 
 
+# Receipt and kitchen printers take one of the two common rolls; the
+# dashboard offers exactly these in its paper select.
+RECEIPT_PAPER_WIDTHS_MM = (58, 80)
+PAPER_ROLES = frozenset({"receipt", "kitchen"})
+# Gap between two labels on the roll, in mm.
+LABEL_GAP_MM_RANGE = (0, 20)
+
+# The roles an operator picks for a printer in the dashboard and the admin
+# apps; a fiscal_it printer is registered by its own route and stays one.
+OperatorRole = Literal["receipt", "kitchen", "label"]
+RenderMode = Literal["bitmap", "native"]
+# Cash drawer kick contact: 0, 1, or None for no drawer.
+DrawerPin = Optional[Literal[0, 1]]
+LabelGap = Optional[float]
+
+
+def check_label_gap(gap_mm: Optional[float]) -> None:
+    low, high = LABEL_GAP_MM_RANGE
+    if gap_mm is not None and not low <= gap_mm <= high:
+        raise ValueError(f"label_gap must be {low}..{high} mm, got {gap_mm}")
+
+
+def check_paper(kind, width_mm: Optional[int], height_mm: Optional[int]) -> None:
+    """Refuse a paper size the printer's role cannot print on.
+
+    A label printer needs its label size (`check_label_paper`); a receipt or
+    kitchen printer one of RECEIPT_PAPER_WIDTHS_MM. Any other role (fiscal_it)
+    prints on its own fixed roll and is not checked.
+    """
+    kind_value = getattr(kind, "value", kind)
+    if kind_value == PrinterKind.label.value:
+        check_label_paper(width_mm, height_mm)
+    elif kind_value in PAPER_ROLES and width_mm not in RECEIPT_PAPER_WIDTHS_MM:
+        raise ValueError(
+            f"paper_width must be one of {RECEIPT_PAPER_WIDTHS_MM} mm for a {kind_value} printer, got {width_mm}"
+        )
+
+
 class LabelPaperRequest(BaseModel):
     """A registration body: a label printer must name its paper size."""
 
@@ -148,6 +186,7 @@ class LabelPaperRequest(BaseModel):
         if kind == PrinterKind.label:
             width = self.paper_width if "paper_width" in self.model_fields_set else None
             check_label_paper(width, self.label_height)
+        check_label_gap(getattr(self, "label_gap", None))
         return self
 
 
@@ -194,12 +233,53 @@ class RegistrationRequest(LabelPaperRequest):
     kind: PrinterKind = PrinterKind.receipt
     nickname: Optional[str] = None
     paper_width: int = 58
-    render_mode: str = "bitmap"
+    render_mode: RenderMode = "bitmap"
     code_page: Optional[str] = None
-    drawer_pin: Optional[int] = 0
+    drawer_pin: DrawerPin = 0
     protocol: Optional[PrintProtocol] = None  # None → auto: tspl for label, escpos otherwise
     label_height: Optional[int] = None
     label_gap: Optional[float] = None
+
+
+# `protocol: "auto"` in a settings change: forget the operator's language and
+# detect it again, as a registration that names none does.
+AUTO_PROTOCOL = "auto"
+
+
+class PrinterSettingsChange(BaseModel):
+    """Body for PATCH /devices/{id}: only the fields sent are changed.
+
+    Everything the dashboard and the admin apps let an operator set on a
+    registered printer. Fields left out keep their stored value. The paper
+    rule is `check_paper`, applied to the printer as it will be after the
+    change (see `PrinterRegistry.change_settings`).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Optional[OperatorRole] = None
+    nickname: Optional[str] = Field(default=None, max_length=100)
+    paper_width: Optional[int] = None
+    label_height: Optional[int] = None
+    label_gap: LabelGap = None
+    protocol: Optional[Union[PrintProtocol, Literal["auto"]]] = None
+    code_page: Optional[str] = Field(default=None, max_length=32)
+    drawer_pin: DrawerPin = None
+    render_mode: Optional[RenderMode] = None
+
+    @model_validator(mode="after")
+    def _values_are_settable(self):
+        given = self.model_fields_set
+        if not given:
+            raise ValueError("no settings given")
+        # Only these may be cleared with null: a nameless printer, no code
+        # page, no drawer. The rest always has a value.
+        for name in given - {"nickname", "code_page", "drawer_pin"}:
+            if getattr(self, name) is None:
+                raise ValueError(f"{name} cannot be null")
+        if "label_gap" in given:
+            check_label_gap(self.label_gap)
+        return self
 
 
 def make_id(transport: PrinterTransport, *parts: str) -> str:

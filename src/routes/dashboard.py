@@ -14,7 +14,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
 from src.constants import DEFAULT_API_KEY
-from src.models.printer import LABEL_HEIGHT_MM_RANGE, LABEL_WIDTH_MM_RANGE
+from src.models.printer import LABEL_HEIGHT_MM_RANGE, LABEL_WIDTH_MM_RANGE, RECEIPT_PAPER_WIDTHS_MM
 
 router = APIRouter()
 
@@ -1091,6 +1091,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
   // enters the loaded roll's width and height in whole millimetres.
   const LABEL_WIDTH_MM = [__LABEL_WIDTH_MIN__, __LABEL_WIDTH_MAX__];
   const LABEL_HEIGHT_MM = [__LABEL_HEIGHT_MIN__, __LABEL_HEIGHT_MAX__];
+  // Receipt and kitchen rolls, the server's RECEIPT_PAPER_WIDTHS_MM.
+  const RECEIPT_PAPER_MM = [__RECEIPT_PAPER_MM__];
 
   function mmInput(cls, title, range, value) {
     return "<input type='number' class='" + cls + "' min='" + range[0] + "' max='" + range[1]
@@ -1103,7 +1105,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
       return mmInput("fp-label-width", t("fp_label_width"), LABEL_WIDTH_MM, 58)
         + " × " + mmInput("fp-label-height", t("fp_label_height"), LABEL_HEIGHT_MM, 40);
     }
-    return "<select class='fp-paper'><option value='58'>58</option><option value='80'>80</option></select>";
+    return "<select class='fp-paper'>"
+      + RECEIPT_PAPER_MM.map((mm) => "<option value='" + mm + "'>" + mm + "</option>").join("")
+      + "</select>";
   }
 
   function foundRoleChanged(sel) {
@@ -1827,5 +1831,6 @@ async def dashboard(_request: Request) -> HTMLResponse:
         .replace("__LABEL_WIDTH_MAX__", str(LABEL_WIDTH_MM_RANGE[1]))
         .replace("__LABEL_HEIGHT_MIN__", str(LABEL_HEIGHT_MM_RANGE[0]))
         .replace("__LABEL_HEIGHT_MAX__", str(LABEL_HEIGHT_MM_RANGE[1]))
+        .replace("__RECEIPT_PAPER_MM__", ", ".join(str(mm) for mm in RECEIPT_PAPER_WIDTHS_MM))
     )
     return HTMLResponse(body)

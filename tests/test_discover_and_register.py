@@ -229,3 +229,152 @@ def test_discover_reports_the_usb_scan_it_actually_ran(auth_headers, config):
     assert body["usb_scan"]["seen"] == 1
     assert body["usb_scan"]["skipped"][0]["id"] == "1234:5678"
     assert body["usb_scan"]["skipped"][0]["reason"] == "no_bulk_in"
+
+
+# ---------- PATCH /devices/{id}: change settings without registering again ----------
+
+def _registered(client: TestClient, headers: dict, printer_id: str, **body) -> dict:
+    client.post("/devices/discover", headers=headers)
+    response = client.post(
+        "/devices/register", headers=headers, json={"id": printer_id, **body},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["printer"]
+
+
+def test_a_settings_change_keeps_every_field_it_does_not_name(
+    client_with_usb: TestClient, auth_headers: dict,
+    fake_usb_printer: PrinterDescriptor, tmp_registry: Path,
+) -> None:
+    pid = fake_usb_printer.id
+    _registered(client_with_usb, auth_headers, pid, kind="receipt", paper_width=80,
+                drawer_pin=1, code_page="cp1251", render_mode="native", nickname="Bar")
+
+    response = client_with_usb.patch(
+        f"/devices/{pid}", headers=auth_headers, json={"kind": "kitchen", "paper_width": 58},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["changed"] == ["kind", "paper_width"]
+    stored = json.loads(tmp_registry.read_text())["printers"][0]
+    assert (stored["kind"], stored["paper_width"]) == ("kitchen", 58)
+    assert (stored["drawer_pin"], stored["code_page"], stored["render_mode"], stored["nickname"]) \
+        == (1, "cp1251", "native", "Bar")
+
+
+@pytest.mark.parametrize("stored, change, accepted", [
+    ({"kind": "receipt"}, {"paper_width": 80}, True),
+    ({"kind": "receipt"}, {"paper_width": 72}, False),             # not a receipt roll
+    ({"kind": "label", "paper_width": 40, "label_height": 30}, {"kind": "receipt"}, False),
+    ({"kind": "label", "paper_width": 40, "label_height": 30},
+     {"kind": "kitchen", "paper_width": 80}, True),
+    ({"kind": "receipt"}, {"kind": "label"}, False),               # labels name their size
+    ({"kind": "receipt"}, {"kind": "label", "paper_width": 40}, False),
+    ({"kind": "receipt"}, {"kind": "label", "paper_width": 40, "label_height": 30}, True),
+    ({"kind": "label", "paper_width": 40, "label_height": 30}, {"label_height": 9}, False),
+    ({"kind": "label", "paper_width": 40, "label_height": 30}, {"paper_width": 60}, True),
+    ({"kind": "label", "paper_width": 40, "label_height": 30}, {"nickname": "Shelf"}, True),
+    ({"kind": "receipt"}, {"drawer_pin": 2}, False),
+    ({"kind": "receipt"}, {"drawer_pin": None}, True),
+    ({"kind": "receipt"}, {"protocol": None}, False),             # null is not "auto"
+    ({"kind": "receipt"}, {}, False),
+    ({"kind": "receipt"}, {"kind": "fiscal_it"}, False),
+])
+def test_a_settings_change_takes_the_paper_the_role_prints_on(
+    client_with_usb: TestClient, auth_headers: dict,
+    fake_usb_printer: PrinterDescriptor, stored, change, accepted,
+) -> None:
+    pid = fake_usb_printer.id
+    before = _registered(client_with_usb, auth_headers, pid, **stored)
+
+    response = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json=change)
+
+    assert (response.status_code == 200) is accepted, response.text
+    if not accepted:
+        assert response.status_code == 422
+        listed = client_with_usb.get("/devices", headers=auth_headers).json()["printers"][0]
+        assert listed == before
+
+
+def test_a_registration_with_a_label_printers_width_is_a_patch_away_from_a_receipt(
+    client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
+) -> None:
+    """A receipt printer stored with a label width (the apps' role change
+    re-registers with the width it had) can still be renamed."""
+    pid = fake_usb_printer.id
+    _registered(client_with_usb, auth_headers, pid, kind="receipt", paper_width=40)
+
+    renamed = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"nickname": "Till"})
+    resized = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json={"paper_width": 40})
+
+    assert renamed.status_code == 200, renamed.text
+    assert resized.status_code == 422
+
+
+def test_the_language_is_kept_chosen_or_detected_again(
+    client_with_usb: TestClient, auth_headers: dict, fake_usb_printer: PrinterDescriptor,
+) -> None:
+    pid = fake_usb_printer.id
+    printer = _registered(client_with_usb, auth_headers, pid, kind="receipt")
+    assert (printer["protocol"], printer["protocol_source"]) == ("escpos", "default")
+
+    def patch(body):
+        response = client_with_usb.patch(f"/devices/{pid}", headers=auth_headers, json=body)
+        assert response.status_code == 200, response.text
+        p = response.json()["printer"]
+        return p["protocol"], p["protocol_source"]
+
+    # A detected language follows the role, as a registration would.
+    assert patch({"kind": "label", "paper_width": 40, "label_height": 30}) == ("tspl", "label-kind")
+    # The operator's choice sticks across a role change ...
+    assert patch({"protocol": "escpos"}) == ("escpos", "operator")
+    assert patch({"kind": "label", "label_gap": 3}) == ("escpos", "operator")
+    assert patch({"kind": "receipt", "paper_width": 58}) == ("escpos", "operator")
+    assert patch({"kind": "label", "paper_width": 40, "label_height": 30}) == ("escpos", "operator")
+    # ... until "auto" asks for detection again.
+    assert patch({"protocol": "auto"}) == ("tspl", "label-kind")
+
+
+def test_a_zebra_keeps_its_reported_head_when_its_language_is_named(
+    tmp_path: Path,
+) -> None:
+    from src.devices.registry import PrinterRegistry
+    from src.devices.zebra import ProbeAnswer
+    from src.models.printer import PrinterSettingsChange, RegistrationRequest
+
+    registry = PrinterRegistry(tmp_path / "printers.json")
+    zebra_desc = PrinterDescriptor(
+        id="z1", transport=PrinterTransport.network, label="Zebra ZD421",
+    )
+    registry._last_discovery = {"z1": zebra_desc}
+    registry.register(
+        RegistrationRequest(id="z1", kind="label", paper_width=58, label_height=40),
+        probe=ProbeAnswer(language="zpl", model="ZD421", dots_per_mm=12),
+    )
+
+    reg, changed = registry.change_settings("z1", PrinterSettingsChange(protocol="zpl", label_gap=3))
+
+    assert reg.head_dots_per_mm == 12
+    assert set(changed) == {"protocol_source", "label_gap"}
+
+
+def test_a_settings_change_for_an_unknown_printer_or_without_the_key_is_refused(
+    client_with_usb: TestClient, auth_headers: dict,
+) -> None:
+    unknown = client_with_usb.patch("/devices/deadbeef", headers=auth_headers, json={"nickname": "X"})
+    keyless = client_with_usb.patch("/devices/deadbeef", json={"nickname": "X"})
+
+    assert unknown.status_code == 404
+    assert keyless.status_code == 401
+
+
+def test_a_fiscal_printer_keeps_its_role(client: TestClient, auth_headers: dict) -> None:
+    fiscal = client.post("/devices/register-manual", headers=auth_headers,
+                         json={"host": "10.0.0.30", "port": 80}).json()["printer"]
+    pid = fiscal["descriptor"]["id"]
+
+    refused = client.patch(f"/devices/{pid}", headers=auth_headers, json={"kind": "receipt"})
+    renamed = client.patch(f"/devices/{pid}", headers=auth_headers, json={"nickname": "RT"})
+
+    assert refused.status_code == 409
+    assert renamed.status_code == 200, renamed.text

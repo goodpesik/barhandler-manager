@@ -27,7 +27,7 @@ from typing import Optional
 
 from src.devices import win_queue, zebra
 from src.devices.printer import PrinterUnavailable
-from src.devices.registry import UnknownPrinter
+from src.devices.registry import SettingsRefused, UnknownPrinter
 from src.models.printer import (
     LABEL_LANGUAGES,
     ZEBRA_LANGUAGES,
@@ -35,8 +35,11 @@ from src.models.printer import (
     PrinterDescriptor,
     PrinterKind,
     PrinterRegistration,
+    DrawerPin,
     LabelPaperRequest,
+    PrinterSettingsChange,
     RegistrationRequest,
+    RenderMode,
 )
 
 
@@ -80,9 +83,9 @@ class ManualUsbRegistrationRequest(LabelPaperRequest):
     label: Optional[str] = None
     paper_width: int = 58
     label_height: Optional[int] = None
-    render_mode: str = "bitmap"
+    render_mode: RenderMode = "bitmap"
     code_page: Optional[str] = None
-    drawer_pin: Optional[int] = 0
+    drawer_pin: DrawerPin = 0
 
     @field_validator("vendor_id", "product_id", "in_ep", "out_ep", mode="before")
     @classmethod
@@ -318,6 +321,53 @@ async def register_usb_manual(
         )
     )
     return {"printer": reg.model_dump()}
+
+
+@router.patch("/{printer_id}")
+async def change_settings(
+    printer_id: str, payload: PrinterSettingsChange, request: Request,
+) -> dict:
+    """Change settings of a registered printer without registering it again:
+    only the fields sent change, every other one (drawer contact, code page,
+    label gap, the Zebra head) stays as stored. Same paper rule as the
+    dashboard and registration (`check_paper`).
+    """
+    registry = _registry(request)
+    try:
+        target = registry.settings_probe_target(printer_id, payload)
+    except UnknownPrinter as exc:
+        logger.warning("printer settings change refused for %s: unknown printer", printer_id)
+        raise HTTPException(status_code=404, detail=str(exc))
+    probed = None
+    if target is not None:
+        probed = await asyncio.to_thread(zebra.probe_descriptor, target)
+    try:
+        reg, changed = registry.change_settings(printer_id, payload, probe=probed)
+    except SettingsRefused as exc:
+        logger.warning("printer settings change refused for %s: %s", printer_id, exc)
+        raise HTTPException(status_code=409, detail={
+            "code": "setting_not_supported", "message": str(exc),
+        })
+    except ValueError as exc:
+        logger.warning("printer settings change refused for %s: %s", printer_id, exc)
+        raise HTTPException(status_code=422, detail={
+            "code": "invalid_paper", "message": str(exc),
+        })
+    if changed:
+        logger.info("printer %s settings changed: %s", printer_id, describe_changes(changed))
+    else:
+        logger.info("printer %s settings change named no new value", printer_id)
+    return {"printer": reg.model_dump(), "changed": sorted(changed)}
+
+
+def describe_changes(changed: dict) -> str:
+    """`field: before -> after` per changed field. The nickname is operator
+    text, so only its being changed is logged."""
+    parts = []
+    for name in sorted(changed):
+        before, after = changed[name]
+        parts.append(name if name == "nickname" else f"{name}: {before!r} -> {after!r}")
+    return "; ".join(parts)
 
 
 @router.delete("/{printer_id}")
