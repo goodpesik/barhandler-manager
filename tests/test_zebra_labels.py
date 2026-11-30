@@ -323,7 +323,8 @@ def test_registration_asks_only_a_zebra_label_printer_for_its_language(
     printer_id = _discover_network(client, auth_headers, monkeypatch,
                                    f"10.0.{len(kind)}.{len(label)}", label)
     r = client.post("/devices/register", headers=auth_headers,
-                    json={"id": printer_id, "kind": kind, "paper_width": 58})
+                    json={"id": printer_id, "kind": kind, "paper_width": 58,
+                          "label_height": 40})
     assert r.status_code == 200, r.text
     body = r.json()["printer"]
     assert (body["protocol"], body["protocol_source"]) == (expected, source)
@@ -336,7 +337,7 @@ def test_an_auto_detected_language_is_not_kept_without_a_new_answer(
     answers = [_EPL, None]
     monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: answers.pop(0))
     printer_id = _discover_network(client, auth_headers, monkeypatch, "10.0.0.8")
-    body = {"id": printer_id, "kind": "label"}
+    body = {"id": printer_id, "kind": "label", "paper_width": 58, "label_height": 40}
     first = client.post("/devices/register", headers=auth_headers, json=body).json()["printer"]
     again = client.post("/devices/register", headers=auth_headers, json=body).json()["printer"]
     assert (first["protocol"], again["protocol"]) == ("epl", "zpl")
@@ -357,7 +358,7 @@ def test_a_usb_zebra_is_known_by_its_vendor_id(tmp_path):
         )
         reg._last_discovery[desc.id] = desc
     asked = [
-        reg.language_probe_target(RegistrationRequest(id=f"usb-{v}", kind="label")) is not None
+        reg.language_probe_target(RegistrationRequest(id=f"usb-{v}", kind="label", paper_width=58, label_height=40)) is not None
         for v in (0x0A5F, 0x0483)
     ]
     assert asked == [True, False]
@@ -382,7 +383,7 @@ def test_registration_stores_the_zebra_head_width(
     monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: answer)
     printer_id = _discover_network(client, auth_headers, monkeypatch, f"10.1.0.{len(label)}", label)
     body = client.post("/devices/register", headers=auth_headers,
-                       json={"id": printer_id, "kind": "label"}).json()["printer"]
+                       json={"id": printer_id, "kind": "label", "paper_width": 58, "label_height": 40}).json()["printer"]
     assert (body["head_dots"], body["head_dots_per_mm"]) == (head, dpmm)
 
 
@@ -392,7 +393,8 @@ def test_code_page_probe_never_reaches_a_zebra(client, auth_headers, monkeypatch
 
     printer_id = _discover_network(client, auth_headers, monkeypatch, "10.0.0.11")
     client.post("/devices/register", headers=auth_headers,
-                json={"id": printer_id, "kind": "label", "protocol": protocol})
+                json={"id": printer_id, "kind": "label", "protocol": protocol,
+                      "paper_width": 58, "label_height": 40})
 
     async def _no_device(*_a, **_k):
         pytest.fail("the printer was opened")
@@ -410,9 +412,10 @@ def test_the_operators_language_survives_a_registration_without_one(
     printer_id = _discover_network(client, auth_headers, monkeypatch, "10.0.0.12",
                                    "Network printer 10.0.0.12")
     client.post("/devices/register", headers=auth_headers,
-                json={"id": printer_id, "kind": "label", "protocol": "zpl"})
+                json={"id": printer_id, "kind": "label", "protocol": "zpl",
+                      "paper_width": 58, "label_height": 40})
     again = client.post("/devices/register", headers=auth_headers,
-                        json={"id": printer_id, "kind": "label"}).json()["printer"]
+                        json={"id": printer_id, "kind": "label", "paper_width": 58, "label_height": 40}).json()["printer"]
     assert (again["protocol"], again["protocol_source"]) == ("zpl", "operator")
 
 
@@ -441,18 +444,18 @@ def test_another_device_at_the_same_id_drops_the_operators_language(tmp_path, ch
         windows={"printer_name": "Labels", "driver_name": "ZDesigner LP 2824"},
     )
     reg = _registry_with(tmp_path, first)
-    reg.register(RegistrationRequest(id="p1", kind="label", protocol="epl"))
+    reg.register(RegistrationRequest(id="p1", kind="label", protocol="epl", paper_width=58, label_height=40))
     reg._last_discovery["p1"] = first.model_copy(update={
         k: type(getattr(first, k))(**v) if isinstance(v, dict) else v for k, v in change.items()
     })
-    again = reg.register(RegistrationRequest(id="p1", kind="label"))
+    again = reg.register(RegistrationRequest(id="p1", kind="label", paper_width=58, label_height=40))
     assert again.protocol_source != "operator"
 
     # The same device keeps it, also when a field is not known this time.
     reg._last_discovery["p1"] = first
-    reg.register(RegistrationRequest(id="p1", kind="label", protocol="epl"))
+    reg.register(RegistrationRequest(id="p1", kind="label", protocol="epl", paper_width=58, label_height=40))
     reg._last_discovery["p1"] = first.model_copy(update={"windows": None})
-    kept = reg.register(RegistrationRequest(id="p1", kind="label"))
+    kept = reg.register(RegistrationRequest(id="p1", kind="label", paper_width=58, label_height=40))
     assert (kept.protocol.value, kept.protocol_source) == ("epl", "operator")
 
 
@@ -460,7 +463,8 @@ def test_operator_language_choice_is_not_probed(client, auth_headers, monkeypatc
     monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: pytest.fail("probed"))
     printer_id = _discover_network(client, auth_headers, monkeypatch, "10.0.0.9")
     r = client.post("/devices/register", headers=auth_headers,
-                    json={"id": printer_id, "kind": "label", "protocol": "epl"})
+                    json={"id": printer_id, "kind": "label", "protocol": "epl",
+                          "paper_width": 58, "label_height": 40})
     assert r.json()["printer"]["protocol"] == "epl"
 
 
@@ -581,15 +585,51 @@ async def test_a_receipt_on_a_300_dpi_zebra_prints_at_its_physical_size(monkeypa
     assert blob.split(b"^GFA,")[1].split(b",")[2] == b"72"
 
 
-# ---------- label size comes from the app's label template ----------
+# ---------- a label printer prints on its registered paper ----------
 
-def test_a_label_job_prints_its_own_size_and_falls_back_to_the_sample():
-    from src.models.printer import SAMPLE_LABEL_SIZE_MM, label_size_mm
+@pytest.mark.parametrize("body, accepted", [
+    ({"paper_width": 58, "label_height": 40}, True),
+    ({"paper_width": 20, "label_height": 10}, True),
+    ({"paper_width": 200, "label_height": 200}, True),
+    ({"label_height": 40}, False),                       # width not given
+    ({"paper_width": 58}, False),                        # height not given
+    ({"paper_width": 19, "label_height": 40}, False),
+    ({"paper_width": 201, "label_height": 40}, False),
+    ({"paper_width": 58, "label_height": 9}, False),
+    ({"paper_width": 58, "label_height": 201}, False),
+    ({"paper_width": 58.5, "label_height": 40}, False),  # whole millimetres
+])
+def test_a_label_printer_is_registered_with_its_paper_size(body, accepted):
+    from pydantic import ValidationError
 
-    assert label_size_mm(40, 25) == (40, 25)
-    assert label_size_mm(None, None) == SAMPLE_LABEL_SIZE_MM == (58, 40)
-    # Half a size is no size: the sample, never a mix with a guessed side.
-    assert label_size_mm(40, None) == SAMPLE_LABEL_SIZE_MM
+    from src.models.printer import RegistrationRequest
+    from src.routes.devices import ManualRegistrationRequest, ManualUsbRegistrationRequest
+
+    for model, extra in (
+        (RegistrationRequest, {"id": "p1"}),
+        (ManualRegistrationRequest, {"host": "10.0.0.5"}),
+        (ManualUsbRegistrationRequest,
+         {"vendor_id": 1, "product_id": 2, "in_ep": 0x81, "out_ep": 3}),
+    ):
+        try:
+            model(kind="label", **extra, **body)
+            ok = True
+        except ValidationError:
+            ok = False
+        assert ok is accepted, (model.__name__, body)
+    # Receipt roles keep their paper select and need no height.
+    RegistrationRequest(id="p1", kind="receipt")
+    RegistrationRequest(id="p1", kind="kitchen", paper_width=80)
+
+
+def test_a_label_printer_stored_without_a_height_prints_40_mm_tall():
+    from src.models.printer import PrinterRegistration
+
+    reg = PrinterRegistration.model_validate({
+        "descriptor": {"id": "p1", "transport": "network", "label": "Zebra"},
+        "kind": "label", "paper_width": 58,
+    })
+    assert (reg.paper_width, reg.label_height) == (58, 40)
 
 
 def _viewer_state(web) -> dict:
@@ -611,13 +651,13 @@ def _start_zebra_emulator():
     return raw_port, web, zebra_state
 
 
-def test_a_label_printer_prints_the_templates_size_on_the_emulator(
+def test_a_label_printer_prints_on_its_registered_paper_on_the_emulator(
     client, auth_headers, monkeypatch,
 ):
     """End to end over a socket: Device Handler prints to the Zebra emulator
-    and every label shows up on the emulator's web page. A paper width stored
-    at registration (80) must not leak into a label job; every job prints its
-    template's size, the head still clamps."""
+    and every label shows up on the emulator's web page. Every job prints on
+    the registered paper whatever size the app sends with it; the head still
+    clamps a paper wider than itself."""
     import base64
     import io
     import time
@@ -636,10 +676,13 @@ def test_a_label_printer_prints_the_templates_size_on_the_emulator(
         monkeypatch.setattr(scan, "discover_network", lambda: [desc])
         monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: None)
         client.post("/devices/discover", headers=auth_headers)
-        r = client.post("/devices/register", headers=auth_headers, json={
-            "id": desc.id, "kind": "label", "protocol": "zpl", "paper_width": 80,
-        })
-        assert r.status_code == 200, r.text
+
+        def _register(width_mm: int, height_mm: int) -> None:
+            r = client.post("/devices/register", headers=auth_headers, json={
+                "id": desc.id, "kind": "label", "protocol": "zpl",
+                "paper_width": width_mm, "label_height": height_mm,
+            })
+            assert r.status_code == 200, r.text
 
         def _job(width_mm: int, height_mm: int, *, send_size: bool = True) -> None:
             buf = io.BytesIO()
@@ -651,28 +694,28 @@ def test_a_label_printer_prints_the_templates_size_on_the_emulator(
                             params={"printer_id": desc.id}, json=body)
             assert r.status_code == 200, r.text
 
-        _job(40, 25)
-        _job(58, 40)
+        _register(40, 30)
         _job(100, 50)
-        # A job without a size (a manual curl) gets the sample, not the 80.
         _job(58, 40, send_size=False)
+        _register(100, 50)
+        _job(40, 25)
         deadline = time.monotonic() + 10
-        while len(_viewer_state(web)["labels"]) < 4 and time.monotonic() < deadline:
+        while len(_viewer_state(web)["labels"]) < 3 and time.monotonic() < deadline:
             time.sleep(0.05)
         labels = _viewer_state(web)["labels"]
         with urllib.request.urlopen(
-            f"http://127.0.0.1:{web.server_port}/label/{labels[0]['id']}.png", timeout=5,
+            f"http://127.0.0.1:{web.server_port}/label/{labels[-1]['id']}.png", timeout=5,
         ) as r:
             png = r.read()
     finally:
         web.shutdown()
         web.server_close()
-    # 203 dpi: 40x25 mm -> 320x200 dots; 58 mm roll -> 384 printable dots
-    # by 40 mm; a 100 mm label is clamped to the LP 2824 Plus head (448).
+    # 203 dpi: 40x30 mm -> 320x240 dots, whatever the job says; a 100 mm
+    # paper is clamped to the LP 2824 Plus head (448 dots) by 50 mm.
     # The page lists the newest first.
     sizes = [(rec["width"], rec["height"]) for rec in reversed(labels)]
-    assert sizes == [(320, 200), (384, 320), (448, 400), (384, 320)]
-    assert Image.open(io.BytesIO(png)).size == (384, 320)
+    assert sizes == [(320, 240), (320, 240), (448, 400)]
+    assert Image.open(io.BytesIO(png)).size == (320, 240)
 
 
 def test_a_tspl_job_pauses_the_zebra_and_the_pages_feed_resumes_it():
@@ -699,7 +742,7 @@ def test_a_tspl_job_pauses_the_zebra_and_the_pages_feed_resumes_it():
     assert resumed["device"]["paused"] is False and not zebra_state.paused
 
 
-def test_the_test_print_of_a_label_printer_uses_the_sample_size(
+def test_the_test_print_of_a_label_printer_uses_its_registered_paper(
     client, auth_headers, monkeypatch,
 ):
     from src.devices.registry import PrinterRegistry
@@ -724,9 +767,10 @@ def test_the_test_print_of_a_label_printer_uses_the_sample_size(
     monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: None)
     printer_id = _discover_network(client, auth_headers, monkeypatch, "10.9.0.1")
     client.post("/devices/register", headers=auth_headers, json={
-        "id": printer_id, "kind": "label", "protocol": "zpl", "paper_width": 80,
+        "id": printer_id, "kind": "label", "protocol": "zpl",
+        "paper_width": 40, "label_height": 30,
     })
     r = client.post(f"/devices/{printer_id}/test-print", headers=auth_headers)
     assert r.status_code == 200, r.text
-    # 58x40 mm sample: 384 dots wide, 320 long; the stored 80 mm is ignored.
-    assert b"^PW384^LL320" in sent[0]
+    # The registered 40x30 mm paper: 320 dots wide, 240 long.
+    assert b"^PW320^LL240" in sent[0]

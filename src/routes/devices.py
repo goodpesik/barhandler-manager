@@ -7,6 +7,8 @@ Workflow (frontend-driven):
 
   2. User picks one card, assigns role + nickname, submits
      → POST /devices/register  body: { id, kind, nickname, paper_width }
+     A label printer also sends label_height: its paper is paper_width x
+     label_height mm, and every label job prints at that size.
      The chosen id is what the frontend stores in app settings.
 
   3. Later, when printing, the frontend passes ?printer_id=<id> (or
@@ -20,25 +22,25 @@ import asyncio
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator
 from typing import Optional
 
 from src.devices import win_queue, zebra
 from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.printer import (
-    SAMPLE_LABEL_SIZE_MM,
     LABEL_LANGUAGES,
     ZEBRA_LANGUAGES,
     PrintProtocol,
     PrinterDescriptor,
     PrinterKind,
     PrinterRegistration,
+    LabelPaperRequest,
     RegistrationRequest,
 )
 
 
-class ManualRegistrationRequest(BaseModel):
+class ManualRegistrationRequest(LabelPaperRequest):
     """Body for POST /devices/register-manual.
 
     Register a NETWORK printer by IP:port that discovery can't find — e.g. an
@@ -52,9 +54,10 @@ class ManualRegistrationRequest(BaseModel):
     nickname: Optional[str] = None
     label: Optional[str] = None
     paper_width: int = 80
+    label_height: Optional[int] = None
 
 
-class ManualUsbRegistrationRequest(BaseModel):
+class ManualUsbRegistrationRequest(LabelPaperRequest):
     """Body for POST /devices/register-usb-manual.
 
     Register a USB printer by explicit VID/PID/endpoints when discovery can't
@@ -76,6 +79,7 @@ class ManualUsbRegistrationRequest(BaseModel):
     nickname: Optional[str] = None
     label: Optional[str] = None
     paper_width: int = 58
+    label_height: Optional[int] = None
     render_mode: str = "bitmap"
     code_page: Optional[str] = None
     drawer_pin: Optional[int] = 0
@@ -279,6 +283,7 @@ async def register_manual(payload: ManualRegistrationRequest, request: Request) 
             kind=payload.kind,
             nickname=payload.nickname,
             paper_width=payload.paper_width,
+            label_height=payload.label_height,
         )
     )
     return {"printer": reg.model_dump()}
@@ -306,6 +311,7 @@ async def register_usb_manual(
             kind=payload.kind,
             nickname=payload.nickname,
             paper_width=payload.paper_width,
+            label_height=payload.label_height,
             render_mode=payload.render_mode,
             code_page=payload.code_page,
             drawer_pin=payload.drawer_pin,
@@ -434,13 +440,8 @@ async def test_print(printer_id: str, request: Request) -> dict:
     # клієнта. Мова пристрою вирішує, чим слати; роль — лише що саме.
     protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
     if protocol_value in LABEL_LANGUAGES:
-        if reg.kind == PrinterKind.label:
-            # The label size lives in the app's label template; the test
-            # print of a label printer uses the fixed sample size.
-            label_width, label_height = SAMPLE_LABEL_SIZE_MM
-        else:
-            label_width = reg.paper_width
-            label_height = getattr(reg, "label_height", 25)
+        # The registered paper, as every label job prints.
+        label_width, label_height = reg.paper_width, reg.label_height
         gap = getattr(reg, "label_gap", 2.25)
         head_dots = getattr(reg, "head_dots", None)
         head_dots_per_mm = getattr(reg, "head_dots_per_mm", None) or DOTS_PER_MM
