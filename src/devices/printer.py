@@ -20,10 +20,11 @@ from typing import Awaitable, Callable, Optional
 from escpos.printer import Network, Usb
 
 from src.services.bitmap_render import dots_for, image_to_gs_v_0, render_paragraph
-from src.services.tspl_render import image_to_tspl_bitmap
+from src.services.zebra_render import label_job_bytes, to_head_resolution
 from src.services.encoding import encode_ua_cp866
 from src.services import work_journal
-from src.devices import win_queue
+from src.devices import win_queue, zebra
+from src.models.printer import LABEL_LANGUAGES, ZEBRA_LANGUAGES
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +182,18 @@ class PrinterDevice:
         слав ESC/POS, і на етикетковому залізі це означало тишу: прошивка
         приймає байти й мовчки їх викидає.
         """
-        return str(self._config.get("protocol") or "escpos").lower() == "tspl"
+        return self._protocol() == "tspl"
+
+    def _protocol(self) -> str:
+        return str(self._config.get("protocol") or "escpos").lower()
+
+    def _prints_whole_labels(self) -> bool:
+        """TSPL, ZPL and EPL2 print one bitmap per job and take no ESC/POS
+        bytes: text lines are collected and sent as one label at the end."""
+        return self._protocol() in LABEL_LANGUAGES
+
+    def _speaks_zebra(self) -> bool:
+        return self._protocol() in ZEBRA_LANGUAGES
 
     def _finalize_tspl(self) -> None:
         """Віддати зібрані рядки одним TSPL-джобом і очистити накопичувач.
@@ -231,16 +243,27 @@ class PrinterDevice:
             self._emit_tspl_canvas(canvas)
 
     def _emit_tspl_canvas(self, canvas) -> None:
-        """Віддати один готовий бітмап як `SIZE / GAP / BITMAP / PRINT`."""
+        """Віддати один готовий бітмап як `SIZE / GAP / BITMAP / PRINT`.
+
+        Or, for a Zebra, as a ZPL / EPL2 job on continuous stock."""
 
         # 203 dpi = 8 точок/мм — та сама пітч, з якої рахує `dots_for`.
         height_mm = max(1, -(-canvas.height // 8))
-        self._printer._raw(image_to_tspl_bitmap(
+        protocol = self._protocol()
+        dots_per_mm = self._config.get("head_dots_per_mm")
+        if protocol in ZEBRA_LANGUAGES:
+            # The receipt is drawn at 8 dots/mm; a 300/600 dpi Zebra gets it
+            # enlarged so it prints at the same physical size.
+            canvas = to_head_resolution(canvas, dots_per_mm)
+        self._printer._raw(label_job_bytes(
+            protocol,
             canvas,
             label_width_mm=self.paper_width,
             label_height_mm=height_mm,
             gap_mm=0,
             copies=1,
+            head_dots=self._config.get("head_dots"),
+            dots_per_mm=dots_per_mm,
         ))
 
     @property
@@ -328,6 +351,10 @@ class PrinterDevice:
             except Exception:
                 return False
         else:
+            if self._speaks_zebra():
+                # `is_online()` is ESC/POS DLE EOT, which a Zebra takes as
+                # junk; a lost USB handle shows up on the next write instead.
+                return True
             if self._job_in_flight:
                 # Принтер зараз друкує — він живий за визначенням, а смикати
                 # ту саму ручку з другого потоку посеред запису pyusb не
@@ -370,6 +397,51 @@ class PrinterDevice:
             "paper": {0: "empty", 1: "low", 2: "ok"}.get(paper_raw, "unknown"),
             "supported": True,
         }
+
+    def _exchange_on_handle(self) -> Optional["zebra.Exchange"]:
+        """Write-and-read over the open handle; None when it has no back
+        channel (the Windows spooler) or no handle."""
+        printer = self._printer
+        if printer is None:
+            return None
+        connection = (self._config.get("connection") or "usb").lower()
+        if connection == "network":
+            return zebra.socket_exchange(printer.device)
+        if connection == "usb":
+            return zebra.usb_exchange(
+                printer.device,
+                self._coerce_hex(self._config.get("in_ep")),
+                self._coerce_hex(self._config.get("out_ep")),
+            )
+        return None
+
+    def zebra_status_refusal(self) -> Optional[PrinterUnavailable]:
+        """Refusal for a Zebra that cannot print (labels out, head open,
+        paused); None when it can or cannot tell.
+
+        ZPL: `~HS`. A printer that does not answer is let through with a
+        warning: a missing answer is not proof of a fault. EPL2 has no status
+        query that works without enabling error reporting (`US`), so there is
+        no check.
+        """
+        if self._protocol() != "zpl":
+            return None
+        try:
+            exchange = self._exchange_on_handle()
+            reply = exchange(zebra.HOST_STATUS, zebra.STATUS_WAIT_S) if exchange else b""
+        except Exception as exc:  # noqa: BLE001 — socket / pyusb errors vary
+            logger.warning("[%s] ~HS status query failed (%s); sending the job", self.name, exc)
+            return None
+        status = zebra.parse_host_status(reply)
+        if status is None:
+            logger.warning("[%s] no ~HS status answer; sending the job", self.name)
+            return None
+        problem = zebra.status_problem(status)
+        if problem is None:
+            return None
+        code, reason = problem
+        logger.warning("[%s] label printer refused the job (%s): %s", self.name, code, reason)
+        return PrinterUnavailable(f"{self.name}: {reason}", code=code)
 
     async def connect(self) -> bool:
         """Try to open the device. Returns True on success, False otherwise.
@@ -824,7 +896,7 @@ class PrinterDevice:
                 # render already carries per-line padding, so consecutive
                 # rasters stack tight on every printer. (Bottom margin is
                 # handled by cut()'s print-and-feed, which is unaffected.)
-                if self._is_tspl():
+                if self._prints_whole_labels():
                     # BH-160 — TSPL друкує не рядками, а ЕТИКЕТКАМИ: `PRINT`
                     # на кожен рядок виплюнув би окрему етикетку на рядок.
                     # Тому копичимо рядки й віддаємо один високий бітмап у
@@ -860,7 +932,7 @@ class PrinterDevice:
 
         def cut(*args, **kwargs):
             flush()
-            if self._is_tspl():
+            if self._prints_whole_labels():
                 # Етикеткові принтери не мають ножа; команда розрізу для них
                 # у кращому разі нічого не значить, у гіршому — заклинить
                 # механізм. Стрічка відривається руками.
@@ -926,12 +998,18 @@ class PrinterDevice:
             flush = getattr(printer, "_bh_flush_text", None)
             if callable(flush):
                 flush()
-            if self._is_tspl():
+            if self._prints_whole_labels():
                 self._tspl_pages.append(img)
             else:
                 printer._raw(image_to_gs_v_0(img))
 
         printer._bh_emit_image = emit_image
+        if self._speaks_zebra():
+            # The drawer pulse is ESC/POS; a Zebra has no drawer port.
+            def _no_drawer(*_args, **_kwargs) -> None:
+                logger.warning("[%s] cash drawer pulse skipped: label printer", self.name)
+
+            printer.cashdraw = _no_drawer
         printer._bh_image_emitter_installed = True
 
     def _install_ua_text_patch(self) -> None:
@@ -988,7 +1066,13 @@ class PrinterDevice:
                 # BH-168 — саме опитування теж іде в потік: це два запити до
                 # заліза (`paper_status`, `is_online`), кожен із власним
                 # шансом зависнути.
-                if not spooler:
+                if not spooler and self._speaks_zebra():
+                    # A Zebra takes no ESC/POS: DLE EOT would reach it as junk
+                    # bytes in front of the job. ZPL answers ~HS instead.
+                    refusal = await self._io(self.zebra_status_refusal)
+                    if refusal is not None:
+                        raise refusal
+                elif not spooler:
                     status = await self._io(self.check_status)
                     if status["supported"]:
                         if status["paper"] == "empty":
@@ -1017,7 +1101,7 @@ class PrinterDevice:
                 # Віддавання картинок не залежить від режиму рендеру тексту.
                 self._install_image_emitter()
                 mode = (self._config.get("render_mode") or "bitmap").lower()
-                if mode != "bitmap" and self._is_tspl():
+                if mode != "bitmap" and self._prints_whole_labels():
                     # BH-163 — `native` на TSPL-залізі не працює й працювати не
                     # може: у цьому режимі текст іде нативними ESC/POS-байтами,
                     # яких TSPL-прошивка не розуміє. Живий прогін у цій парі
@@ -1028,8 +1112,8 @@ class PrinterDevice:
                     # принтер друкує пів-чека. Беремо bitmap — єдиний режим,
                     # який на цьому залізі щось дає.
                     logger.warning(
-                        "[%s] render_mode=%s несумісний з TSPL — друкую bitmap",
-                        self.name, mode,
+                        "[%s] render_mode=%s does not work with %s; printing bitmap",
+                        self.name, mode, self._protocol(),
                     )
                     mode = "bitmap"
                 code_page = (self.code_page or "").lower()

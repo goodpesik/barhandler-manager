@@ -17,15 +17,18 @@ Workflow (frontend-driven):
 """
 
 import asyncio
+import logging
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional
 
-from src.devices import win_queue
+from src.devices import win_queue, zebra
 from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.printer import (
+    LABEL_LANGUAGES,
+    ZEBRA_LANGUAGES,
     PrintProtocol,
     PrinterDescriptor,
     PrinterKind,
@@ -86,9 +89,15 @@ class ManualUsbRegistrationRequest(BaseModel):
             return int(s, 16)
         return v
 from src.services.bitmap_render import dots_for, render_paragraph
-from src.services.tspl_render import image_to_tspl_bitmap
+from src.services.zebra_render import (
+    DOTS_PER_MM,
+    label_job_bytes,
+    to_head_resolution,
+    zebra_label_dots,
+)
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _registry(request: Request):
@@ -240,8 +249,14 @@ async def scan(request: Request) -> dict:
 
 @router.post("/register")
 async def register(payload: RegistrationRequest, request: Request) -> dict:
+    registry = _registry(request)
+    probed = None
+    target = registry.language_probe_target(payload)
+    if target is not None:
+        # Blocking socket / USB reads: off the event loop.
+        probed = await asyncio.to_thread(zebra.probe_descriptor, target)
     try:
-        reg = _registry(request).register(payload)
+        reg = registry.register(payload, probe=probed)
     except UnknownPrinter as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     return {"printer": reg.model_dump()}
@@ -328,9 +343,20 @@ async def probe_codepage(printer_id: str, request: Request) -> dict:
     """
     registry = _registry(request)
     try:
-        registry.get_registration(printer_id)
+        reg = registry.get_registration(printer_id)
     except UnknownPrinter as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    protocol = getattr(reg, "protocol", PrintProtocol.escpos)
+    protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
+    if protocol_value in ZEBRA_LANGUAGES:
+        # The probe is ESC/POS (`ESC t n`) plus raw text; a ZPL / EPL2 printer
+        # would take the text lines as commands. Labels are bitmaps there, so
+        # the code page does not matter.
+        logger.warning("code page probe refused for %s: protocol %s", printer_id, protocol_value)
+        raise HTTPException(status_code=409, detail={
+            "code": "codepage_probe_not_supported",
+            "message": f"code page probe is ESC/POS only; this printer speaks {protocol_value}",
+        })
     try:
         device = await registry.get_device(printer_id)
     except Exception as exc:
@@ -392,10 +418,11 @@ async def test_print(printer_id: str, request: Request) -> dict:
     if not device.is_connected():
         raise HTTPException(status_code=503, detail="printer_unavailable")
 
-    # Label printers in TSPL mode silently drop ESC/POS bytes, so the
-    # legacy demo below would return 200 with nothing physically on the
-    # roll. Send a real TSPL bitmap instead — same handshake the
-    # production /print/label uses, but with a self-describing payload.
+    # Label printers (TSPL, and Zebra ZPL / EPL2) silently drop or choke on
+    # ESC/POS bytes, so the legacy demo below would return 200 with nothing
+    # physically on the roll. Send a label job in the printer's own language
+    # instead — same builder the production /print/label uses, but with a
+    # self-describing payload.
     protocol = getattr(reg, "protocol", PrintProtocol.escpos)
     # BH-160 — гілка TSPL більше НЕ прив'язана до ролі «лейбл».
     #
@@ -404,16 +431,26 @@ async def test_print(printer_id: str, request: Request) -> dict:
     # нічого: прошивка приймає байти й мовчки їх викидає. Саме ця відповідь
     # «відправлено на друк» при порожньому ролику коштувала виїзду до
     # клієнта. Мова пристрою вирішує, чим слати; роль — лише що саме.
-    if protocol == PrintProtocol.tspl:
+    protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
+    if protocol_value in LABEL_LANGUAGES:
         label_width = reg.paper_width
         label_height = getattr(reg, "label_height", 25)
         gap = getattr(reg, "label_gap", 2.25)
-        dot_width = dots_for(label_width)
+        head_dots = getattr(reg, "head_dots", None)
+        head_dots_per_mm = getattr(reg, "head_dots_per_mm", None) or DOTS_PER_MM
+        zebra_head = protocol_value in ZEBRA_LANGUAGES
+        if zebra_head:
+            # Text at 8 dots/mm, as wide as the head allows, then enlarged
+            # to the head's resolution: the same physical size on any head.
+            dot_width = zebra_label_dots(label_width, head_dots, head_dots_per_mm)
+            dot_width = dot_width * DOTS_PER_MM // head_dots_per_mm
+        else:
+            dot_width = dots_for(label_width)
         lines = [
             "ТЕСТ ДРУКУ",
             reg.nickname or reg.descriptor.label or "label",
             f"{label_width}x{label_height} mm",
-            f"gap {gap:g} mm  tspl",
+            f"gap {gap:g} mm  {protocol_value}",
         ]
         img = render_paragraph(
             "\n".join(lines),
@@ -421,26 +458,31 @@ async def test_print(printer_id: str, request: Request) -> dict:
             bold=True,
             align="center",
         )
-        blob = image_to_tspl_bitmap(
+        if zebra_head:
+            img = to_head_resolution(img, head_dots_per_mm)
+        blob = label_job_bytes(
+            protocol_value,
             img,
             label_width_mm=label_width,
             label_height_mm=label_height,
             gap_mm=gap,
             copies=1,
+            head_dots=head_dots,
+            dots_per_mm=head_dots_per_mm,
         )
 
-        async def _tspl_job(esc):
+        async def _label_job(esc):
             esc._raw(blob)
 
         try:
-            job_ref = await device.enqueue(_tspl_job, action="test-print")
+            job_ref = await device.enqueue(_label_job, action="test-print")
         except PrinterUnavailable as exc:
             raise HTTPException(status_code=503, detail=_printer_detail(exc))
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc))
         return await _test_print_answer(device, job_ref, {
             "printer_id": printer_id,
-            "protocol": protocol.value if hasattr(protocol, "value") else protocol,
+            "protocol": protocol_value,
         })
 
     chars = reg.chars_per_line

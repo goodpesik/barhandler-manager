@@ -14,7 +14,13 @@ from typing import Dict, Optional
 
 from src.devices.printer import PrinterDevice
 from src.devices.scan import discover_all
-from src.devices.printer_models import protocol_for_model
+from src.devices.printer_models import (
+    looks_like_zebra,
+    named_zebra_language,
+    protocol_for_model,
+    tspl_model_named,
+)
+from src.devices.zebra import DEFAULT_DOTS_PER_MM, ProbeAnswer, head_dots_for
 from src.devices.station_text import (
     keep_unreadable_copy,
     parse_device_list,
@@ -30,12 +36,60 @@ from src.models.printer import (
     PrinterTransport,
     RegistrationRequest,
     UsbAddress,
+    ZEBRA_LANGUAGES,
     make_id,
 )
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PATH = Path("printers.json")
+
+
+def _driver_name(descriptor: PrinterDescriptor) -> Optional[str]:
+    """The Windows driver name captured at discovery, when there is one."""
+    return descriptor.windows.driver_name if descriptor.windows is not None else None
+
+
+# USB vendor id of Zebra Technologies.
+ZEBRA_USB_VENDOR_ID = 0x0A5F
+
+
+def _is_zebra_device(descriptor: PrinterDescriptor) -> bool:
+    """Zebra by USB vendor id, or by its name (brand words, ZebraNet host
+    name, LP/TLP 28x4) — never a name the TSPL model table knows."""
+    if tspl_model_named(descriptor.label):
+        return False
+    if descriptor.usb is not None and descriptor.usb.vendor_id == ZEBRA_USB_VENDOR_ID:
+        return True
+    return looks_like_zebra(descriptor.label, descriptor.manufacturer, _driver_name(descriptor))
+
+
+def _same_device(before: PrinterDescriptor, now: PrinterDescriptor) -> bool:
+    """The same physical printer at an unchanged id: same name, same USB
+    vendor and product, same network address, same Windows driver. A value
+    one side does not know (a manual entry has no manufacturer) is not a
+    difference."""
+
+    def _usb(d: PrinterDescriptor):
+        return (d.usb.vendor_id, d.usb.product_id) if d.usb else None
+
+    def _network(d: PrinterDescriptor):
+        return (d.network.host, d.network.port) if d.network else None
+
+    pairs = (
+        (before.label, now.label),
+        (before.manufacturer, now.manufacturer),
+        (before.product, now.product),
+        (_usb(before), _usb(now)),
+        (_network(before), _network(now)),
+        (_driver_name(before), _driver_name(now)),
+    )
+    for old, new in pairs:
+        if old is not None and new is not None and old != new:
+            logger.info("printer %s: device changed (%r -> %r); the operator's language "
+                        "choice no longer applies", now.id, old, new)
+            return False
+    return True
 
 
 class UnknownPrinter(Exception):
@@ -100,7 +154,7 @@ class PrinterRegistry:
             # unrecoverable (found by review).
             had_protocol = "protocol" in entry
             ours = entry.get("protocol_source") == "default"
-            if kind_value == "label" and reg.protocol != PrintProtocol.tspl and (
+            if kind_value == "label" and reg.protocol == PrintProtocol.escpos and (
                 not had_protocol or ours
             ):
                 reg.protocol = PrintProtocol.tspl
@@ -192,17 +246,53 @@ class PrinterRegistry:
 
     # ---------- mutations ----------
 
-    def register(self, req: RegistrationRequest) -> PrinterRegistration:
-        descriptor = self._last_discovery.get(req.id)
+    def _descriptor_for(self, printer_id: str) -> Optional[PrinterDescriptor]:
+        descriptor = self._last_discovery.get(printer_id)
+        if descriptor is None:
+            existing = self._registrations.get(printer_id)
+            descriptor = existing.descriptor if existing is not None else None
+        return descriptor
+
+    def language_probe_target(self, req: RegistrationRequest) -> Optional[PrinterDescriptor]:
+        """The printer to ask `~HI` / `UQ` before registering it; None when it
+        must not be asked or the answer is already known.
+
+        Asked only for a label printer that nobody named a language for,
+        whose identity says Zebra (USB vendor id, brand in the name, ZebraNet
+        host name) but whose name does not state the language, over a
+        transport that can answer (USB, network). Anything else is never
+        asked: an ESC/POS printer — even one registered as a label printer —
+        prints unknown bytes as text.
+        """
+        if req.protocol is not None:
+            return None
+        kind_value = req.kind.value if hasattr(req.kind, "value") else req.kind
+        if kind_value != PrinterKind.label.value:
+            return None
+        descriptor = self._descriptor_for(req.id)
+        if descriptor is None:
+            return None
+        transport = getattr(descriptor.transport, "value", descriptor.transport)
+        if transport not in (PrinterTransport.usb.value, PrinterTransport.network.value):
+            return None
+        if not _is_zebra_device(descriptor):
+            return None
+        if named_zebra_language(descriptor.label, _driver_name(descriptor)) is not None:
+            return None
+        return descriptor
+
+    def register(
+        self, req: RegistrationRequest, probe: Optional[ProbeAnswer] = None,
+    ) -> PrinterRegistration:
+        """`probe` is the printer's own answer to the language probe
+        (`language_probe_target`), when it was asked and answered."""
+        descriptor = self._descriptor_for(req.id)
         if descriptor is None:
             # Allow re-registering a printer we've seen before without a
             # fresh discovery (e.g. on a manager restart).
-            existing = self._registrations.get(req.id)
-            if existing is None:
-                raise UnknownPrinter(
-                    f"{req.id}: run /devices/discover first or provide a known id"
-                )
-            descriptor = existing.descriptor
+            raise UnknownPrinter(
+                f"{req.id}: run /devices/discover first or provide a known id"
+            )
         # Which wire protocol this printer speaks, in falling order of
         # confidence, recording WHERE the answer came from so support never
         # has to guess.
@@ -217,13 +307,35 @@ class PrinterRegistry:
         # registered as one printed NOTHING and the manager still answered
         # "printed". The role is a weaker signal than the model, not a useless
         # one: someone registering a label printer is telling us what it is.
+        #
+        # A Zebra's own answer to `~HI` / `UQ` beats its name, except a name
+        # that states the language outright. An auto-detected value is never
+        # carried over from an earlier registration: a probe that got no
+        # answer falls back to the name, not to what some reply said before.
+        # Only the operator's choice is sticky, and only for the same device:
+        # another printer at the same id (a TSPL printer on the Zebra's
+        # address or USB id) is detected afresh.
+        previous = self._registrations.get(descriptor.id)
         if req.protocol is not None:
             protocol = req.protocol
             protocol_source = "operator"
+        elif (
+            previous is not None
+            and previous.protocol_source == "operator"
+            and _same_device(previous.descriptor, descriptor)
+        ):
+            # A re-registration that names no language (the till app never
+            # sends one) keeps what the operator chose in the dashboard.
+            protocol = previous.protocol
+            protocol_source = "operator"
         else:
-            detected = protocol_for_model(descriptor.label)
+            named = named_zebra_language(descriptor.label, _driver_name(descriptor))
+            detected = protocol_for_model(descriptor.label, _driver_name(descriptor))
             kind_value = req.kind.value if hasattr(req.kind, "value") else req.kind
-            if detected is not None:
+            if probe is not None and named is None and detected != "tspl":
+                protocol = PrintProtocol(probe.language)
+                protocol_source = "printer-reply"
+            elif detected is not None:
                 protocol = PrintProtocol(detected)
                 protocol_source = "model-table"
             elif kind_value == "label":
@@ -232,6 +344,14 @@ class PrinterRegistry:
             else:
                 protocol = PrintProtocol.escpos
                 protocol_source = "default"
+        protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
+        head_dots = head_dots_per_mm = None
+        if protocol_value in ZEBRA_LANGUAGES:
+            head_dots_per_mm = (probe.dots_per_mm if probe else None) or DEFAULT_DOTS_PER_MM
+            head_dots = head_dots_for(
+                probe.model if probe else None, descriptor.label, _driver_name(descriptor),
+                dots_per_mm=head_dots_per_mm,
+            )
         kwargs = dict(
             descriptor=descriptor,
             kind=req.kind,
@@ -242,6 +362,8 @@ class PrinterRegistry:
             drawer_pin=req.drawer_pin,
             protocol=protocol,
             protocol_source=protocol_source,
+            head_dots=head_dots,
+            head_dots_per_mm=head_dots_per_mm,
         )
         if req.label_height is not None:
             kwargs["label_height"] = req.label_height
@@ -415,6 +537,8 @@ class PrinterRegistry:
                 reg.protocol.value if hasattr(reg.protocol, "value") else reg.protocol
             ),
             "label_gap": getattr(reg, "label_gap", 2.25),
+            "head_dots": getattr(reg, "head_dots", None),
+            "head_dots_per_mm": getattr(reg, "head_dots_per_mm", None),
         }
         transport = descriptor.transport
         if isinstance(transport, PrinterTransport):

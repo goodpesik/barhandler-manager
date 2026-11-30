@@ -51,10 +51,23 @@ class PrintProtocol(str, Enum):
     Operators can flip an XP-246B to ESC/POS via the Xprinter Diag
     Tool, but TSPL is the better default for label printers because
     it has proper label/gap awareness and tear-off positioning.
+
+    Zebra desktop label printers (LP/TLP 2824/2844, GK/GC/GX420, ZD...)
+    speak neither ESC/POS nor TSPL: they take ZPL II, and the older ones
+    without "Plus" in the name take EPL2 only.
     """
 
     escpos = "escpos"
     tspl = "tspl"
+    zpl = "zpl"
+    epl = "epl"
+
+
+# Protocols that print a whole label per job (one bitmap, no ESC/POS bytes).
+LABEL_LANGUAGES = frozenset({PrintProtocol.tspl.value, PrintProtocol.zpl.value, PrintProtocol.epl.value})
+# Zebra languages: the pre-job status query is ~HS (ZPL) or none (EPL2),
+# never the ESC/POS DLE EOT.
+ZEBRA_LANGUAGES = frozenset({PrintProtocol.zpl.value, PrintProtocol.epl.value})
 
 
 class UsbAddress(BaseModel):
@@ -126,6 +139,12 @@ class PrinterRegistration(BaseModel):
     # Default 48×25mm + 2.25mm gap matches the XP-246B factory roll.
     label_height: int = 25                 # mm — physical label length
     label_gap: float = 2.25                # mm — gap between labels
+    # Zebra print head width in dots (ZPL / EPL2 only): a wider label is
+    # scaled down to it. None → the narrow 2-inch head (448).
+    head_dots: Optional[int] = None
+    # Zebra head resolution in dots per mm (`~HI`: 6, 8, 12, 24); the label
+    # is rendered at it. None → 8 (203 dpi).
+    head_dots_per_mm: Optional[int] = None
 
     @property
     def chars_per_line(self) -> int:
