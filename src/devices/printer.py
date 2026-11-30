@@ -256,6 +256,7 @@ class PrinterDevice:
             label_height_mm=height_mm,
             gap_mm=0,
             copies=1,
+            head_dots=self._config.get("head_dots"),
         ))
 
     @property

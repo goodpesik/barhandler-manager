@@ -139,6 +139,9 @@ class PrinterRegistration(BaseModel):
     # Default 48×25mm + 2.25mm gap matches the XP-246B factory roll.
     label_height: int = 25                 # mm — physical label length
     label_gap: float = 2.25                # mm — gap between labels
+    # Zebra print head width in dots (ZPL / EPL2 only): a wider label is
+    # scaled down to it. None → the narrow 2-inch head (448).
+    head_dots: Optional[int] = None
 
     @property
     def chars_per_line(self) -> int:

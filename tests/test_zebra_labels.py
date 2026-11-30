@@ -76,6 +76,49 @@ def test_each_label_language_gets_its_own_job(protocol, marker):
     assert marker in blob
 
 
+def _wide(width: int) -> Image.Image:
+    """`width` dots wide, 16 high, the last column black."""
+    img = Image.new("1", (width, 16), 1)
+    for y in range(16):
+        img.putpixel((width - 1, y), 0)
+    return img
+
+
+@pytest.mark.parametrize("protocol", ["zpl", "epl"])
+def test_a_label_wider_than_the_head_is_scaled_to_it(protocol):
+    # 80 mm = 576 dots on a 448-dot LP 2824 head.
+    blob = label_job_bytes(protocol, _wide(576), label_width_mm=80,
+                           label_height_mm=25, gap_mm=2)
+    if protocol == "zpl":
+        assert b"^PW448^" in blob
+        fields = blob.split(b"^GFA,")[1].split(b",")
+        assert fields[2] == b"56"
+        # The right edge survives: the last byte of the first row is black.
+        assert fields[3][56 * 2 - 2:56 * 2] != b"00"
+    else:
+        assert b"\nq448\n" in blob and b"GW0,0,56,12," in blob
+
+
+@pytest.mark.parametrize("protocol, width", [("zpl", b"^PW448^"), ("epl", b"\nq448\n")])
+def test_the_label_width_never_passes_the_head(protocol, width):
+    # A narrow image on 80 mm stock: the stated width is still the head's.
+    blob = label_job_bytes(protocol, _tiny(), label_width_mm=80,
+                           label_height_mm=25, gap_mm=2, head_dots=448)
+    assert width in blob
+
+
+def test_a_wide_head_keeps_the_label_as_is():
+    blob = image_to_zpl_graphic(_wide(576), label_width_mm=80, label_height_mm=25,
+                                gap_mm=2, head_dots=832)
+    assert b"^PW576^" in blob and b"^GFA,1152,1152,72," in blob
+
+
+def test_tspl_is_not_clamped():
+    blob = label_job_bytes("tspl", _wide(576), label_width_mm=80,
+                           label_height_mm=25, gap_mm=2, head_dots=448)
+    assert b"BITMAP 0,0,72,16," in blob
+
+
 def test_escpos_has_no_label_job():
     assert label_job_bytes("escpos", _tiny(), label_width_mm=40, label_height_mm=25, gap_mm=2) is None
 
@@ -92,6 +135,12 @@ def test_escpos_has_no_label_job():
     ("4BARCODE 3B-365B", None, "tspl"),
     ("Network printer 192.168.1.50", None, None),
     ("Generic / Text Only", "Generic / Text Only", None),
+    # A model family alone is not Zebra naming.
+    ("GT800 Label", None, None),
+    ("ZD220", None, None),
+    # The TSPL table goes before the Zebra name.
+    ("Zebra compatible 4BARCODE 3B-365B", None, "tspl"),
+    ("ZBR3954282", None, "zpl"),
 ])
 def test_language_from_device_and_driver_name(label, driver, expected):
     assert protocol_for_model(label, driver) == expected
@@ -138,15 +187,41 @@ def _scripted(replies: dict):
     return exchange, sent
 
 
+# `UQ` answer as the EPL2 guide's configuration printout shows it.
+_UQ_REPLY = (b"UKQ1935HLU     V4.70.1A\r\nSerial port:96,N,8,1\r\n"
+             b"I8,0,001 rY JF WY\r\nS4 D00 R0,0 ZT UN\r\nq832 Q1022,029\r\n")
+
+
 def test_probe_zpl_answer_to_host_identification():
     exchange, sent = _scripted({zebra.HOST_IDENTIFICATION: host_identification()})
-    assert zebra.probe_label_language(exchange) == "zpl"
+    assert zebra.probe_label_language(exchange) == zebra.ProbeAnswer("zpl", "LP2824 Plus")
     assert sent == [zebra.HOST_IDENTIFICATION]
 
 
 def test_probe_falls_back_to_epl_configuration():
-    exchange, _ = _scripted({zebra.EPL_CONFIGURATION: b"UKQ1935HLU V4.70.1A\r\nS4 D10\r\n"})
-    assert zebra.probe_label_language(exchange) == "epl"
+    exchange, _ = _scripted({zebra.EPL_CONFIGURATION: _UQ_REPLY})
+    assert zebra.probe_label_language(exchange) == zebra.ProbeAnswer("epl", "UKQ1935HLU")
+
+
+@pytest.mark.parametrize("hi, uq", [
+    # Framed but without a firmware "V..." field and dots/mm.
+    (b"\x02hello,world\x03", b""),
+    (b"\x02LP2824,V61.17.17Z,9,8176KB\x03", b""),
+    # A print server banner or a TSPL error echo is printable, not a UQ answer.
+    (b"", b"JetDirect ready\r\n"),
+    (b"", b"UKQ1935HLU     V4.70.1A\r\n"),
+    (b"", b"ERROR UQ\r\nq832 Q1022,029\r\n"),
+])
+def test_probe_wants_the_zebra_signature(hi, uq):
+    exchange, _ = _scripted({zebra.HOST_IDENTIFICATION: hi, zebra.EPL_CONFIGURATION: uq})
+    assert zebra.probe_label_language(exchange) is None
+
+
+def test_host_status_head_up_is_string_two_field_three():
+    # ZPL guide, ~HS string 2: mmm, n (unused), o (head up flag).
+    reply = (b"\x02030,0,0,0200,000,0,0,0,000,0,0,0\x03\r\n"
+             b"\x02001,1,0,0,0,2,4,0,00000000,1,000\x03\r\n\x021234,0\x03\r\n")
+    assert zebra.parse_host_status(reply).head_open is False
 
 
 def test_probe_with_no_answer_says_not_zebra():
@@ -157,13 +232,14 @@ def test_probe_with_no_answer_says_not_zebra():
 
 # ---------- registration ----------
 
-def _discover_network(client, auth_headers, monkeypatch, host: str) -> str:
+def _discover_network(client, auth_headers, monkeypatch, host: str,
+                      label: str = "ZBR3954282") -> str:
     from src.devices import scan
     from src.models.printer import NetworkAddress, PrinterDescriptor, PrinterTransport
 
     desc = PrinterDescriptor(
         id=f"net-{host}", transport=PrinterTransport.network,
-        label=f"Network printer {host}", network=NetworkAddress(host=host, port=9100),
+        label=label, network=NetworkAddress(host=host, port=9100),
     )
     monkeypatch.setattr(scan, "discover_usb", lambda **_: [])
     monkeypatch.setattr(scan, "discover_network", lambda: [desc])
@@ -171,13 +247,24 @@ def _discover_network(client, auth_headers, monkeypatch, host: str) -> str:
     return desc.id
 
 
-@pytest.mark.parametrize("kind, answer, expected, source, asked", [
-    ("label", "zpl", "zpl", "printer-reply", True),
-    ("label", None, "tspl", "label-kind", True),
-    ("receipt", "zpl", "escpos", "default", False),
+_EPL = zebra.ProbeAnswer("epl", "UKQ1935HLU")
+
+
+@pytest.mark.parametrize("kind, label, answer, expected, source, asked", [
+    ("label", "ZBR3954282", _EPL, "epl", "printer-reply", True),
+    # A Zebra name with no answer: the name decides.
+    ("label", "ZBR3954282", None, "zpl", "model-table", True),
+    ("receipt", "ZBR3954282", _EPL, "zpl", "model-table", False),
+    # An ESC/POS roll registered as a label printer is never sent ~HI / UQ.
+    ("label", "Network printer 10.0.0.7", _EPL, "tspl", "label-kind", False),
+    ("label", "Xprinter XP-365B", _EPL, "tspl", "model-table", False),
+    # The name states the language: nothing to ask.
+    ("label", "Zebra LP 2844", _EPL, "epl", "model-table", False),
+    # A TSPL model in the name is never asked, even next to a Zebra word.
+    ("label", "Zebra compatible 4BARCODE 3B-365B", _EPL, "tspl", "model-table", False),
 ])
-def test_registration_asks_only_a_label_printer_for_its_language(
-    client, auth_headers, monkeypatch, kind, answer, expected, source, asked,
+def test_registration_asks_only_a_zebra_label_printer_for_its_language(
+    client, auth_headers, monkeypatch, kind, label, answer, expected, source, asked,
 ):
     calls: list = []
 
@@ -186,13 +273,94 @@ def test_registration_asks_only_a_label_printer_for_its_language(
         return answer
 
     monkeypatch.setattr(zebra, "probe_descriptor", _probe)
-    printer_id = _discover_network(client, auth_headers, monkeypatch, f"10.0.0.{len(kind)}")
+    printer_id = _discover_network(client, auth_headers, monkeypatch,
+                                   f"10.0.{len(kind)}.{len(label)}", label)
     r = client.post("/devices/register", headers=auth_headers,
                     json={"id": printer_id, "kind": kind, "paper_width": 58})
     assert r.status_code == 200, r.text
     body = r.json()["printer"]
     assert (body["protocol"], body["protocol_source"]) == (expected, source)
     assert bool(calls) is asked
+
+
+def test_an_auto_detected_language_is_not_kept_without_a_new_answer(
+    client, auth_headers, monkeypatch,
+):
+    answers = [_EPL, None]
+    monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: answers.pop(0))
+    printer_id = _discover_network(client, auth_headers, monkeypatch, "10.0.0.8")
+    body = {"id": printer_id, "kind": "label"}
+    first = client.post("/devices/register", headers=auth_headers, json=body).json()["printer"]
+    again = client.post("/devices/register", headers=auth_headers, json=body).json()["printer"]
+    assert (first["protocol"], again["protocol"]) == ("epl", "zpl")
+    assert again["protocol_source"] == "model-table"
+
+
+def test_a_usb_zebra_is_known_by_its_vendor_id(tmp_path):
+    from src.devices.registry import PrinterRegistry
+    from src.models.printer import (
+        PrinterDescriptor, PrinterTransport, RegistrationRequest, UsbAddress,
+    )
+
+    reg = PrinterRegistry(tmp_path / "printers.json")
+    for vendor in (0x0A5F, 0x0483):
+        desc = PrinterDescriptor(
+            id=f"usb-{vendor}", transport=PrinterTransport.usb, label="USB printer",
+            usb=UsbAddress(vendor_id=vendor, product_id=0x0100, in_ep=0x81, out_ep=0x01),
+        )
+        reg._last_discovery[desc.id] = desc
+    asked = [
+        reg.language_probe_target(RegistrationRequest(id=f"usb-{v}", kind="label")) is not None
+        for v in (0x0A5F, 0x0483)
+    ]
+    assert asked == [True, False]
+
+
+@pytest.mark.parametrize("answer, label, head", [
+    (zebra.ProbeAnswer("zpl", "LP2824 Plus"), "ZBR3954282", 448),
+    (zebra.ProbeAnswer("zpl", "GK420d"), "ZBR3954282", 832),
+    (None, "Zebra Technologies ZTC GK420d", 832),
+    (None, "ZBR3954282", 448),
+    (None, "Xprinter XP-365B", None),
+])
+def test_registration_stores_the_zebra_head_width(
+    client, auth_headers, monkeypatch, answer, label, head,
+):
+    monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: answer)
+    printer_id = _discover_network(client, auth_headers, monkeypatch, f"10.1.0.{len(label)}", label)
+    body = client.post("/devices/register", headers=auth_headers,
+                       json={"id": printer_id, "kind": "label"}).json()["printer"]
+    assert body["head_dots"] == head
+
+
+@pytest.mark.parametrize("protocol", ["zpl", "epl"])
+def test_code_page_probe_never_reaches_a_zebra(client, auth_headers, monkeypatch, protocol):
+    from src.devices.registry import PrinterRegistry
+
+    printer_id = _discover_network(client, auth_headers, monkeypatch, "10.0.0.11")
+    client.post("/devices/register", headers=auth_headers,
+                json={"id": printer_id, "kind": "label", "protocol": protocol})
+
+    async def _no_device(*_a, **_k):
+        pytest.fail("the printer was opened")
+
+    monkeypatch.setattr(PrinterRegistry, "get_device", _no_device)
+    r = client.post(f"/devices/{printer_id}/probe-codepage", headers=auth_headers)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "codepage_probe_not_supported"
+
+
+def test_the_operators_language_survives_a_registration_without_one(
+    client, auth_headers, monkeypatch,
+):
+    monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: None)
+    printer_id = _discover_network(client, auth_headers, monkeypatch, "10.0.0.12",
+                                   "Network printer 10.0.0.12")
+    client.post("/devices/register", headers=auth_headers,
+                json={"id": printer_id, "kind": "label", "protocol": "zpl"})
+    again = client.post("/devices/register", headers=auth_headers,
+                        json={"id": printer_id, "kind": "label"}).json()["printer"]
+    assert (again["protocol"], again["protocol_source"]) == ("zpl", "operator")
 
 
 def test_operator_language_choice_is_not_probed(client, auth_headers, monkeypatch):

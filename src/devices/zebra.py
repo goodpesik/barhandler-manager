@@ -9,13 +9,17 @@ spooler is write-only; there the language comes from the driver name
 - `~HS` (ZPL host status) answers three `<STX>...<ETX><CR><LF>` strings;
   string 1 field 2 = paper out, field 3 = pause; string 2 field 3 = head up.
 
-An ESC/POS or TSPL printer answers none of these, so no answer means
-"not a Zebra" for the probe, and "status unknown" for `~HS`.
+Only a printer whose name already says Zebra is probed (see
+`registry.language_probe_target`): an ESC/POS printer prints unknown bytes
+as text. An answer counts only with the Zebra signature (`~HI` firmware and
+dots/mm fields, `UQ` ID and form lines). No answer means "status unknown"
+for `~HS`.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import socket
 import time
 from dataclasses import dataclass
@@ -59,16 +63,54 @@ def _framed_strings(reply: bytes) -> list[list[str]]:
         pos = end + 1
 
 
-def is_zpl_identification(reply: bytes) -> bool:
-    """A `~HI` answer: one framed string with model and firmware fields."""
+# `~HI` answer fields (ZPL guide, ~HI): model, software version "V..." and the
+# head's dots per millimetre, which is 6, 8, 12 or 24.
+_FIRMWARE_RE = re.compile(r"^V\d+(?:\.\w+)+$")
+_HEAD_DOTS_PER_MM = frozenset({"6", "8", "12", "24"})
+# `UQ` answer (EPL2 guide, configuration printout): the first line is the
+# printer ID code and the firmware ("UKQ1935HLU     V4.70.1A"), and one line
+# carries the form width and length ("q832 Q1022,029").
+_EPL_ID_LINE_RE = re.compile(rb"^[A-Za-z0-9].*?\s+V\d+\.\d+")
+_EPL_FORM_LINE_RE = re.compile(rb"(?m)^\s*q\d+\s+Q\d+,\d+")
+
+
+def zpl_identification_model(reply: bytes) -> Optional[str]:
+    """The model string of a real `~HI` answer, None for anything else."""
     strings = _framed_strings(reply)
-    return bool(strings) and len(strings[0]) >= 2 and bool(strings[0][0])
+    if not strings or len(strings[0]) < 3:
+        return None
+    model, firmware, dots_per_mm = strings[0][:3]
+    if model and _FIRMWARE_RE.match(firmware) and dots_per_mm in _HEAD_DOTS_PER_MM:
+        return model
+    return None
 
 
 def is_epl_configuration(reply: bytes) -> bool:
-    """A `UQ` answer: printable configuration text."""
-    text = reply.strip()
-    return len(text) >= 4 and all(b in b"\r\n\t" or 0x20 <= b < 0x7F for b in text)
+    """A real `UQ` answer: an ID/firmware first line and a q/Q form line."""
+    lines = [line.strip() for line in reply.replace(b"\r", b"\n").split(b"\n") if line.strip()]
+    if not lines or not _EPL_ID_LINE_RE.match(lines[0]):
+        return False
+    return bool(_EPL_FORM_LINE_RE.search(reply))
+
+
+def epl_configuration_model(reply: bytes) -> str:
+    """The printer ID code of a `UQ` answer (its first word)."""
+    first = reply.strip().split(None, 1)
+    return first[0].decode("ascii", "replace") if first else "?"
+
+
+# Print head width in dots at 203 dpi. A 2-inch head (LP/TLP 2824, ZD410)
+# is 448 dots; the 4-inch desktop models are 832. Unknown Zebra → 448, the
+# narrower head: a label scaled down fits, a label wider than the head does
+# not print its right edge.
+NARROW_HEAD_DOTS = 448
+_WIDE_HEAD_RE = re.compile(r"28\s?44|(?:GK|GC|GX)\s?42\d|ZD\s?(?:220|230|42\d|62\d)")
+
+
+def head_dots_for(*names: Optional[str]) -> int:
+    """Head width in dots from a `~HI` model string or the device name."""
+    text = " ".join(n for n in names if n).upper()
+    return 832 if _WIDE_HEAD_RE.search(text) else NARROW_HEAD_DOTS
 
 
 def parse_host_status(reply: bytes) -> Optional[ZebraStatus]:
@@ -101,27 +143,32 @@ def status_problem(status: ZebraStatus) -> Optional[tuple[str, str]]:
     return None
 
 
-def probe_label_language(exchange: Exchange) -> Optional[str]:
-    """`"zpl"`, `"epl"` or None (no Zebra answered)."""
+@dataclass(frozen=True)
+class ProbeAnswer:
+    language: str          # "zpl" | "epl"
+    model: Optional[str]   # model / ID code the printer reported
+
+
+def probe_label_language(exchange: Exchange) -> Optional[ProbeAnswer]:
+    """What a Zebra says about itself; None when nothing answered like one."""
     try:
         reply = exchange(HOST_IDENTIFICATION, PROBE_WAIT_S)
-        if is_zpl_identification(reply):
-            logger.info("label language probe: ~HI answered (%s)", _first_field(reply))
-            return "zpl"
+        model = zpl_identification_model(reply)
+        if model is not None:
+            logger.info("label language probe: ~HI answered (%s)", model)
+            return ProbeAnswer("zpl", model)
         reply = exchange(EPL_CONFIGURATION, PROBE_WAIT_S)
         if is_epl_configuration(reply):
-            logger.info("label language probe: UQ answered")
-            return "epl"
+            model = epl_configuration_model(reply)
+            logger.info("label language probe: UQ answered (%s)", model)
+            return ProbeAnswer("epl", model)
     except Exception as exc:  # noqa: BLE001 — socket / pyusb errors vary
         logger.warning("label language probe failed: %s", exc)
         return None
+    if reply:
+        logger.warning("label language probe: %d bytes back, not a Zebra answer", len(reply))
     logger.info("label language probe: no Zebra answer")
     return None
-
-
-def _first_field(reply: bytes) -> str:
-    strings = _framed_strings(reply)
-    return strings[0][0] if strings and strings[0] else "?"
 
 
 def read_reply(recv: Callable[[], bytes], wait_s: float) -> bytes:
@@ -182,7 +229,7 @@ def usb_exchange(device, in_ep: int, out_ep: int) -> Exchange:
     return _exchange
 
 
-def probe_descriptor(descriptor) -> Optional[str]:
+def probe_descriptor(descriptor) -> Optional[ProbeAnswer]:
     """Probe a discovered network or USB printer before it is registered."""
     transport = getattr(descriptor.transport, "value", descriptor.transport)
     if transport == "network" and descriptor.network is not None:

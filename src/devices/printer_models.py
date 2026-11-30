@@ -364,21 +364,30 @@ _EPL_WORD_RE = re.compile(r"\bEPL2?\b")
 _ZPL_WORD_RE = re.compile(r"\bZPL(?:\s?II)?\b")
 # The older LP/TLP 2824 and 2844 without "Plus" speak EPL2 only.
 _EPL_ONLY_MODEL_RE = re.compile(r"\bT?LP\s?-?28[24]4\b")
-# Zebra brand words and ZPL desktop/industrial model families
-# (GK420d, GC420t, GX430t, ZD220, ZD421, ZT230...).
-_ZEBRA_RE = re.compile(r"\b(?:ZEBRA|ZDESIGNER)\b|\b(?:GK|GC|GX|GT|ZD|ZT|ZM|ZE)\d{3}")
+# Real Zebra naming only: the brand ("Zebra Technologies" USB manufacturer,
+# "ZTC ..." USB product, "ZDesigner ..." Windows driver) or the ZebraNet
+# default host name "ZBR<digits>". A bare model family such as "GT800" or
+# "ZD220" is not enough: other vendors reuse those letters.
+_ZEBRA_RE = re.compile(r"\b(?:ZEBRA|ZDESIGNER|ZTC)\b|\bZBR[0-9A-F]{4,}\b")
 
 
-def zebra_language_for(*names: Optional[str]) -> Optional[str]:
-    """`"zpl"` / `"epl"` for a Zebra printer recognised by its device or
-    driver name; None when nothing in the names says Zebra.
+def _names(*names: Optional[str]) -> str:
+    return " ".join(n for n in names if n).upper()
 
-    An explicit language in the driver name wins; then the EPL2-only models;
-    then any other Zebra name means ZPL (the "Plus" models switch between
-    ZPL and EPL2 on their own, so ZPL is safe there).
-    """
-    text = " ".join(n for n in names if n).upper()
-    if not text:
+
+def looks_like_zebra(*names: Optional[str]) -> bool:
+    """The device or driver name says Zebra (brand, ZebraNet host name, or an
+    LP/TLP 2824 / 2844 model)."""
+    text = _names(*names)
+    return bool(_ZEBRA_RE.search(text) or _EPL_ONLY_MODEL_RE.search(text))
+
+
+def named_zebra_language(*names: Optional[str]) -> Optional[str]:
+    """The language a Zebra name states outright: an "(EPL)" / "(ZPL)" driver
+    name, or an LP/TLP 2824 / 2844 without "Plus" (EPL2 only). None when
+    the name leaves it open or is not a Zebra name."""
+    text = _names(*names)
+    if not looks_like_zebra(text):
         return None
     if _EPL_WORD_RE.search(text):
         return "epl"
@@ -386,9 +395,27 @@ def zebra_language_for(*names: Optional[str]) -> Optional[str]:
         return "zpl"
     if _EPL_ONLY_MODEL_RE.search(text) and "PLUS" not in text:
         return "epl"
-    if _EPL_ONLY_MODEL_RE.search(text) or _ZEBRA_RE.search(text):
-        return "zpl"
     return None
+
+
+def zebra_language_for(*names: Optional[str]) -> Optional[str]:
+    """`"zpl"` / `"epl"` for a printer whose name says Zebra; None otherwise.
+
+    A language stated in the name wins; any other Zebra name means ZPL
+    (the "Plus" models switch between ZPL and EPL2 on their own, so ZPL is
+    safe there).
+    """
+    if not looks_like_zebra(*names):
+        return None
+    return named_zebra_language(*names) or "zpl"
+
+
+def tspl_model_named(label: Optional[str]) -> bool:
+    """The device name carries a TSPL model core from the vendor table."""
+    if not label:
+        return False
+    tokens = _TOKEN_RE.findall(_USB_ID_RE.sub(" ", label.upper()))
+    return any(token in TSPL_MODEL_CORES for token in tokens)
 
 
 def protocol_for_model(
@@ -399,18 +426,15 @@ def protocol_for_model(
     None означає саме «не знаю», а не «ESC/POS»: викликач мусить свідомо
     обрати дефолт, а не отримати його непомітно.
 
-    A Zebra name (device or Windows driver) answers "zpl" / "epl" first:
-    the driver name is the only language hint a write-only spooler gives.
+    The TSPL model table goes first; then a Zebra name (device or Windows
+    driver) answers "zpl" / "epl": the driver name is the only language hint
+    a write-only spooler gives.
     """
+    if tspl_model_named(label):
+        return "tspl"
     zebra = zebra_language_for(label, driver_name)
     if zebra is not None:
         return zebra
-    if not label:
-        return None
-    tokens = _TOKEN_RE.findall(_USB_ID_RE.sub(" ", label.upper()))
-    for token in tokens:
-        if token in TSPL_MODEL_CORES:
-            return "tspl"
     # Свідомо БЕЗ зворотного списку «а це точно ESC/POS». Три родові чекові
     # моделі того набору (XP-58 / XP-76 / XP-80) нічого б не додали: ESC/POS
     # і так є дефолтом, а перелічувати те, що й так дефолт, означає плодити

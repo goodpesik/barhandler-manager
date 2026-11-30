@@ -299,6 +299,7 @@ async def print_label(
         label_height_mm=label_height,
         gap_mm=gap,
         copies=1,
+        head_dots=getattr(reg, "head_dots", None),
     )
     if blob is None:
         blob = image_to_gs_v_0(img)

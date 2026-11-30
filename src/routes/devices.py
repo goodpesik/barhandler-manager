@@ -17,6 +17,7 @@ Workflow (frontend-driven):
 """
 
 import asyncio
+import logging
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
@@ -27,6 +28,7 @@ from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.printer import (
     LABEL_LANGUAGES,
+    ZEBRA_LANGUAGES,
     PrintProtocol,
     PrinterDescriptor,
     PrinterKind,
@@ -90,6 +92,7 @@ from src.services.bitmap_render import dots_for, render_paragraph
 from src.services.zebra_render import label_job_bytes
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _registry(request: Request):
@@ -248,7 +251,7 @@ async def register(payload: RegistrationRequest, request: Request) -> dict:
         # Blocking socket / USB reads: off the event loop.
         probed = await asyncio.to_thread(zebra.probe_descriptor, target)
     try:
-        reg = registry.register(payload, probed_protocol=probed)
+        reg = registry.register(payload, probe=probed)
     except UnknownPrinter as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     return {"printer": reg.model_dump()}
@@ -335,9 +338,20 @@ async def probe_codepage(printer_id: str, request: Request) -> dict:
     """
     registry = _registry(request)
     try:
-        registry.get_registration(printer_id)
+        reg = registry.get_registration(printer_id)
     except UnknownPrinter as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    protocol = getattr(reg, "protocol", PrintProtocol.escpos)
+    protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
+    if protocol_value in ZEBRA_LANGUAGES:
+        # The probe is ESC/POS (`ESC t n`) plus raw text; a ZPL / EPL2 printer
+        # would take the text lines as commands. Labels are bitmaps there, so
+        # the code page does not matter.
+        logger.warning("code page probe refused for %s: protocol %s", printer_id, protocol_value)
+        raise HTTPException(status_code=409, detail={
+            "code": "codepage_probe_not_supported",
+            "message": f"code page probe is ESC/POS only; this printer speaks {protocol_value}",
+        })
     try:
         device = await registry.get_device(printer_id)
     except Exception as exc:
@@ -437,6 +451,7 @@ async def test_print(printer_id: str, request: Request) -> dict:
             label_height_mm=label_height,
             gap_mm=gap,
             copies=1,
+            head_dots=getattr(reg, "head_dots", None),
         )
 
         async def _label_job(esc):
