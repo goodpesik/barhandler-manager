@@ -116,8 +116,10 @@ the same physical printer always lands on the same id.
   (10–200 mm); a request without either, or out of range, is refused
   with 422. Every `/print/label` job and the label test print use
   `paper_width` × `label_height`; a `width_mm` / `height_mm` sent with a
-  job is ignored. A label printer stored without `label_height` prints
-  40 mm tall.
+  job is ignored. A label printer registered earlier keeps its stored
+  `paper_width` × `label_height` (58 × 25 or 80 × 25 mm unless set
+  otherwise); the size changes only when the printer is registered
+  again.
 - `render_mode`:
   - `"bitmap"` (default) — every glyph is rasterised through Noto Sans
     Mono and emitted as a `GS v 0` image. Guaranteed correct output on
