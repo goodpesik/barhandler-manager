@@ -151,7 +151,7 @@ def test_an_unknown_label_printer_gets_tspl_not_silence(client, auth_headers, mo
 
     r = client.post(
         "/devices/register", headers=auth_headers,
-        json={"id": desc.id, "kind": "label", "paper_width": 40, "label_height": 30, "label_height": 30},
+        json={"id": desc.id, "kind": "label", "paper_width": 40, "label_height": 30},
     )
 
     assert r.status_code == 200, r.text
@@ -233,7 +233,7 @@ def test_a_known_model_is_credited_to_the_table_even_when_the_role_agrees(
 
     r = client.post(
         "/devices/register", headers=auth_headers,
-        json={"id": desc.id, "kind": "label", "paper_width": 40, "label_height": 30, "label_height": 30},
+        json={"id": desc.id, "kind": "label", "paper_width": 40, "label_height": 30},
     )
 
     printer = r.json()["printer"]
