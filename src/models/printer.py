@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -139,15 +139,65 @@ def check_label_paper(width_mm: Optional[int], height_mm: Optional[int]) -> None
             raise ValueError(f"{name} must be {low}..{high} mm for a label printer, got {value}")
 
 
+# The two common receipt rolls: the dashboard offers them first in its paper
+# select. Any width inside LABEL_WIDTH_MM_RANGE is legal on every role and
+# language; the stored width is always the one the operator gave.
+RECEIPT_PAPER_WIDTHS_MM = (58, 80)
+PAPER_ROLES = frozenset({"receipt", "kitchen"})
+# Gap between two labels on the roll, in mm.
+LABEL_GAP_MM_RANGE = (0, 20)
+
+# The roles an operator picks for a printer in the dashboard and the admin
+# apps; a fiscal_it printer is registered by its own route and stays one.
+OperatorRole = Literal["receipt", "kitchen", "label"]
+RenderMode = Literal["bitmap", "native"]
+# Cash drawer kick contact: 0, 1, or None for no drawer.
+DrawerPin = Optional[Literal[0, 1]]
+LabelGap = Optional[float]
+
+
+def check_label_gap(gap_mm: Optional[float]) -> None:
+    low, high = LABEL_GAP_MM_RANGE
+    if gap_mm is not None and not low <= gap_mm <= high:
+        raise ValueError(f"label_gap must be {low}..{high} mm, got {gap_mm}")
+
+
+def check_label_height(height_mm: Optional[int]) -> None:
+    low, high = LABEL_HEIGHT_MM_RANGE
+    if height_mm is not None and not low <= height_mm <= high:
+        raise ValueError(f"label_height must be {low}..{high} mm, got {height_mm}")
+
+
+def check_paper(kind, protocol, width_mm: Optional[int], height_mm: Optional[int]) -> None:
+    """The one paper rule, for registration, the settings change and the
+    dashboard: a receipt, kitchen or label printer takes any width inside
+    LABEL_WIDTH_MM_RANGE, whatever its language; a label printer also names
+    a height inside LABEL_HEIGHT_MM_RANGE. A fiscal_it printer prints on its
+    own fixed roll and is not checked. `protocol` does not narrow the width:
+    the paper loaded is what the printer has."""
+    kind_value = getattr(kind, "value", kind)
+    if kind_value == PrinterKind.label.value:
+        check_label_paper(width_mm, height_mm)
+        return
+    if kind_value in PAPER_ROLES:
+        low, high = LABEL_WIDTH_MM_RANGE
+        if width_mm is None or not low <= width_mm <= high:
+            raise ValueError(
+                f"paper_width must be {low}..{high} mm for a {kind_value} printer, got {width_mm}"
+            )
+
+
 class LabelPaperRequest(BaseModel):
-    """A registration body: a label printer must name its paper size."""
+    """A registration body: the paper must pass `check_paper`, and a label
+    printer must name its paper size. The width is stored exactly as sent."""
 
     @model_validator(mode="after")
-    def _label_paper_is_given(self):
+    def _paper_is_legal(self):
         kind = getattr(self, "kind", None)
-        if kind == PrinterKind.label:
-            width = self.paper_width if "paper_width" in self.model_fields_set else None
-            check_label_paper(width, self.label_height)
+        width = self.paper_width
+        if kind == PrinterKind.label and "paper_width" not in self.model_fields_set:
+            width = None
+        check_paper(kind, getattr(self, "protocol", None), width, self.label_height)
         return self
 
 
@@ -157,7 +207,7 @@ class PrinterRegistration(BaseModel):
     descriptor: PrinterDescriptor
     kind: PrinterKind = PrinterKind.receipt
     nickname: Optional[str] = None         # e.g. "Бар-чек" / "Кухня"
-    paper_width: int = 58                  # mm: 58 (32 chars) or 80 (48 chars); label: any width
+    paper_width: int = 58                  # mm, as the operator gave it (see check_paper); >= 80 prints 48 chars
     render_mode: str = "bitmap"            # "bitmap" (default) | "native"
     code_page: Optional[str] = None        # only used when render_mode=native
     drawer_pin: Optional[int] = 0          # 0 / 1 / None to disable
@@ -194,12 +244,59 @@ class RegistrationRequest(LabelPaperRequest):
     kind: PrinterKind = PrinterKind.receipt
     nickname: Optional[str] = None
     paper_width: int = 58
+    # Free values, as released versions sent and stored them; only the
+    # settings change (PrinterSettingsChange) narrows them.
     render_mode: str = "bitmap"
     code_page: Optional[str] = None
     drawer_pin: Optional[int] = 0
     protocol: Optional[PrintProtocol] = None  # None → auto: tspl for label, escpos otherwise
     label_height: Optional[int] = None
     label_gap: Optional[float] = None
+
+
+# `protocol: "auto"` in a settings change: forget the operator's language and
+# detect it again, as a registration that names none does.
+AUTO_PROTOCOL = "auto"
+
+
+class PrinterSettingsChange(BaseModel):
+    """Body for PATCH /devices/{id}: only the fields sent are changed.
+
+    Everything the dashboard and the admin apps let an operator set on a
+    registered printer. Fields left out keep their stored value. The paper
+    rule is `check_paper`, applied to the printer as it will be after the
+    change (see `PrinterRegistry.change_settings`).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Optional[OperatorRole] = None
+    nickname: Optional[str] = Field(default=None, max_length=100)
+    paper_width: Optional[int] = None
+    label_height: Optional[int] = None
+    label_gap: LabelGap = None
+    protocol: Optional[Union[PrintProtocol, Literal["auto"]]] = None
+    code_page: Optional[str] = Field(default=None, max_length=32)
+    drawer_pin: DrawerPin = None
+    render_mode: Optional[RenderMode] = None
+
+    @model_validator(mode="after")
+    def _values_are_settable(self):
+        given = self.model_fields_set
+        if not given:
+            raise ValueError("no settings given")
+        # Only these may be cleared with null: a nameless printer, no code
+        # page, no drawer. The rest always has a value.
+        for name in given - {"nickname", "code_page", "drawer_pin"}:
+            if getattr(self, name) is None:
+                raise ValueError(f"{name} cannot be null")
+        if "label_gap" in given:
+            check_label_gap(self.label_gap)
+        if "label_height" in given:
+            # Bounded on every role: a receipt printer that speaks a label
+            # language prints its test page this tall.
+            check_label_height(self.label_height)
+        return self
 
 
 def make_id(transport: PrinterTransport, *parts: str) -> str:

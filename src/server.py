@@ -12,6 +12,8 @@ from pathlib import Path
 import logging
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Security
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security.api_key import APIKeyHeader
@@ -457,6 +459,17 @@ def create_app(config: dict) -> FastAPI:
     async def verify_key(key: str = Security(API_KEY_HEADER)):
         if key != api_key:
             raise HTTPException(status_code=401, detail="Invalid API key")
+
+    @app.exception_handler(RequestValidationError)
+    async def body_refused(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # Runs before the API key is checked, so it logs nothing the caller
+        # wrote: the route's path template (no ids, no query) and how many
+        # errors the body had. The 422 answer itself names the fields.
+        route = getattr(request.scope.get("route"), "path", None) or "unmatched route"
+        logger.warning(
+            "request refused %s %s: %d invalid field(s)", request.method, route, len(exc.errors()),
+        )
+        return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(DeviceListNotStored)
     async def device_list_not_stored(_request: Request, _exc: DeviceListNotStored) -> JSONResponse:
