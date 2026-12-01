@@ -1,32 +1,37 @@
-fastapi>=0.111.0
-uvicorn[standard]>=0.29.0
-pyusb>=1.2.1
-python-escpos>=3.1
-pydantic>=2.0
-pyyaml>=6.0
-zeroconf>=0.131.0
+# Pinned to the versions the published v2.0.0 build installed (publish run
+# 46465764472). Unpinned minimums let CI and the exe build pick up newer
+# releases that no local run covered.
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn[standard]==0.55.0
+pyusb==1.3.1
+python-escpos==3.1
+pydantic==2.14.4
+pydantic-core==2.50.5
+pyyaml==6.0.4
+zeroconf==0.154.0
 
 # Windows-only: print via the native spooler (win32print RAW) so USB
 # printers work through their normal Windows driver — no WinUSB/Zadig,
 # non-exclusive (other apps keep printing). libusb stays for Mac/Linux.
-pywin32>=306; sys_platform == "win32"
+pywin32==312; sys_platform == "win32"
 
 # Serial/COM transport for USB-connected POS terminals (PrivatBank etc.):
 # on Windows a USB terminal enumerates as a virtual COM port and speaks the
 # same ECR JSON. Cross-platform, tiny — safe on Mac/Linux too.
-pyserial>=3.5
+pyserial==3.5
 # Used by cli.py for the live operator dashboard. Pure-Python, ~1 MB,
 # also a convenient dep to have around for any future TUI work.
-rich>=13.0
+rich==15.0.0
 
 # Test-time only — kept in the main requirements file so the same
 # `pip install -r requirements.txt` from CI / installers picks them up.
 # httpx is also a transitive dep of FastAPI's TestClient.
-pytest>=8.0
-pytest-asyncio>=0.23
-httpx>=0.27
-python-socketio>=5.11
-aiohttp>=3.9
+pytest==9.2.0
+pytest-asyncio==1.5.0
+httpx==0.29.0
+python-socketio==5.18.1
+aiohttp==3.14.5
 # BH-150 — реєстрація агента автозапуску через SMAppService, щоб macOS
 # показувала «Device Handler», а не команду сертифіката. Лише мак.
-pyobjc-framework-ServiceManagement>=10.0; sys_platform == "darwin"
+pyobjc-framework-ServiceManagement==13.1; sys_platform == "darwin"

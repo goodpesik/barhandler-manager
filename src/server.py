@@ -456,6 +456,26 @@ def create_app(config: dict) -> FastAPI:
 
         return await call_next(request)
 
+    # Full path template of every route, router prefix included, keyed by the
+    # route object the router declared. Newer FastAPI hands that very object
+    # to the request scope with a router-relative path ("/{printer_id}");
+    # older FastAPI copies it with the full path. Filled in by every
+    # app.include_router call below, which goes through this recorder.
+    full_templates: dict[int, str] = {}
+    include_router = app.include_router
+
+    def recording_include_router(router, prefix: str = "", **kwargs) -> None:
+        for declared in router.routes:
+            full_templates[id(declared)] = prefix + getattr(declared, "path", "")
+        include_router(router, prefix=prefix, **kwargs)
+
+    app.include_router = recording_include_router
+
+    def route_template(route) -> str:
+        if route is None:
+            return "unmatched route"
+        return full_templates.get(id(route)) or getattr(route, "path", None) or "unmatched route"
+
     async def verify_key(key: str = Security(API_KEY_HEADER)):
         if key != api_key:
             raise HTTPException(status_code=401, detail="Invalid API key")
@@ -465,7 +485,7 @@ def create_app(config: dict) -> FastAPI:
         # Runs before the API key is checked, so it logs nothing the caller
         # wrote: the route's path template (no ids, no query) and how many
         # errors the body had. The 422 answer itself names the fields.
-        route = getattr(request.scope.get("route"), "path", None) or "unmatched route"
+        route = route_template(request.scope.get("route"))
         logger.warning(
             "request refused %s %s: %d invalid field(s)", request.method, route, len(exc.errors()),
         )
