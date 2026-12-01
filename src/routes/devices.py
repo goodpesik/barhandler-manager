@@ -8,7 +8,8 @@ Workflow (frontend-driven):
   2. User picks one card, assigns role + nickname, submits
      → POST /devices/register  body: { id, kind, nickname, paper_width }
      A label printer also sends label_height: its paper is paper_width x
-     label_height mm, and every label job prints at that size.
+     label_height mm, used by the test print and by a label job that
+     carries no template size (a job with one prints at the template size).
      The chosen id is what the frontend stores in app settings.
 
   3. Later, when printing, the frontend passes ?printer_id=<id> (or
@@ -95,9 +96,10 @@ class ManualUsbRegistrationRequest(LabelPaperRequest):
                 s = s[2:]
             return int(s, 16)
         return v
-from src.services.bitmap_render import dots_for, render_paragraph
+from src.services.bitmap_render import render_paragraph
 from src.services.zebra_render import (
     DOTS_PER_MM,
+    label_dots,
     label_job_bytes,
     to_head_resolution,
     zebra_label_dots,
@@ -503,7 +505,7 @@ async def test_print(printer_id: str, request: Request) -> dict:
     # клієнта. Мова пристрою вирішує, чим слати; роль — лише що саме.
     protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
     if protocol_value in LABEL_LANGUAGES:
-        # The registered paper, as every label job prints.
+        # The registered paper: the test print has no label template.
         label_width, label_height = reg.paper_width, reg.label_height
         gap = getattr(reg, "label_gap", 2.25)
         head_dots = getattr(reg, "head_dots", None)
@@ -515,7 +517,8 @@ async def test_print(printer_id: str, request: Request) -> dict:
             dot_width = zebra_label_dots(label_width, head_dots, head_dots_per_mm)
             dot_width = dot_width * DOTS_PER_MM // head_dots_per_mm
         else:
-            dot_width = dots_for(label_width)
+            # TSPL: the whole label at 8 dots/mm, as /print/label prints it.
+            dot_width = label_dots(label_width)
         lines = [
             "ТЕСТ ДРУКУ",
             reg.nickname or reg.descriptor.label or "label",

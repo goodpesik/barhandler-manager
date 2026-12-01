@@ -13,6 +13,14 @@ block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
 
+## [2.1.1]
+
+### Fixed
+- A label job prints at the size of the label template it carries (`width_mm` × `height_mm`, rounded to whole millimetres) again, as before 2.0.0. Since 2.0.0 every label printed on the paper stored with the printer registration, so a printer registered earlier (stored 58 × 25 or 80 × 25 mm) printed a 30 × 20 mm template too large, shifted and cut. The registered paper size is used only for a job without a template size and for the label test print. Existing registrations need no change.
+- Barcodes on label printers scan reliably: the label image is binarized at its own resolution with a hard threshold and scaled to the printer's dots with nearest neighbour (no smoothing). The app's 24 px/mm render maps onto 8, 12 and 24 dots/mm heads by a whole factor, so bars and spaces keep even widths. Before, a smoothing resample and a dark-biased threshold made some bars one dot wider than others.
+- Label printers (TSPL, ZPL, EPL2): a label is rendered at its full width (58 mm = 464 dots at 203 dpi) instead of the 48 mm printable width of a 58 mm receipt roll, in label jobs and the label test print; a Zebra head still limits it. A 58 mm receipt roll (ESC/POS) keeps its 384-dot printable width.
+- A label job with a template size prints exactly the template's width × height: an image with other proportions no longer overruns onto the next TSPL label or gets its bottom cut on a Zebra.
+
 ## [2.1.0]
 
 ### Added

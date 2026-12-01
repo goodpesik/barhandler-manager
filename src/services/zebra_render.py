@@ -27,7 +27,6 @@ from typing import Optional
 
 from PIL import Image
 
-from src.services.bitmap_render import dots_for
 from src.services.tspl_render import image_to_tspl_bitmap
 
 logger = logging.getLogger(__name__)
@@ -36,17 +35,17 @@ DOTS_PER_MM = 8
 # A Zebra whose head width is not known gets the narrow 2-inch head
 # (LP 2824 class): 448 dots at 203 dpi.
 DEFAULT_HEAD_DOTS = 448
-# Same threshold `/print/label` binarizes with: antialiased edges stay black.
-_BLACK_BELOW = 180
 # EPL2 accepts a gap of 16-240 dots in gap mode (EPL2 guide, `Q` command).
 _EPL_MIN_GAP_DOTS = 16
 _EPL_MAX_GAP_DOTS = 240
 
 
 def label_dots(width_mm: int, dots_per_mm: Optional[int] = None) -> int:
-    """Label width in dots at the head's resolution. At 203 dpi this is
-    `dots_for` (58 mm = 384 printable dots); other resolutions scale it."""
-    return dots_for(width_mm) * (dots_per_mm or DOTS_PER_MM) // DOTS_PER_MM
+    """Label width in dots at the head's resolution: the whole label width
+    (58 mm = 464 dots at 203 dpi). The receipt widths of `dots_for` (58 mm
+    = 384 printable dots) do not apply: the head clamp
+    (`zebra_label_dots`, `fit_to_head`) keeps a label inside the head."""
+    return width_mm * (dots_per_mm or DOTS_PER_MM)
 
 
 def zebra_label_dots(

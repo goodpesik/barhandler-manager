@@ -116,15 +116,44 @@ class PrinterDescriptor(BaseModel):
     windows: Optional[WindowsSpoolerAddress] = None
 
 
-# A label printer prints on the paper it was registered with: width x
-# height in whole millimetres, entered by the operator from the roll that is
-# loaded. Every label job and the test print use that size; the size of the
-# label template in the product app is not applied. Bounds match the product
-# app's registration form.
+# A label printer is registered with its paper: width x height in whole
+# millimetres, entered by the operator from the roll that is loaded. A label
+# job prints at the size of the label template it carries (`width_mm` x
+# `height_mm`); the registered paper is used only for a job without a
+# template size and for the test print (see label_job_size_mm). Bounds match
+# the product app's registration form.
 LABEL_WIDTH_MM_RANGE = (20, 200)
 LABEL_HEIGHT_MM_RANGE = (10, 200)
 # A label printer stored without a height prints this tall.
 DEFAULT_LABEL_HEIGHT_MM = 40
+# A template size a label job may carry, each side in mm. A size outside it
+# (or not a finite number) is not printed: the job falls back to the
+# registered paper instead of rendering a huge bitmap.
+LABEL_JOB_SIDE_MM_RANGE = (10, 200)
+
+
+def label_job_size_mm(
+    job_width_mm: Optional[float],
+    job_height_mm: Optional[float],
+    paper_width_mm: int,
+    paper_height_mm: int,
+) -> tuple[tuple[int, int], bool]:
+    """The size a label job prints at and whether it is the template's.
+
+    The template size the job carries wins, rounded to whole millimetres
+    (the app stores it with one decimal). A job without a usable size
+    prints on the registered paper: no size, or a side outside
+    LABEL_JOB_SIDE_MM_RANGE (NaN and Infinity included).
+    """
+    if _is_label_job_side(job_width_mm) and _is_label_job_side(job_height_mm):
+        return (int(job_width_mm + 0.5), int(job_height_mm + 0.5)), True
+    return (paper_width_mm, paper_height_mm), False
+
+
+def _is_label_job_side(value_mm: Optional[float]) -> bool:
+    # NaN fails both comparisons and Infinity is above the range.
+    low, high = LABEL_JOB_SIDE_MM_RANGE
+    return value_mm is not None and low <= value_mm <= high
 
 
 def check_label_paper(width_mm: Optional[int], height_mm: Optional[int]) -> None:
@@ -220,8 +249,9 @@ class PrinterRegistration(BaseModel):
     # Видно в /devices і в dump_config, щоб підтримка не гадала, чому пристрій
     # говорить саме цією мовою.
     protocol_source: str = "default"
-    # Label paper: `paper_width` x `label_height` (mm) is the size every
-    # label job and the test print use; see check_label_paper.
+    # Label paper: `paper_width` x `label_height` (mm), used by the test
+    # print and by a label job without a template size; see
+    # label_job_size_mm and check_label_paper.
     label_height: int = DEFAULT_LABEL_HEIGHT_MM  # mm — physical label length
     label_gap: float = 2.25                # mm — gap between labels
     # Zebra print head width in dots (ZPL / EPL2 only): a wider label is

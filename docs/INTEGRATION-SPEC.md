@@ -117,12 +117,22 @@ the same physical printer always lands on the same id.
   line, a narrower one 32. A width out of range is refused with 422. For
   a `label` printer it is required together with `label_height`
   (10–200 mm); a request without either, or out of range, is refused
-  with 422. Every `/print/label` job and the label test print use
-  `paper_width` × `label_height`; a `width_mm` / `height_mm` sent with a
-  job is ignored. A label printer registered earlier keeps its stored
-  `paper_width` × `label_height` (58 × 25 or 80 × 25 mm unless set
-  otherwise); the size changes only when the printer is registered
-  again or changed with `PATCH /devices/{id}`.
+  with 422. A `/print/label` job that carries the label template's size
+  (`width_mm` and `height_mm`, rounded to whole millimetres) prints at
+  that size. A job without it, and the label test print, use
+  `paper_width` × `label_height`. A label printer registered earlier
+  keeps its stored `paper_width` × `label_height` (58 × 25 or 80 × 25 mm
+  unless set otherwise) and needs no new registration: jobs with a
+  template size print at the template size.
+  The label image is converted to the printer's dots at the whole label
+  width: TSPL at 8 dots/mm (58 mm = 464 dots), ZPL / EPL2 at the head's
+  resolution from `~HI` (8, 12 or 24 dots/mm; 8 when unknown), no wider
+  than the head; an ESC/POS printer in the label role prints its roll's
+  printable width (58 mm = 384 dots). With a template size the bitmap is
+  exactly the template's width × height in dots, whatever the image's
+  proportions. The image is binarized with a hard threshold and scaled
+  with nearest neighbour; barcode bars stay even only when the image is
+  rendered at a whole multiple of the printer's dots per mm.
 - `render_mode`:
   - `"bitmap"` (default) — every glyph is rasterised through Noto Sans
     Mono and emitted as a `GS v 0` image. Guaranteed correct output on
