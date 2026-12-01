@@ -179,11 +179,14 @@ def render_paragraph(
 LABEL_BLACK_BELOW = 128
 
 
-def label_to_dots(img: Image.Image, dot_width: int) -> Image.Image:
-    """A label image as a 1-bit bitmap exactly `dot_width` dots wide.
+def label_to_dots(
+    img: Image.Image, dot_width: int, dot_height: int | None = None,
+) -> Image.Image:
+    """A label image as a 1-bit bitmap exactly `dot_width` dots wide and,
+    when given, `dot_height` dots tall (else its proportions are kept).
 
     The image is binarized first with a hard threshold (no dithering, no
-    greys left), then scaled with nearest neighbour, keeping its proportions.
+    greys left), then scaled with nearest neighbour.
     No smoothing filter runs, so no new greys appear and every dot is a
     copy of one source pixel. When the source is an exact multiple of
     `dot_width` (the app renders 24 px/mm; heads print 6, 8, 12 or 24
@@ -191,8 +194,8 @@ def label_to_dots(img: Image.Image, dot_width: int) -> Image.Image:
     number of dots keeps the same width across the label.
     """
     bw = img.convert("L").point(lambda v: 0 if v < LABEL_BLACK_BELOW else 255)
-    if bw.width != dot_width:
-        height = max(1, round(bw.height * dot_width / bw.width))
+    height = dot_height or max(1, round(bw.height * dot_width / bw.width))
+    if bw.size != (dot_width, height):
         bw = bw.resize((dot_width, height), Image.NEAREST)
     return bw.convert("1", dither=Image.Dither.NONE)
 

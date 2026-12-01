@@ -31,7 +31,7 @@ from src.models.receipt import ReceiptPayload
 from src.services.bitmap_render import dots_for, image_to_gs_v_0, label_to_dots
 from src.services.fiscal_receipt import _print_qr, render_fiscal_receipt
 from src.services.receipt import render_receipt
-from src.services.zebra_render import label_job_bytes, zebra_label_dots
+from src.services.zebra_render import label_dots, label_job_bytes, zebra_label_dots
 
 logger = logging.getLogger(__name__)
 
@@ -293,8 +293,20 @@ async def print_label(
         # Straight to the head's resolution and width: one resample, before
         # binarizing, so thin barcode bars are not lost to a second scaling.
         dot_width = zebra_label_dots(label_width, head_dots, head_dots_per_mm)
+    elif protocol_value == PrintProtocol.tspl.value:
+        # The whole label at 8 dots/mm (58 mm = 464 dots), not the 48 mm
+        # printable width of a 58 mm receipt roll.
+        dot_width = label_dots(label_width)
     else:
+        # ESC/POS: a receipt-style roll prints its own printable width.
         dot_width = dots_for(label_width)
+    # A template prints exactly its own size: the height follows the
+    # template, not the image's proportions (a taller image overran onto
+    # the next label, a Zebra cut it). A head narrower than the label
+    # scales both sides alike.
+    dot_height = (
+        max(1, round(label_height * dot_width / label_width)) if from_template else None
+    )
 
     try:
         raw = base64.b64decode(payload.image_base64)
@@ -302,11 +314,11 @@ async def print_label(
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"invalid image_base64: {exc}")
 
-    # Exactly dot_width dots wide, proportions kept: binarized at the
-    # source resolution, then nearest-neighbour scaled. A smoothing resample
-    # plus a threshold made barcode bars uneven (some one dot wider than
-    # others) and the codes scanned badly.
-    img = label_to_dots(img, dot_width)
+    # Exactly dot_width x dot_height dots (proportions kept without a
+    # template size): binarized at the source resolution, then
+    # nearest-neighbour scaled. A smoothing resample plus a threshold made
+    # barcode bars uneven (some one dot wider than others).
+    img = label_to_dots(img, dot_width, dot_height)
     blob = label_job_bytes(
         protocol,
         img,

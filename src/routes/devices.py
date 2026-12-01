@@ -96,9 +96,10 @@ class ManualUsbRegistrationRequest(LabelPaperRequest):
                 s = s[2:]
             return int(s, 16)
         return v
-from src.services.bitmap_render import dots_for, render_paragraph
+from src.services.bitmap_render import render_paragraph
 from src.services.zebra_render import (
     DOTS_PER_MM,
+    label_dots,
     label_job_bytes,
     to_head_resolution,
     zebra_label_dots,
@@ -516,7 +517,8 @@ async def test_print(printer_id: str, request: Request) -> dict:
             dot_width = zebra_label_dots(label_width, head_dots, head_dots_per_mm)
             dot_width = dot_width * DOTS_PER_MM // head_dots_per_mm
         else:
-            dot_width = dots_for(label_width)
+            # TSPL: the whole label at 8 dots/mm, as /print/label prints it.
+            dot_width = label_dots(label_width)
         lines = [
             "ТЕСТ ДРУКУ",
             reg.nickname or reg.descriptor.label or "label",
