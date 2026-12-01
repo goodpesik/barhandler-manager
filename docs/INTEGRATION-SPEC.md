@@ -124,13 +124,15 @@ the same physical printer always lands on the same id.
   keeps its stored `paper_width` × `label_height` (58 × 25 or 80 × 25 mm
   unless set otherwise) and needs no new registration: jobs with a
   template size print at the template size.
-  The label image is converted to the printer's dots: TSPL at 8 dots/mm
-  (58 mm and 80 mm labels at the 48 mm / 72 mm printable widths of
-  `dots_for`), ZPL / EPL2 at the head's resolution from `~HI` (8, 12 or
-  24 dots/mm; 8 when unknown), the whole label width, no wider than the
-  head. The image is binarized with a hard threshold and scaled with
-  nearest neighbour; for even barcode bars it should be rendered at a
-  whole multiple of the printer's dots per mm.
+  The label image is converted to the printer's dots at the whole label
+  width: TSPL at 8 dots/mm (58 mm = 464 dots), ZPL / EPL2 at the head's
+  resolution from `~HI` (8, 12 or 24 dots/mm; 8 when unknown), no wider
+  than the head; an ESC/POS printer in the label role prints its roll's
+  printable width (58 mm = 384 dots). With a template size the bitmap is
+  exactly the template's width × height in dots, whatever the image's
+  proportions. The image is binarized with a hard threshold and scaled
+  with nearest neighbour; barcode bars stay even only when the image is
+  rendered at a whole multiple of the printer's dots per mm.
 - `render_mode`:
   - `"bitmap"` (default) — every glyph is rasterised through Noto Sans
     Mono and emitted as a `GS v 0` image. Guaranteed correct output on

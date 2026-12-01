@@ -183,7 +183,7 @@ def test_barcode_bars_keep_uniform_widths_at_the_heads_resolution(dots_per_mm, o
     runs = _runs(row)[1:-1]                  # drop the quiet zones
     dots_per_module = 6 // factor
     assert [n for _, n in runs] == [m * dots_per_module for m in _BARCODE_MODULES]
-    assert set(bw.getdata()) <= {0, 255}
+    assert bw.mode == "1"                    # black and white only, no greys
 
 
 def test_a_300_dpi_head_gets_its_own_geometry():
@@ -672,19 +672,22 @@ def _capture_label_jobs(monkeypatch) -> list[bytes]:
     return sent
 
 
-# 30x20 mm at 8 dots/mm is 240x160 dots; the registered 58x25 mm paper is
-# 464 dots wide (a Zebra clamps it to its 448-dot head) and 200 long.
-@pytest.mark.parametrize("protocol, template_marker, paper_marker", [
-    ("tspl", b"SIZE 30 mm, 20 mm\r\n", b"SIZE 58 mm, 25 mm\r\n"),
-    ("zpl", b"^PW240^LL160", b"^PW448^LL200"),
-    ("epl", b"q240\nQ160,", b"q448\nQ200,"),
+# 30x20 mm at 8 dots/mm is 240x160 dots (30 bytes per row); the registered
+# 58x25 mm paper is 464 dots wide (a Zebra clamps it to its 448-dot head)
+# and 200 long.
+@pytest.mark.parametrize("protocol, template_marker, bitmap_marker, paper_marker", [
+    ("tspl", b"SIZE 30 mm, 20 mm\r\n", b"BITMAP 0,0,30,160,", b"SIZE 58 mm, 25 mm\r\n"),
+    ("zpl", b"^PW240^LL160", b"^GFA,4800,4800,30,", b"^PW448^LL200"),
+    ("epl", b"q240\nQ160,", b"GW0,0,30,160,", b"q448\nQ200,"),
 ])
 def test_a_printer_registered_before_2_0_prints_the_template_size(
-    client, auth_headers, monkeypatch, protocol, template_marker, paper_marker,
+    client, auth_headers, monkeypatch, protocol, template_marker, bitmap_marker, paper_marker,
 ):
     """A label printer stored with the old default paper (58x25 mm) prints a
     30x20 mm template at 30x20 mm without a new registration; only a job
-    without a template size falls back to the registered paper."""
+    without a template size falls back to the registered paper. The bitmap
+    is exactly the template's size even when the image's proportions differ
+    (it neither overruns onto the next label nor is cut)."""
     import base64
     import io
 
@@ -697,7 +700,7 @@ def test_a_printer_registered_before_2_0_prints_the_template_size(
     })
     assert r.status_code == 200, r.text
     buf = io.BytesIO()
-    Image.new("RGB", (480, 320), "white").save(buf, "PNG")   # the app's 2x render
+    Image.new("RGB", (360, 256), "white").save(buf, "PNG")   # 12 px/mm, taller
     image = base64.b64encode(buf.getvalue()).decode()
 
     for body in ({"width_mm": 30, "height_mm": 20}, {}):
@@ -707,7 +710,40 @@ def test_a_printer_registered_before_2_0_prints_the_template_size(
         assert r.status_code == 200, r.text
 
     assert template_marker in sent[0]
+    assert bitmap_marker in sent[0]
     assert paper_marker in sent[1]
+
+
+@pytest.mark.parametrize("protocol, markers", [
+    # The whole 58 mm label (464 dots = 58 bytes), not the 48 mm receipt width.
+    ("tspl", (b"SIZE 58 mm, 40 mm\r\n", b"BITMAP 0,0,58,320,")),
+    ("escpos", ()),
+])
+def test_a_58_mm_tspl_label_prints_its_whole_width(
+    client, auth_headers, monkeypatch, protocol, markers,
+):
+    import base64
+    import io
+
+    sent = _capture_label_jobs(monkeypatch)
+    monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: None)
+    printer_id = _discover_network(client, auth_headers, monkeypatch, "10.9.0.3")
+    client.post("/devices/register", headers=auth_headers, json={
+        "id": printer_id, "kind": "label", "protocol": protocol,
+        "paper_width": 58, "label_height": 40,
+    })
+    buf = io.BytesIO()
+    Image.new("RGB", (696, 480), "white").save(buf, "PNG")
+    r = client.post("/print/label", headers=auth_headers, params={"printer_id": printer_id},
+                    json={"image_base64": base64.b64encode(buf.getvalue()).decode(),
+                          "width_mm": 58, "height_mm": 40})
+    assert r.status_code == 200, r.text
+    for marker in markers:
+        assert marker in sent[0]
+    if protocol == "escpos":
+        # A receipt-style roll keeps its 384-dot printable width: GS v 0
+        # with 48 bytes per row.
+        assert sent[0][:6] == b"\x1dv0\x00" + bytes([48, 0])
 
 
 # ---------- a label printer is registered with its paper ----------
@@ -900,3 +936,18 @@ def test_the_test_print_of_a_label_printer_uses_its_registered_paper(
     assert r.status_code == 200, r.text
     # The registered 40x30 mm paper: 320 dots wide, 240 long.
     assert b"^PW320^LL240" in sent[0]
+
+
+def test_the_test_print_of_a_58_mm_tspl_label_uses_its_whole_width(
+    client, auth_headers, monkeypatch,
+):
+    sent = _capture_label_jobs(monkeypatch)
+    monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: None)
+    printer_id = _discover_network(client, auth_headers, monkeypatch, "10.9.0.4")
+    client.post("/devices/register", headers=auth_headers, json={
+        "id": printer_id, "kind": "label", "protocol": "tspl",
+        "paper_width": 58, "label_height": 40,
+    })
+    r = client.post(f"/devices/{printer_id}/test-print", headers=auth_headers)
+    assert r.status_code == 200, r.text
+    assert b"BITMAP 0,0,58," in sent[0]   # 464 dots, not the 384 of a receipt roll
