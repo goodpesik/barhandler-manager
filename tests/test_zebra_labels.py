@@ -682,14 +682,20 @@ def _capture_label_jobs(monkeypatch) -> list[bytes]:
 
 # 30x20 mm at 8 dots/mm is 240x160 dots (30 bytes per row); the registered
 # 58x25 mm paper is 464 dots wide (a Zebra clamps it to its 448-dot head)
-# and 200 long.
-@pytest.mark.parametrize("protocol, template_marker, bitmap_marker, paper_marker", [
-    ("tspl", b"SIZE 30 mm, 20 mm\r\n", b"BITMAP 0,0,30,160,", b"SIZE 58 mm, 25 mm\r\n"),
-    ("zpl", b"^PW240^LL160", b"^GFA,4800,4800,30,", b"^PW448^LL200"),
-    ("epl", b"q240\nQ160,", b"GW0,0,30,160,", b"q448\nQ200,"),
-])
+# and 200 long. Without a template size the bitmap is the paper: 464x200 on
+# TSPL, 448x193 (56 bytes per row, both sides scaled alike) on a Zebra.
+@pytest.mark.parametrize(
+    "protocol, template_marker, bitmap_marker, paper_marker, paper_bitmap_marker", [
+        ("tspl", b"SIZE 30 mm, 20 mm\r\n", b"BITMAP 0,0,30,160,",
+         b"SIZE 58 mm, 25 mm\r\n", b"BITMAP 0,0,58,200,"),
+        ("zpl", b"^PW240^LL160", b"^GFA,4800,4800,30,",
+         b"^PW448^LL200", b"^GFA,10808,10808,56,"),
+        ("epl", b"q240\nQ160,", b"GW0,0,30,160,",
+         b"q448\nQ200,", b"GW0,0,56,193,"),
+    ])
 def test_a_printer_registered_before_2_0_prints_the_template_size(
     client, auth_headers, monkeypatch, protocol, template_marker, bitmap_marker, paper_marker,
+    paper_bitmap_marker,
 ):
     """A label printer stored with the old default paper (58x25 mm) prints a
     30x20 mm template at 30x20 mm without a new registration; only a job
@@ -708,7 +714,7 @@ def test_a_printer_registered_before_2_0_prints_the_template_size(
     })
     assert r.status_code == 200, r.text
     buf = io.BytesIO()
-    Image.new("RGB", (360, 256), "white").save(buf, "PNG")   # 12 px/mm, taller
+    Image.new("RGB", (360, 256), "black").save(buf, "PNG")   # 12 px/mm, taller
     image = base64.b64encode(buf.getvalue()).decode()
 
     for body in ({"width_mm": 30, "height_mm": 20}, {}):
@@ -720,6 +726,33 @@ def test_a_printer_registered_before_2_0_prints_the_template_size(
     assert template_marker in sent[0]
     assert bitmap_marker in sent[0]
     assert paper_marker in sent[1]
+    # The image's own proportions would give 464x330 (a Zebra 448x319);
+    # it is shrunk onto the paper instead.
+    assert paper_bitmap_marker in sent[1]
+    if protocol == "tspl":
+        # Shrunk, not stretched: white margins beside the black image
+        # (PIL bytes go verbatim, 0xFF = white).
+        assert b"\xff" in sent[1].split(b"BITMAP", 1)[1]
+
+
+def test_an_image_without_a_template_size_keeps_its_proportions_on_the_paper():
+    """Scaled to the paper width, not stretched to the paper height: the
+    rest of the label stays white. A taller image is shrunk to the paper
+    height and centred, not cut."""
+    from src.services.bitmap_render import label_on_paper
+
+    black = Image.new("RGB", (100, 50), "black")
+    shorter = label_on_paper(black, 200, 300)
+    assert shorter.size == (200, 300)
+    assert shorter.getpixel((199, 99)) == 0      # the image: 200x100, black
+    assert shorter.getpixel((0, 100)) == 255     # below it: white paper
+
+    taller = label_on_paper(black, 200, 60)      # 120x60, centred
+    assert taller.size == (200, 60)
+    assert taller.getpixel((40, 59)) == 0        # the bottom row is printed
+    assert taller.getpixel((159, 0)) == 0
+    assert taller.getpixel((39, 30)) == 255      # white margins either side
+    assert taller.getpixel((160, 30)) == 255
 
 
 def test_a_bad_template_size_prints_on_the_paper_and_a_capped_width_is_logged(

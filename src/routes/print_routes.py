@@ -22,13 +22,14 @@ from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.fiscal_receipt import FiscalReceipt
 from src.models.printer import (
+    LABEL_LANGUAGES,
     ZEBRA_LANGUAGES,
     PrintProtocol,
     PrinterKind,
     label_job_size_mm,
 )
 from src.models.receipt import ReceiptPayload
-from src.services.bitmap_render import dots_for, image_to_gs_v_0, label_to_dots
+from src.services.bitmap_render import dots_for, image_to_gs_v_0, label_on_paper, label_to_dots
 from src.services.fiscal_receipt import _print_qr, render_fiscal_receipt
 from src.services.receipt import render_receipt
 from src.services.zebra_render import label_dots, label_job_bytes, zebra_label_dots
@@ -272,7 +273,7 @@ async def print_label(
     reg, device = await _resolve_printer(request, printer_id, PrinterKind.label)
 
     # The template's size when the job carries one, else the registered
-    # paper. The image is scaled to that width below, keeping its proportions.
+    # paper (width x height). The image is fitted to that size below.
     (label_width, label_height), from_template = label_job_size_mm(
         payload.width_mm, payload.height_mm, reg.paper_width, reg.label_height,
     )
@@ -308,12 +309,16 @@ async def print_label(
     else:
         # ESC/POS: a receipt-style roll prints its own printable width.
         dot_width = dots_for(label_width)
-    # A template prints exactly its own size: the height follows the
-    # template, not the image's proportions (a taller image overran onto
-    # the next label, a Zebra cut it). A head narrower than the label
-    # scales both sides alike.
+    # A label language prints exactly the label's size: the template's, or
+    # the registered paper's without one. The height follows the label, not
+    # the image's proportions (a taller image overran onto the next label, a
+    # Zebra cut it). A head narrower than the label scales both sides alike.
+    # ESC/POS (a roll with no label frame) keeps the image's proportions
+    # unless the job carries a template size.
+    prints_label_frame = protocol_value in LABEL_LANGUAGES
     dot_height = (
-        max(1, round(label_height * dot_width / label_width)) if from_template else None
+        max(1, round(label_height * dot_width / label_width))
+        if from_template or prints_label_frame else None
     )
 
     try:
@@ -322,11 +327,22 @@ async def print_label(
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"invalid image_base64: {exc}")
 
-    # Exactly dot_width x dot_height dots (proportions kept without a
-    # template size): binarized at the source resolution, then
-    # nearest-neighbour scaled. A smoothing resample plus a threshold made
-    # barcode bars uneven (some one dot wider than others).
-    img = label_to_dots(img, dot_width, dot_height)
+    # Binarized at the source resolution, then nearest-neighbour scaled. A
+    # smoothing resample plus a threshold made barcode bars uneven (some one
+    # dot wider than others). A template image is fitted to exactly
+    # dot_width x dot_height; an image without a template size is placed on
+    # the paper keeping its proportions (see label_on_paper).
+    if prints_label_frame and not from_template:
+        scaled_height = max(1, round(img.height * dot_width / img.width))
+        if scaled_height > dot_height:
+            logger.info(
+                "label image for %s is taller than the registered paper: "
+                "%sx%s px shrunk to fit %sx%s dots",
+                reg.descriptor.id, img.width, img.height, dot_width, dot_height,
+            )
+        img = label_on_paper(img, dot_width, dot_height)
+    else:
+        img = label_to_dots(img, dot_width, dot_height)
     blob = label_job_bytes(
         protocol,
         img,
