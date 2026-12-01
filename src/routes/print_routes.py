@@ -240,8 +240,9 @@ async def print_lines(
 class LabelPayload(BaseModel):
     image_base64: str
     # The label template's size in mm. The job prints at this size; a job
-    # without it prints on the printer's registered paper. The gap falls
-    # back to the registration when the job names none.
+    # without it, or with a side outside LABEL_JOB_SIDE_MM_RANGE (NaN and
+    # Infinity included), prints on the printer's registered paper. The gap
+    # falls back to the registration when the job names none.
     width_mm: Optional[float] = None
     height_mm: Optional[float] = None
     gap_mm: Optional[float] = None
@@ -293,6 +294,13 @@ async def print_label(
         # Straight to the head's resolution and width: one resample, before
         # binarizing, so thin barcode bars are not lost to a second scaling.
         dot_width = zebra_label_dots(label_width, head_dots, head_dots_per_mm)
+        requested_dots = label_dots(label_width, head_dots_per_mm)
+        if dot_width < requested_dots:
+            logger.info(
+                "label for %s is wider than the head: %s dots requested, "
+                "printed at %s dots (scaled down on both sides)",
+                reg.descriptor.id, requested_dots, dot_width,
+            )
     elif protocol_value == PrintProtocol.tspl.value:
         # The whole label at 8 dots/mm (58 mm = 464 dots), not the 48 mm
         # printable width of a 58 mm receipt roll.
