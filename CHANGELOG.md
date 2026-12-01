@@ -13,6 +13,9 @@ block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
 
+### Fixed
+- A label job without a template size (`width_mm` × `height_mm`) on a TSPL, ZPL or EPL2 printer prints on exactly the paper registered for the printer (`paper_width` × `label_height`). The image is scaled to the paper width keeping its proportions; an image that would then be taller than the paper is scaled to the paper height and centred, nothing is cut. Before, the printed height followed the image's proportions, so a taller image ran onto the next label (TSPL) or was cut (ZPL / EPL2). Jobs with a template size are unchanged.
+
 ## [2.1.1]
 
 ### Fixed

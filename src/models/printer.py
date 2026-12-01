@@ -150,6 +150,18 @@ def label_job_size_mm(
     return (paper_width_mm, paper_height_mm), False
 
 
+def registered_label_height_mm(stored_mm: Optional[int]) -> tuple[int, bool]:
+    """The registered label height to print on and whether it fell back.
+
+    A stored height outside LABEL_HEIGHT_MM_RANGE (0, missing) would print
+    a label one dot tall; the default height of earlier registrations is
+    used instead."""
+    low, high = LABEL_HEIGHT_MM_RANGE
+    if stored_mm is not None and low <= stored_mm <= high:
+        return stored_mm, False
+    return DEFAULT_LABEL_HEIGHT_MM, True
+
+
 def _is_label_job_side(value_mm: Optional[float]) -> bool:
     # NaN fails both comparisons and Infinity is above the range.
     low, high = LABEL_JOB_SIDE_MM_RANGE

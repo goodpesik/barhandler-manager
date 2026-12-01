@@ -200,6 +200,25 @@ def label_to_dots(
     return bw.convert("1", dither=Image.Dither.NONE)
 
 
+def label_on_paper(img: Image.Image, dot_width: int, dot_height: int) -> Image.Image:
+    """A label image on a white label exactly `dot_width` x `dot_height`
+    dots, its proportions kept (scaled as in `label_to_dots`). It is scaled
+    to the label width and placed at the top; an image that would then be
+    taller than the label is scaled to the label height instead and centred
+    across the width. Nothing of the image is cut."""
+    scaled_height = max(1, round(img.height * dot_width / img.width))
+    if scaled_height <= dot_height:
+        bitmap = label_to_dots(img, dot_width)
+    else:
+        fitted_width = max(1, min(dot_width, round(img.width * dot_height / img.height)))
+        bitmap = label_to_dots(img, fitted_width, dot_height)
+    if bitmap.size == (dot_width, dot_height):
+        return bitmap
+    paper = Image.new("1", (dot_width, dot_height), 255)   # white
+    paper.paste(bitmap, ((dot_width - bitmap.width) // 2, 0))
+    return paper
+
+
 def image_to_gs_v_0(img: Image.Image) -> bytes:
     """Encode a PIL 1-bit image as raw `GS v 0` raster bit-image command.
 
