@@ -126,6 +126,10 @@ LABEL_WIDTH_MM_RANGE = (20, 200)
 LABEL_HEIGHT_MM_RANGE = (10, 200)
 # A label printer stored without a height prints this tall.
 DEFAULT_LABEL_HEIGHT_MM = 40
+# A template size a label job may carry, each side in mm. A size outside it
+# (or not a finite number) is not printed: the job falls back to the
+# registered paper instead of rendering a huge bitmap.
+LABEL_JOB_SIDE_MM_RANGE = (10, 200)
 
 
 def label_job_size_mm(
@@ -138,13 +142,18 @@ def label_job_size_mm(
 
     The template size the job carries wins, rounded to whole millimetres
     (the app stores it with one decimal). A job without a usable size
-    prints on the registered paper.
+    prints on the registered paper: no size, or a side outside
+    LABEL_JOB_SIDE_MM_RANGE (NaN and Infinity included).
     """
-    if job_width_mm is not None and job_height_mm is not None:
-        width, height = int(job_width_mm + 0.5), int(job_height_mm + 0.5)
-        if width >= 1 and height >= 1:
-            return (width, height), True
+    if _is_label_job_side(job_width_mm) and _is_label_job_side(job_height_mm):
+        return (int(job_width_mm + 0.5), int(job_height_mm + 0.5)), True
     return (paper_width_mm, paper_height_mm), False
+
+
+def _is_label_job_side(value_mm: Optional[float]) -> bool:
+    # NaN fails both comparisons and Infinity is above the range.
+    low, high = LABEL_JOB_SIDE_MM_RANGE
+    return value_mm is not None and low <= value_mm <= high
 
 
 def check_label_paper(width_mm: Optional[int], height_mm: Optional[int]) -> None:

@@ -642,6 +642,14 @@ async def test_a_receipt_on_a_300_dpi_zebra_prints_at_its_physical_size(monkeypa
     ((None, None), ((58, 25), False)),   # no template size: registered paper
     ((30, None), ((58, 25), False)),
     ((0, 20), ((58, 25), False)),
+    ((10, 200), ((10, 200), True)),      # the edges of the accepted range
+    ((200, 10), ((200, 10), True)),
+    ((float("nan"), 20), ((58, 25), False)),
+    ((30, float("inf")), ((58, 25), False)),
+    ((1e9, 20), ((58, 25), False)),      # would be a gigantic bitmap
+    ((-30, 20), ((58, 25), False)),
+    ((9.9, 20), ((58, 25), False)),
+    ((30, 200.1), ((58, 25), False)),
 ])
 def test_the_template_size_wins_over_the_registered_paper(job, expected):
     from src.models.printer import label_job_size_mm
@@ -712,6 +720,43 @@ def test_a_printer_registered_before_2_0_prints_the_template_size(
     assert template_marker in sent[0]
     assert bitmap_marker in sent[0]
     assert paper_marker in sent[1]
+
+
+def test_a_bad_template_size_prints_on_the_paper_and_a_capped_width_is_logged(
+    client, auth_headers, monkeypatch, caplog,
+):
+    """NaN, Infinity or an absurd size never fails the job (no 500): it
+    prints on the registered paper. A template wider than the Zebra head
+    prints scaled down to the head, and the log says so with both widths."""
+    import base64
+    import io
+    import logging
+
+    sent = _capture_label_jobs(monkeypatch)
+    monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: None)
+    printer_id = _discover_network(client, auth_headers, monkeypatch, "10.9.0.4")
+    r = client.post("/devices/register", headers=auth_headers, json={
+        "id": printer_id, "kind": "label", "protocol": "zpl",
+        "paper_width": 58, "label_height": 25,
+    })
+    assert r.status_code == 200, r.text
+    buf = io.BytesIO()
+    Image.new("RGB", (360, 256), "white").save(buf, "PNG")
+    image = base64.b64encode(buf.getvalue()).decode()
+
+    caplog.set_level(logging.INFO, logger="src.routes.print_routes")
+    for size in ('NaN, "height_mm": 20', '30, "height_mm": Infinity', '1e9, "height_mm": 20'):
+        r = client.post("/print/label", headers={**auth_headers, "Content-Type": "application/json"},
+                        params={"printer_id": printer_id},
+                        content=f'{{"image_base64": "{image}", "width_mm": {size}}}')
+        assert r.status_code == 200, r.text
+        assert b"^PW448^LL200" in sent[-1]
+    assert "640 dots requested" not in caplog.text
+
+    r = client.post("/print/label", headers=auth_headers, params={"printer_id": printer_id},
+                    json={"image_base64": image, "width_mm": 80, "height_mm": 20})
+    assert r.status_code == 200, r.text
+    assert "640 dots requested, printed at 448 dots" in caplog.text
 
 
 @pytest.mark.parametrize("protocol, markers", [
