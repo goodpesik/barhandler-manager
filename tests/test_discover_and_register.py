@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from fastapi import APIRouter
 from fastapi.testclient import TestClient
 
 from src.constants import DEFAULT_API_KEY
@@ -514,3 +515,20 @@ def test_a_refused_body_is_logged_without_anything_the_caller_wrote(
     lines = [(r.levelno, r.getMessage()) for r in caplog.records if r.getMessage().startswith("request refused")]
     assert lines == [(logging.WARNING, "request refused PATCH /devices/{printer_id}: 1 invalid field(s)")]
     assert not any("Owner" in r.getMessage() or "secretid" in r.getMessage() for r in caplog.records)
+
+
+def test_a_refused_body_names_the_full_path_of_a_route_added_after_its_router_was_included(
+    client: TestClient, caplog: pytest.LogCaptureFixture,
+) -> None:
+    late = APIRouter()
+    client.app.include_router(late, prefix="/late")
+
+    @late.patch("/{item_id}")
+    async def change_item(item_id: str, body: dict) -> dict:
+        return body
+
+    with caplog.at_level(logging.WARNING):
+        client.patch("/late/abc", content=b'{"nickname": "x"', headers={"Content-Type": "application/json"})
+
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("request refused")]
+    assert lines == ["request refused PATCH /late/{item_id}: 1 invalid field(s)"]
