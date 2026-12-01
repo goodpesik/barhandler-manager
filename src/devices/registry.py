@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, get_args
 
 from src.devices.printer import PrinterDevice
 from src.devices.scan import discover_all
@@ -28,7 +28,11 @@ from src.devices.station_text import (
     store_registry,
 )
 from src.models.printer import (
+    AUTO_PROTOCOL,
     NetworkAddress,
+    OperatorRole,
+    PrinterSettingsChange,
+    check_paper,
     PrintProtocol,
     PrinterDescriptor,
     PrinterKind,
@@ -94,6 +98,74 @@ def _same_device(before: PrinterDescriptor, now: PrinterDescriptor) -> bool:
 
 class UnknownPrinter(Exception):
     """Raised when a route asks for a printer id we don't know."""
+
+
+class SettingsRefused(Exception):
+    """A settings change this printer cannot take."""
+
+
+OPERATOR_ROLES = frozenset(get_args(OperatorRole))
+
+
+def _value(enum_or_str) -> str:
+    return enum_or_str.value if hasattr(enum_or_str, "value") else str(enum_or_str)
+
+
+def _changed(current: PrinterRegistration, change: PrinterSettingsChange, name: str):
+    """The value `name` will have: the change's when it names one, else the stored."""
+    return getattr(change, name) if name in change.model_fields_set else getattr(current, name)
+
+
+# Where a language came from when it is only a guess from the role (see
+# `_detected_protocol` and the label upgrade in `load`), not from the operator,
+# the model table or the printer's own reply.
+ROLE_GUESS_SOURCES = frozenset({"default", "label-kind", "legacy-upgrade"})
+
+
+def _redetects_language(current: PrinterRegistration, change: PrinterSettingsChange) -> bool:
+    """Detect the language again: asked for with "auto", or a new role for a
+    printer whose language was only guessed from its old role. A language
+    the operator chose, the model table named or the printer reported stays
+    across a role change."""
+    if change.protocol == AUTO_PROTOCOL:
+        return True
+    if change.protocol is not None:
+        return False
+    return (
+        "kind" in change.model_fields_set
+        and _value(change.kind) != _value(current.kind)
+        and current.protocol_source in ROLE_GUESS_SOURCES
+    )
+
+
+def _detected_protocol(
+    descriptor: PrinterDescriptor, kind, probe: Optional[ProbeAnswer],
+) -> tuple[PrintProtocol, str]:
+    """The language a printer nobody chose one for speaks, and where that
+    answer came from. See `PrinterRegistry.register`."""
+    named = named_zebra_language(descriptor.label, _driver_name(descriptor))
+    detected = protocol_for_model(descriptor.label, _driver_name(descriptor))
+    if probe is not None and named is None and detected != "tspl":
+        return PrintProtocol(probe.language), "printer-reply"
+    if detected is not None:
+        return PrintProtocol(detected), "model-table"
+    if _value(kind) == PrinterKind.label.value:
+        return PrintProtocol.tspl, "label-kind"
+    return PrintProtocol.escpos, "default"
+
+
+def _zebra_head(
+    protocol, descriptor: PrinterDescriptor, probe: Optional[ProbeAnswer],
+) -> tuple[Optional[int], Optional[int]]:
+    """(head_dots, head_dots_per_mm) for a Zebra language, else (None, None)."""
+    if _value(protocol) not in ZEBRA_LANGUAGES:
+        return None, None
+    dots_per_mm = (probe.dots_per_mm if probe else None) or DEFAULT_DOTS_PER_MM
+    head_dots = head_dots_for(
+        probe.model if probe else None, descriptor.label, _driver_name(descriptor),
+        dots_per_mm=dots_per_mm,
+    )
+    return head_dots, dots_per_mm
 
 
 class PrinterRegistry:
@@ -266,10 +338,13 @@ class PrinterRegistry:
         """
         if req.protocol is not None:
             return None
-        kind_value = req.kind.value if hasattr(req.kind, "value") else req.kind
+        return self._probe_target(req.id, req.kind)
+
+    def _probe_target(self, printer_id: str, kind) -> Optional[PrinterDescriptor]:
+        kind_value = kind.value if hasattr(kind, "value") else kind
         if kind_value != PrinterKind.label.value:
             return None
-        descriptor = self._descriptor_for(req.id)
+        descriptor = self._descriptor_for(printer_id)
         if descriptor is None:
             return None
         transport = getattr(descriptor.transport, "value", descriptor.transport)
@@ -329,29 +404,10 @@ class PrinterRegistry:
             protocol = previous.protocol
             protocol_source = "operator"
         else:
-            named = named_zebra_language(descriptor.label, _driver_name(descriptor))
-            detected = protocol_for_model(descriptor.label, _driver_name(descriptor))
-            kind_value = req.kind.value if hasattr(req.kind, "value") else req.kind
-            if probe is not None and named is None and detected != "tspl":
-                protocol = PrintProtocol(probe.language)
-                protocol_source = "printer-reply"
-            elif detected is not None:
-                protocol = PrintProtocol(detected)
-                protocol_source = "model-table"
-            elif kind_value == "label":
-                protocol = PrintProtocol.tspl
-                protocol_source = "label-kind"
-            else:
-                protocol = PrintProtocol.escpos
-                protocol_source = "default"
-        protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
-        head_dots = head_dots_per_mm = None
-        if protocol_value in ZEBRA_LANGUAGES:
-            head_dots_per_mm = (probe.dots_per_mm if probe else None) or DEFAULT_DOTS_PER_MM
-            head_dots = head_dots_for(
-                probe.model if probe else None, descriptor.label, _driver_name(descriptor),
-                dots_per_mm=head_dots_per_mm,
-            )
+            protocol, protocol_source = _detected_protocol(descriptor, req.kind, probe)
+        head_dots, head_dots_per_mm = _zebra_head(protocol, descriptor, probe)
+        # The width is stored exactly as sent: the request model has already
+        # refused one outside the paper rule (`check_paper`).
         kwargs = dict(
             descriptor=descriptor,
             kind=req.kind,
@@ -381,6 +437,107 @@ class PrinterRegistry:
         # реєстрація на 58 мм лишала джоби 80-мілімитровими.
         self._drop_cached_device(descriptor.id)
         return reg
+
+    def settings_probe_target(
+        self, printer_id: str, change: PrinterSettingsChange,
+    ) -> Optional[PrinterDescriptor]:
+        """The printer to ask `~HI` / `UQ` before `change_settings`, when the
+        change makes the language be detected again; else None."""
+        current = self.get_registration(printer_id)
+        if not _redetects_language(current, change):
+            return None
+        return self._probe_target(printer_id, _changed(current, change, "kind"))
+
+    def check_settable(self, printer_id: str, names) -> PrinterRegistration:
+        """The stored printer, when every setting in `names` may be changed on
+        it. Raises UnknownPrinter, or SettingsRefused for anything but a
+        nickname on a fiscal_it printer: its language, paper and render are
+        its own protocol's, not the operator's. The route asks this before it
+        validates the values, so such a field is refused whatever it holds."""
+        current = self.get_registration(printer_id)
+        refused = set(names) - {"nickname"}
+        if _value(current.kind) not in OPERATOR_ROLES and refused:
+            raise SettingsRefused(
+                f"a {_value(current.kind)} printer takes only a new nickname, not {sorted(refused)}"
+            )
+        return current
+
+    def change_settings(
+        self,
+        printer_id: str,
+        change: PrinterSettingsChange,
+        probe: Optional[ProbeAnswer] = None,
+    ) -> tuple[PrinterRegistration, dict]:
+        """Apply the fields `change` names to a registered printer; the rest
+        stays as stored. Answers the printer as stored now and
+        {field: (before, after)} for every value that changed.
+
+        Raises UnknownPrinter, SettingsRefused (anything but a nickname on a
+        fiscal_it printer) or ValueError (paper the role and language cannot
+        print on).
+        """
+        given = change.model_fields_set
+        current = self.check_settable(printer_id, given)
+        kind = _changed(current, change, "kind")
+        updates = {
+            name: getattr(change, name)
+            for name in given - {"protocol"}
+        }
+        descriptor = current.descriptor
+        if change.protocol is not None and change.protocol != AUTO_PROTOCOL:
+            protocol = PrintProtocol(change.protocol)
+            updates["protocol"], updates["protocol_source"] = protocol, "operator"
+            keeps_head = (
+                _value(protocol) in ZEBRA_LANGUAGES and current.head_dots_per_mm is not None
+            )
+            if not keeps_head:
+                # The head a Zebra reported at registration stays; anything
+                # else takes the head its name says, or none.
+                updates["head_dots"], updates["head_dots_per_mm"] = _zebra_head(protocol, descriptor, None)
+        elif _redetects_language(current, change):
+            protocol, source = _detected_protocol(descriptor, kind, probe)
+            updates["protocol"], updates["protocol_source"] = protocol, source
+            updates["head_dots"], updates["head_dots_per_mm"] = _zebra_head(protocol, descriptor, probe)
+        if given & {"kind", "paper_width", "label_height", "protocol"}:
+            self._check_changed_paper(current, change, kind, updates)
+        before = current.model_dump(mode="json")
+        reg = PrinterRegistration.model_validate({**current.model_dump(), **updates})
+        after = reg.model_dump(mode="json")
+        changed = {
+            name: (before.get(name), after[name])
+            for name in after
+            if name != "descriptor" and before.get(name) != after[name]
+        }
+        if not changed:
+            return current, {}
+        self._commit({**self._registrations, printer_id: reg})
+        # The cached device holds the old settings (see `register`).
+        self._drop_cached_device(printer_id)
+        return reg, changed
+
+    @staticmethod
+    def _check_changed_paper(
+        current: PrinterRegistration, change: PrinterSettingsChange, kind, updates: dict,
+    ) -> None:
+        """Apply the paper rule to the printer as it will be after `change`:
+        the stored values merged with the fields sent, against the new role
+        and language. Nothing the change did not name is rewritten. A
+        printer that becomes a label printer names its label size: the
+        stored one is a receipt's, not the paper the user has."""
+        given = change.model_fields_set
+        becomes_label = (
+            _value(kind) == PrinterKind.label.value
+            and _value(current.kind) != PrinterKind.label.value
+        )
+        missing = sorted({"paper_width", "label_height"} - given) if becomes_label else []
+        if missing:
+            raise ValueError(
+                f"{' and '.join(missing)} (mm) must be sent when a printer becomes a label printer"
+            )
+        protocol = updates.get("protocol", current.protocol)
+        width = change.paper_width if "paper_width" in given else current.paper_width
+        height = change.label_height if "label_height" in given else current.label_height
+        check_paper(kind, protocol, width, height)
 
     def _commit(self, registrations: Dict[str, PrinterRegistration]) -> None:
         """Write `registrations` to disk, and only then make them current."""

@@ -13,12 +13,15 @@ import io
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from fastapi.testclient import TestClient
 
 from src.devices import station_text
 from src.devices.registry import PrinterRegistry
 from src.models.printer import PrinterKind, RegistrationRequest
+from src.server import create_app
 
 
 def _registry_with_one_printer(path: Path, nickname: str = "Bar") -> PrinterRegistry:
@@ -335,3 +338,79 @@ def test_two_unreadable_files_within_one_second_are_both_kept(
 
     kept = sorted(p.read_bytes() for p in tmp_path.glob("printers.json.unreadable-*"))
     assert kept == [b'{"printers": [', b'{"printers": [{']
+
+
+def _released_entry(printer_id: str, host: str, **settings: object) -> dict:
+    """One printers.json entry exactly as the released 2.0.0 wrote it: every
+    PrinterRegistration field of that version, nothing added since."""
+    entry = {
+        "descriptor": {
+            "id": printer_id, "transport": "network", "label": f"Printer {host}",
+            "manufacturer": None, "product": None, "usb": None,
+            "network": {"host": host, "port": 9100}, "bluetooth": None, "windows": None,
+        },
+        "kind": "receipt", "nickname": None, "paper_width": 58,
+        "render_mode": "bitmap", "code_page": None, "drawer_pin": 0,
+        "protocol": "escpos", "protocol_source": "default",
+        "label_height": 40, "label_gap": 2.25,
+        "head_dots": None, "head_dots_per_mm": None,
+    }
+    entry.update(settings)
+    return entry
+
+
+RELEASED_PRINTERS = [
+    _released_entry("aaaaaaaaaa58", "10.0.0.58", nickname="Каса 58", paper_width=58, drawer_pin=1),
+    _released_entry("aaaaaaaaaa80", "10.0.0.80", kind="kitchen", nickname="Кухня", paper_width=80,
+                    render_mode="native", code_page="CP866", drawer_pin=None),
+    _released_entry("aaaaaaaaaa76", "10.0.0.76", nickname="Бар", paper_width=76),
+    _released_entry("aaaaaaaazpl1", "10.0.0.91", kind="label", nickname="Етикетки ZPL",
+                    paper_width=58, label_height=30, label_gap=3.0, protocol="zpl",
+                    protocol_source="printer-reply", head_dots=448, head_dots_per_mm=8),
+    _released_entry("aaaaaaaatspl", "10.0.0.92", kind="label", nickname="Етикетки TSPL",
+                    paper_width=40, label_height=25, protocol="tspl", protocol_source="operator"),
+    _released_entry("aaaaaafiscal", "10.0.0.93", kind="fiscal_it", nickname="Фіскальний"),
+]
+
+
+RELEASED_BY_ID = {entry["descriptor"]["id"]: entry for entry in RELEASED_PRINTERS}
+
+
+def _stored_settings(registration: object) -> dict:
+    """The stored values of every field the released entry with the same id
+    carries, so a field only one released entry has is compared as well."""
+    stored = registration.model_dump(mode="json") if hasattr(registration, "model_dump") else registration
+    return {name: stored[name] for name in RELEASED_BY_ID[stored["descriptor"]["id"]]}
+
+
+def test_a_printer_list_from_the_released_version_keeps_every_setting(tmp_path: Path) -> None:
+    """Updating to this version must not change any printer the shop set up
+    on 2.0.0: receipt rolls of 58, 80 and a width in between, Zebra and TSPL
+    label printers with their head, and the fiscal printer."""
+    path = tmp_path / "printers.json"
+    path.write_text(json.dumps({"printers": RELEASED_PRINTERS}), encoding="utf-8")
+
+    registry = PrinterRegistry(path=path)
+    registry.load()
+
+    loaded = {reg.descriptor.id: _stored_settings(reg) for reg in registry.all_registrations()}
+    assert loaded == RELEASED_BY_ID
+
+
+def test_a_settings_change_on_a_released_list_leaves_the_other_printers_alone(
+    config: dict, tmp_registry: Path, auth_headers: dict,
+) -> None:
+    tmp_registry.write_text(json.dumps({"printers": RELEASED_PRINTERS}), encoding="utf-8")
+    with patch("src.devices.scan.discover_usb", return_value=[]), \
+         patch("src.devices.scan.discover_network", return_value=[]), \
+         patch("src.devices.scan.discover_bluetooth", return_value=[]):
+        with TestClient(create_app(config)) as client:
+            answer = client.patch("/devices/aaaaaaaaaa76", json={"paper_width": 72},
+                                  headers=auth_headers)
+
+    assert answer.status_code == 200, answer.text
+    on_disk = {_entry["descriptor"]["id"]: _stored_settings(_entry)
+               for _entry in json.loads(tmp_registry.read_text(encoding="utf-8"))["printers"]}
+    expected = dict(RELEASED_BY_ID)
+    expected["aaaaaaaaaa76"] = {**expected["aaaaaaaaaa76"], "paper_width": 72}
+    assert on_disk == expected

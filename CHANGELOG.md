@@ -6,12 +6,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) —
 patch for bugfixes, minor for additive endpoints / features, major
 when an old client would break.
 
-The release workflow (`.github/workflows/publish.yml`) appends the
-`## [Unreleased]` block to the auto-generated release notes for every
-push to `production`. Move entries from `[Unreleased]` to a versioned
+The release workflow (`.github/workflows/publish.yml`) puts the
+`## [Unreleased]` block and the block of the version being released at the
+top of the auto-generated release notes for every push to `production`. Move entries from `[Unreleased]` to a versioned
 block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
+
+## [2.1.0]
+
+### Added
+- `PATCH /devices/{id}`: change a registered printer's role, nickname, paper, language (`auto` detects it again), code page, cash drawer contact, render mode and label gap without registering it again. Fields not sent keep their stored value, so a role or paper change no longer resets the drawer contact, render mode, code page and label gap to defaults. The paper rule is one for registration, the dashboard and the change: receipt, kitchen and label 20–200 mm wide in whole mm on every language, a label also 10–200 mm tall. The width is stored exactly as sent and never changed by the manager; a width out of range is refused with 422. The dashboard keeps a stored width that is not 58 or 80. A fiscal printer takes only a new nickname; any other field is refused with 409 before its value is checked. A role change keeps the language unless it was only guessed from the old role. Each change is logged with the fields changed. `GET /version` lists `features: ["printer-settings"]` for admin apps to check. A refused request body is logged with its route and error count.
+
+### Changed
+- Every library the manager uses is pinned to an exact version, including the libraries that other libraries pull in. The versions are the ones the 2.0.0 build installed, so the tests, the Windows exe and the macOS app all use the same set. PyInstaller and the other build-only packages are pinned in `requirements-build.txt`.
+- The release notes of a version show its block from this file.
+
+## [2.0.0] and earlier
+
+Entries collected before this file was kept per version.
 
 ### Added
 - Zebra label printers (ships in 2.0.0): price labels and the test print go out as ZPL II (`^GF` graphic) or EPL2 (`GW` graphic) instead of TSPL, which left a Zebra LP 2824 Plus paused with nothing printed. The language is stored with the registration (`protocol`: `tspl` | `zpl` | `epl`) and chosen by the operator, by the device or Windows driver name (Zebra / ZDesigner / ZPL → ZPL; EPL or LP/TLP 2824/2844 without Plus → EPL2), or, for an unknown USB/network label printer, by the printer's own answer to `~HI` / `UQ`. Before each job a ZPL printer is asked `~HS` instead of the ESC/POS status query, and a printer out of labels, with the head open or paused refuses the job (`out_of_paper`, `cover_open`, `printer_paused`). Receipts on a Zebra print as one continuous-media label; no ESC/POS bytes (status, cut, drawer pulse) reach it. The label is rendered at the head's resolution from `~HI` (8, 12 or 24 dots/mm; 8 when unknown) and no wider than the head, whose width comes from the model family (2-inch LP 2824 / ZD41x 56 mm, 4-inch GK/GX/ZD4xx/ZT2xx/ZT41x/ZM400 104 mm, 6-inch ZT42x/ZT62x/ZM600 168 mm, mobile ZQ 48 or 72 mm; an unknown Zebra gets 56 mm); the registration stores `head_dots` and `head_dots_per_mm`. A bitmap that is still wider than the head is shrunk without losing 1-dot lines (barcode bars). A language the operator chose is kept on re-registration only while the device is the same (name, USB vendor/product, network address, Windows driver); another printer at the same id is detected afresh. Existing TSPL and ESC/POS registrations are unchanged.

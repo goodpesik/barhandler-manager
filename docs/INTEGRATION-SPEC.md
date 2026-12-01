@@ -37,6 +37,7 @@ first print to that ID and kept warm afterwards.
 | `POST /devices/discover` | yes | scan USB (+ LAN+BT in Phase 2); returns descriptors with stable `id` |
 | `GET /devices` | yes | list currently registered printers |
 | `POST /devices/register` | yes | persist `{id, kind, nickname, paper_width, render_mode, code_page, drawer_pin}` |
+| `PATCH /devices/{id}` | yes | change settings of a registered printer; only the fields sent change (see «Settings change body») |
 | `DELETE /devices/{id}` | yes | unregister |
 | `POST /devices/{id}/probe-codepage` | yes | native-mode aid — prints labelled cyrillic samples in 6 code pages so the operator picks the readable one |
 | `POST /devices/{id}/test-print` | yes | print a friendly demo receipt in the printer's current settings — powers the Settings UI's "залишити цей режим" check |
@@ -110,16 +111,18 @@ the same physical printer always lands on the same id.
 ```
 
 - `kind`: `receipt` | `kitchen` | `label`
-- `paper_width`: `58` (32 chars) or `80` (48 chars) for receipt and
-  kitchen printers. For a `label` printer it is the paper width in whole
-  millimetres (20–200) and is required together with `label_height`
+- `paper_width`: the paper width in whole millimetres, 20–200 for a
+  receipt, kitchen or label printer in every language; it is stored
+  exactly as sent. A width of 80 mm or more prints 48 characters per
+  line, a narrower one 32. A width out of range is refused with 422. For
+  a `label` printer it is required together with `label_height`
   (10–200 mm); a request without either, or out of range, is refused
   with 422. Every `/print/label` job and the label test print use
   `paper_width` × `label_height`; a `width_mm` / `height_mm` sent with a
   job is ignored. A label printer registered earlier keeps its stored
   `paper_width` × `label_height` (58 × 25 or 80 × 25 mm unless set
   otherwise); the size changes only when the printer is registered
-  again.
+  again or changed with `PATCH /devices/{id}`.
 - `render_mode`:
   - `"bitmap"` (default) — every glyph is rasterised through Noto Sans
     Mono and emitted as a `GS v 0` image. Guaranteed correct output on
@@ -136,6 +139,65 @@ the same physical printer always lands on the same id.
   - `"cp866"` / `"cp1251"` / `"cp1125"` / ... — hand to magic_encode.
 - `drawer_pin`: `0` / `1` per the wiring; `null` disables the drawer
   endpoint for that printer.
+- `label_gap`: gap between labels in mm (default 2.25).
+
+## Settings change body
+
+`PATCH /devices/{id}` changes a registered printer in place. Only the
+fields present in the body change; every other stored value (drawer
+contact, code page, render mode, label gap, Zebra head) stays as it is.
+
+```json
+{ "kind": "label", "paper_width": 58, "label_height": 40, "protocol": "zpl" }
+```
+
+| Field | Values | `null` |
+|---|---|---|
+| `kind` | `receipt` \| `kitchen` \| `label` | refused |
+| `nickname` | text, up to 100 characters | clears the name |
+| `paper_width` | 20–200 mm on every role and language | refused |
+| `label_height` | 10–200 mm on every role | refused |
+| `label_gap` | 0–20 mm | refused |
+| `protocol` | `escpos` \| `tspl` \| `zpl` \| `epl` (operator's choice), `auto` (detect again) | refused |
+| `code_page` | as in the registration body, up to 32 characters | clears the code page |
+| `drawer_pin` | `0` \| `1` | no drawer |
+| `render_mode` | `bitmap` \| `native` | refused |
+
+Rules:
+
+- The paper rule is the registration's and is checked on the printer as
+  it will be after the change, whenever `kind`, `paper_width`,
+  `label_height` or `protocol` is sent: the stored values merged with the
+  fields sent, against the new role and language. Every role takes a
+  width of 20–200 whole mm; a label printer also a height of 10–200 mm.
+  A printer that becomes a label printer must send both `paper_width`
+  and `label_height` (422 naming the missing field otherwise); a label
+  printer keeps its stored size on other changes. A field the body does
+  not name is never changed.
+- `protocol`: a named language is stored as the operator's choice and is
+  kept across later role changes. `auto` drops that choice and detects
+  the language as a registration without `protocol` does (model table,
+  the Zebra's own answer for a label printer, otherwise TSPL for a label
+  printer and ESC/POS for the rest). A role change keeps the stored
+  language, except a language set only from the old role (`protocol_source`
+  `default`, `label-kind` or `legacy-upgrade`), which is detected again for
+  the new role. A Zebra keeps the head resolution it reported at
+  registration.
+- A `fiscal_it` printer takes only `nickname`; any other field is refused
+  with 409 `setting_not_supported` before its value is checked.
+- An empty body, an unknown field, a value outside the table or a paper
+  the role cannot print on → 422 (`invalid_paper` for the paper rule).
+  Unknown id → 404.
+- Answer: `{ "printer": <registration as in GET /devices>, "changed": ["kind", ...] }`.
+  `changed` is empty when every value sent was already stored; nothing
+  is written then.
+- Every applied change is written to `bhm.log` at INFO: printer id and
+  `field: before -> after` per field (the nickname by name only).
+
+`GET /version` answers `"features": ["printer-settings"]` from the build
+that has this route; an admin app shows the settings controls only when
+the list holds `printer-settings`, and asks the operator to update
+Device Handler otherwise.
 
 ## Frontend settings flow
 
