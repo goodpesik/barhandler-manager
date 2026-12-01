@@ -373,9 +373,14 @@ RELEASED_PRINTERS = [
 ]
 
 
+RELEASED_BY_ID = {entry["descriptor"]["id"]: entry for entry in RELEASED_PRINTERS}
+
+
 def _stored_settings(registration: object) -> dict:
+    """The stored values of every field the released entry with the same id
+    carries, so a field only one released entry has is compared as well."""
     stored = registration.model_dump(mode="json") if hasattr(registration, "model_dump") else registration
-    return {name: stored[name] for name in RELEASED_PRINTERS[0]}
+    return {name: stored[name] for name in RELEASED_BY_ID[stored["descriptor"]["id"]]}
 
 
 def test_a_printer_list_from_the_released_version_keeps_every_setting(tmp_path: Path) -> None:
@@ -389,7 +394,7 @@ def test_a_printer_list_from_the_released_version_keeps_every_setting(tmp_path: 
     registry.load()
 
     loaded = {reg.descriptor.id: _stored_settings(reg) for reg in registry.all_registrations()}
-    assert loaded == {entry["descriptor"]["id"]: entry for entry in RELEASED_PRINTERS}
+    assert loaded == RELEASED_BY_ID
 
 
 def test_a_settings_change_on_a_released_list_leaves_the_other_printers_alone(
@@ -406,6 +411,6 @@ def test_a_settings_change_on_a_released_list_leaves_the_other_printers_alone(
     assert answer.status_code == 200, answer.text
     on_disk = {_entry["descriptor"]["id"]: _stored_settings(_entry)
                for _entry in json.loads(tmp_registry.read_text(encoding="utf-8"))["printers"]}
-    expected = {entry["descriptor"]["id"]: entry for entry in RELEASED_PRINTERS}
+    expected = dict(RELEASED_BY_ID)
     expected["aaaaaaaaaa76"] = {**expected["aaaaaaaaaa76"], "paper_width": 72}
     assert on_disk == expected

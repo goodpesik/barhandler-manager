@@ -235,7 +235,7 @@ def create_app(config: dict) -> FastAPI:
         work_journal_service.set_active(None)
         await registry.disconnect_all()
 
-    app = FastAPI(title="Handler Device Manager", version="2.0.0", lifespan=lifespan)
+    app = FastAPI(title="Handler Device Manager", version="2.1.0", lifespan=lifespan)
 
     # CORS — the browser drives this service directly from the
     # BarHandler/FitStudio web apps (and from any future local web UI).
@@ -456,17 +456,17 @@ def create_app(config: dict) -> FastAPI:
 
         return await call_next(request)
 
-    # Full path template of every route, router prefix included, keyed by the
-    # route object the router declared. Newer FastAPI hands that very object
-    # to the request scope with a router-relative path ("/{printer_id}");
-    # older FastAPI copies it with the full path. Filled in by every
-    # app.include_router call below, which goes through this recorder.
-    full_templates: dict[int, str] = {}
+    # Every router the app includes, with its prefix. Newer FastAPI hands the
+    # route object the router declared to the request scope, with a
+    # router-relative path ("/{printer_id}"); older FastAPI copies it with the
+    # full path. The full template is looked up when a request is refused, so
+    # a route added to a router after it was included is found too. Filled in
+    # by every app.include_router call below, which goes through this recorder.
+    included_routers: list[tuple[object, str]] = []
     include_router = app.include_router
 
     def recording_include_router(router, prefix: str = "", **kwargs) -> None:
-        for declared in router.routes:
-            full_templates[id(declared)] = prefix + getattr(declared, "path", "")
+        included_routers.append((router, prefix))
         include_router(router, prefix=prefix, **kwargs)
 
     app.include_router = recording_include_router
@@ -474,7 +474,10 @@ def create_app(config: dict) -> FastAPI:
     def route_template(route) -> str:
         if route is None:
             return "unmatched route"
-        return full_templates.get(id(route)) or getattr(route, "path", None) or "unmatched route"
+        for router, prefix in included_routers:
+            if any(declared is route for declared in router.routes):
+                return prefix + getattr(route, "path", "")
+        return getattr(route, "path", None) or "unmatched route"
 
     async def verify_key(key: str = Security(API_KEY_HEADER)):
         if key != api_key:

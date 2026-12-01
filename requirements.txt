@@ -1,6 +1,11 @@
-# Pinned to the versions the published v2.0.0 build installed (publish run
-# 46465764472). Unpinned minimums let CI and the exe build pick up newer
-# releases that no local run covered.
+# Every package is pinned, transitive ones included, to the versions the
+# published v2.0.0 build installed (publish run 46465764472: the test job on
+# Linux, the Windows exe job and both macOS app jobs). A new release of any
+# library, direct or not, can no longer change what CI tests and what the
+# exe ships. Platform-only packages carry an environment marker.
+# PyInstaller and its build-only packages live in requirements-build.txt.
+
+# --- Direct dependencies -------------------------------------------------
 fastapi==0.165.0
 starlette==1.10.0
 uvicorn[standard]==0.55.0
@@ -32,6 +37,57 @@ pytest-asyncio==1.5.0
 httpx==0.29.0
 python-socketio==5.18.1
 aiohttp==3.14.5
-# BH-150 — реєстрація агента автозапуску через SMAppService, щоб macOS
-# показувала «Device Handler», а не команду сертифіката. Лише мак.
+# BH-150: registers the autostart agent through SMAppService so macOS shows
+# "Device Handler" instead of the certificate command. macOS only.
 pyobjc-framework-ServiceManagement==13.1; sys_platform == "darwin"
+
+# --- Transitive dependencies (all platforms) -----------------------------
+aiohappyeyeballs==2.7.1
+aiosignal==1.4.0
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+appdirs==1.4.4
+argcomplete==3.8.0
+attrs==26.1.0
+bidict==0.24.1
+certifi==2026.11.20
+click==8.5.1
+frozenlist==1.8.0
+h11==0.16.0
+httpcore==1.0.9
+httptools==0.9.0
+idna==3.20
+ifaddr==0.2.0
+importlib-resources==7.1.0
+iniconfig==2.3.1
+markdown-it-py==4.3.0
+mdurl==0.1.2
+multidict==7.2.1
+opentelemetry-api==1.45.2
+packaging==26.4
+Pillow==13.0.0
+pluggy==1.7.0
+propcache==0.5.4
+pygments==2.21.0
+python-barcode==0.16.1
+python-dotenv==1.2.4
+python-engineio==4.15.1
+qrcode==8.2
+setuptools==84.2.1
+simple-websocket==1.1.0
+six==1.17.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+watchfiles==1.3.0
+websockets==17.4
+wsproto==1.3.2
+yarl==1.25.1
+
+# --- Transitive dependencies (one platform) ------------------------------
+# uvicorn[standard] installs uvloop everywhere except Windows (same marker).
+uvloop==0.23.0; sys_platform != "win32" and sys_platform != "cygwin" and platform_python_implementation != "PyPy"
+# pytest and click use colorama on Windows only.
+colorama==0.4.6; sys_platform == "win32"
+pyobjc-core==13.1; sys_platform == "darwin"
+pyobjc-framework-Cocoa==13.1; sys_platform == "darwin"

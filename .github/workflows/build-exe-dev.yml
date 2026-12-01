@@ -43,7 +43,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install deps + PyInstaller + libusb
-        run: pip install -r requirements.txt pyinstaller libusb-package
+        run: pip install -r requirements.txt -r requirements-build.txt
       # PET-1596 — the shared secret the logs server checks in the uplink
       # handshake. Unset = the build connects without it.
       - name: Bake uplink secret
@@ -134,7 +134,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install deps + PyInstaller + libusb
-        run: pip install -r requirements.txt pyinstaller libusb-package
+        run: pip install -r requirements.txt -r requirements-build.txt
       # PET-1596 — the shared secret the logs server checks in the uplink
       # handshake. Unset = the build connects without it.
       - name: Bake uplink secret

@@ -132,10 +132,13 @@ jobs:
             RANGE="${PREV_TAG}..HEAD"
           fi
           {
-            # If CHANGELOG.md has an [Unreleased] section, surface that
-            # first — it's the human-curated story of the release.
-            if [ -f CHANGELOG.md ] && grep -q '## \[Unreleased\]' CHANGELOG.md; then
-              awk '/^## \[Unreleased\]/{flag=1;next} /^## \[/{flag=0} flag' CHANGELOG.md
+            # The human-curated story of the release comes first: the
+            # CHANGELOG.md [Unreleased] block and the block of this version
+            # (the PR that bumps VERSION moves the entries there).
+            if [ -f CHANGELOG.md ]; then
+              awk -v ver="${{ steps.version.outputs.version }}" '
+                /^## \[/ { flag = (index($0, "## [Unreleased]") == 1 || index($0, "## [" ver "]") == 1); next }
+                flag' CHANGELOG.md
               echo
             fi
             echo "## Commits"
@@ -221,7 +224,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install deps + PyInstaller + libusb
-        run: pip install -r requirements.txt pyinstaller libusb-package
+        run: pip install -r requirements.txt -r requirements-build.txt
       # PET-1596 — the shared secret the logs server checks in the uplink
       # handshake. Unset = the build connects without it.
       - name: Bake uplink secret
@@ -352,7 +355,7 @@ jobs:
             exit 1
           fi
       - name: Install deps + PyInstaller + libusb
-        run: pip install -r requirements.txt pyinstaller libusb-package
+        run: pip install -r requirements.txt -r requirements-build.txt
       # PET-1596 — the shared secret the logs server checks in the uplink
       # handshake. Unset = the build connects without it.
       - name: Bake uplink secret
