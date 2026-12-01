@@ -110,7 +110,8 @@ def test_the_label_width_never_passes_the_head(protocol, width):
 def test_a_wide_head_keeps_the_label_as_is():
     blob = image_to_zpl_graphic(_wide(576), label_width_mm=80, label_height_mm=25,
                                 gap_mm=2, head_dots=832)
-    assert b"^PW576^" in blob and b"^GFA,1152,1152,72," in blob
+    # The whole 80 mm label (640 dots) fits a 4-inch head; the image is not shrunk.
+    assert b"^PW640^" in blob and b"^GFA,1152,1152,72," in blob
 
 
 def _bars(width: int, step: int) -> Image.Image:
@@ -138,6 +139,53 @@ def test_shrinking_to_the_head_keeps_every_one_dot_bar(width, step):
     assert _black_runs(row) == len(range(0, width, step))
 
 
+# A barcode as the app draws it: 24 px/mm, modules of 6 px, every bar edge
+# antialiased with a half-grey column on each side.
+_BARCODE_MODULES = [1, 1, 2, 1, 3, 2, 1, 1, 4, 1, 2, 3, 1, 1, 2, 2, 1, 3, 1]
+
+
+def _app_barcode(offset: int, px_per_module: int = 6) -> Image.Image:
+    """`offset` px of extra margin: the bars sit off the head's dot grid."""
+    width = sum(_BARCODE_MODULES) * px_per_module + 4 * px_per_module
+    img = Image.new("L", (width, 12), 255)
+    x = px_per_module + offset
+    for i, modules in enumerate(_BARCODE_MODULES):
+        run = modules * px_per_module
+        if i % 2 == 0:                       # even runs are bars
+            for y in range(12):
+                for dx in range(run):
+                    img.putpixel((x + dx, y), 0)
+                img.putpixel((x - 1, y), 128)
+                img.putpixel((x + run, y), 128)
+        x += run
+    return img.convert("RGB")
+
+
+def _runs(row: list[int]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for v in row:
+        if out and out[-1][0] == v:
+            out[-1] = (v, out[-1][1] + 1)
+        else:
+            out.append((v, 1))
+    return out
+
+
+@pytest.mark.parametrize("dots_per_mm", [8, 12])
+@pytest.mark.parametrize("offset", [0, 1, 2])
+def test_barcode_bars_keep_uniform_widths_at_the_heads_resolution(dots_per_mm, offset):
+    from src.services.bitmap_render import label_to_dots
+
+    src = _app_barcode(offset)
+    factor = 24 // dots_per_mm
+    bw = label_to_dots(src, src.width // factor)
+    row = [bw.getpixel((x, bw.height // 2)) for x in range(bw.width)]
+    runs = _runs(row)[1:-1]                  # drop the quiet zones
+    dots_per_module = 6 // factor
+    assert [n for _, n in runs] == [m * dots_per_module for m in _BARCODE_MODULES]
+    assert set(bw.getdata()) <= {0, 255}
+
+
 def test_a_300_dpi_head_gets_its_own_geometry():
     zpl = image_to_zpl_graphic(_tiny(), label_width_mm=40, label_height_mm=25, gap_mm=2.25,
                                head_dots=672, dots_per_mm=12)
@@ -148,7 +196,8 @@ def test_a_300_dpi_head_gets_its_own_geometry():
 
 
 @pytest.mark.parametrize("width_mm, head, dpmm, expected", [
-    (40, 448, 8, 320), (80, 448, 8, 448), (40, 672, 12, 480), (80, 1248, 12, 864),
+    (40, 448, 8, 320), (80, 448, 8, 448), (40, 672, 12, 480), (80, 1248, 12, 960),
+    (58, 832, 8, 464),   # the whole 58 mm label, not the 48 mm receipt width
 ])
 def test_zebra_labels_are_rendered_at_the_heads_resolution_and_width(width_mm, head, dpmm, expected):
     from src.services.zebra_render import zebra_label_dots
@@ -585,7 +634,83 @@ async def test_a_receipt_on_a_300_dpi_zebra_prints_at_its_physical_size(monkeypa
     assert blob.split(b"^GFA,")[1].split(b",")[2] == b"72"
 
 
-# ---------- a label printer prints on its registered paper ----------
+# ---------- a label job prints at its template size ----------
+
+@pytest.mark.parametrize("job, expected", [
+    ((30, 20), ((30, 20), True)),
+    ((57.5, 29.9), ((58, 30), True)),    # the app stores one decimal
+    ((None, None), ((58, 25), False)),   # no template size: registered paper
+    ((30, None), ((58, 25), False)),
+    ((0, 20), ((58, 25), False)),
+])
+def test_the_template_size_wins_over_the_registered_paper(job, expected):
+    from src.models.printer import label_job_size_mm
+
+    assert label_job_size_mm(*job, 58, 25) == expected
+
+
+def _capture_label_jobs(monkeypatch) -> list[bytes]:
+    from src.devices.registry import PrinterRegistry
+
+    sent: list[bytes] = []
+
+    class _Device:
+        def is_connected(self):
+            return True
+
+        async def enqueue(self, job, action):
+            class _Esc:
+                def _raw(self, blob):
+                    sent.append(blob)
+            await job(_Esc())
+            return None
+
+    async def _get_device(self, _pid):
+        return _Device()
+
+    monkeypatch.setattr(PrinterRegistry, "get_device", _get_device)
+    return sent
+
+
+# 30x20 mm at 8 dots/mm is 240x160 dots; the registered 58x25 mm paper is
+# 464 dots wide (a Zebra clamps it to its 448-dot head) and 200 long.
+@pytest.mark.parametrize("protocol, template_marker, paper_marker", [
+    ("tspl", b"SIZE 30 mm, 20 mm\r\n", b"SIZE 58 mm, 25 mm\r\n"),
+    ("zpl", b"^PW240^LL160", b"^PW448^LL200"),
+    ("epl", b"q240\nQ160,", b"q448\nQ200,"),
+])
+def test_a_printer_registered_before_2_0_prints_the_template_size(
+    client, auth_headers, monkeypatch, protocol, template_marker, paper_marker,
+):
+    """A label printer stored with the old default paper (58x25 mm) prints a
+    30x20 mm template at 30x20 mm without a new registration; only a job
+    without a template size falls back to the registered paper."""
+    import base64
+    import io
+
+    sent = _capture_label_jobs(monkeypatch)
+    monkeypatch.setattr(zebra, "probe_descriptor", lambda _d: None)
+    printer_id = _discover_network(client, auth_headers, monkeypatch, "10.9.0.2")
+    r = client.post("/devices/register", headers=auth_headers, json={
+        "id": printer_id, "kind": "label", "protocol": protocol,
+        "paper_width": 58, "label_height": 25,
+    })
+    assert r.status_code == 200, r.text
+    buf = io.BytesIO()
+    Image.new("RGB", (480, 320), "white").save(buf, "PNG")   # the app's 2x render
+    image = base64.b64encode(buf.getvalue()).decode()
+
+    for body in ({"width_mm": 30, "height_mm": 20}, {}):
+        r = client.post("/print/label", headers=auth_headers,
+                        params={"printer_id": printer_id},
+                        json={"image_base64": image, **body})
+        assert r.status_code == 200, r.text
+
+    assert template_marker in sent[0]
+    assert paper_marker in sent[1]
+
+
+# ---------- a label printer is registered with its paper ----------
 
 @pytest.mark.parametrize("body, accepted", [
     ({"paper_width": 58, "label_height": 40}, True),
@@ -655,9 +780,9 @@ def test_a_label_printer_prints_on_its_registered_paper_on_the_emulator(
     client, auth_headers, monkeypatch,
 ):
     """End to end over a socket: Device Handler prints to the Zebra emulator
-    and every label shows up on the emulator's web page. Every job prints on
-    the registered paper whatever size the app sends with it; the head still
-    clamps a paper wider than itself."""
+    and every label shows up on the emulator's web page. A job prints at the
+    template size it carries, a job without one on the registered paper; the
+    head still clamps a label wider than itself."""
     import base64
     import io
     import time
@@ -704,18 +829,19 @@ def test_a_label_printer_prints_on_its_registered_paper_on_the_emulator(
             time.sleep(0.05)
         labels = _viewer_state(web)["labels"]
         with urllib.request.urlopen(
-            f"http://127.0.0.1:{web.server_port}/label/{labels[-1]['id']}.png", timeout=5,
+            f"http://127.0.0.1:{web.server_port}/label/{labels[0]['id']}.png", timeout=5,
         ) as r:
             png = r.read()
     finally:
         web.shutdown()
         web.server_close()
-    # 203 dpi: 40x30 mm -> 320x240 dots, whatever the job says; a 100 mm
-    # paper is clamped to the LP 2824 Plus head (448 dots) by 50 mm.
-    # The page lists the newest first.
+    # 203 dpi: a 100x50 mm template is clamped to the LP 2824 Plus head
+    # (448 dots) by 400 dots; a job without a size prints on the registered
+    # 40x30 mm (320x240); a 40x25 mm template on a printer registered with
+    # 100x50 mm paper prints 320x200. The page lists the newest first.
     sizes = [(rec["width"], rec["height"]) for rec in reversed(labels)]
-    assert sizes == [(320, 240), (320, 240), (448, 400)]
-    assert Image.open(io.BytesIO(png)).size == (320, 240)
+    assert sizes == [(448, 400), (320, 240), (320, 200)]
+    assert Image.open(io.BytesIO(png)).size == (320, 200)   # newest: labels[0]
 
 
 def test_a_tspl_job_pauses_the_zebra_and_the_pages_feed_resumes_it():

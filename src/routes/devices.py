@@ -8,7 +8,8 @@ Workflow (frontend-driven):
   2. User picks one card, assigns role + nickname, submits
      → POST /devices/register  body: { id, kind, nickname, paper_width }
      A label printer also sends label_height: its paper is paper_width x
-     label_height mm, and every label job prints at that size.
+     label_height mm, used by the test print and by a label job that
+     carries no template size (a job with one prints at the template size).
      The chosen id is what the frontend stores in app settings.
 
   3. Later, when printing, the frontend passes ?printer_id=<id> (or
@@ -503,7 +504,7 @@ async def test_print(printer_id: str, request: Request) -> dict:
     # клієнта. Мова пристрою вирішує, чим слати; роль — лише що саме.
     protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
     if protocol_value in LABEL_LANGUAGES:
-        # The registered paper, as every label job prints.
+        # The registered paper: the test print has no label template.
         label_width, label_height = reg.paper_width, reg.label_height
         gap = getattr(reg, "label_gap", 2.25)
         head_dots = getattr(reg, "head_dots", None)

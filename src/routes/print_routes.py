@@ -11,6 +11,7 @@ Connections are opened lazily by PrinterRegistry and reused across prints.
 
 import base64
 import io
+import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -20,12 +21,19 @@ from pydantic import BaseModel, Field
 from src.devices.printer import PrinterUnavailable
 from src.devices.registry import UnknownPrinter
 from src.models.fiscal_receipt import FiscalReceipt
-from src.models.printer import ZEBRA_LANGUAGES, PrintProtocol, PrinterKind
+from src.models.printer import (
+    ZEBRA_LANGUAGES,
+    PrintProtocol,
+    PrinterKind,
+    label_job_size_mm,
+)
 from src.models.receipt import ReceiptPayload
-from src.services.bitmap_render import dots_for, image_to_gs_v_0
+from src.services.bitmap_render import dots_for, image_to_gs_v_0, label_to_dots
 from src.services.fiscal_receipt import _print_qr, render_fiscal_receipt
 from src.services.receipt import render_receipt
 from src.services.zebra_render import label_job_bytes, zebra_label_dots
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -231,9 +239,11 @@ async def print_lines(
 
 class LabelPayload(BaseModel):
     image_base64: str
-    # The page size is the printer's registered paper; a `width_mm` /
-    # `height_mm` the app sends with the job is ignored. The gap falls back
-    # to the registration when the job names none.
+    # The label template's size in mm. The job prints at this size; a job
+    # without it prints on the printer's registered paper. The gap falls
+    # back to the registration when the job names none.
+    width_mm: Optional[float] = None
+    height_mm: Optional[float] = None
     gap_mm: Optional[float] = None
 
 
@@ -260,9 +270,20 @@ async def print_label(
     """
     reg, device = await _resolve_printer(request, printer_id, PrinterKind.label)
 
-    # The paper the printer was registered with, never the template's size.
-    # The image is scaled to that paper's width below, keeping its proportions.
-    label_width, label_height = reg.paper_width, reg.label_height
+    # The template's size when the job carries one, else the registered
+    # paper. The image is scaled to that width below, keeping its proportions.
+    (label_width, label_height), from_template = label_job_size_mm(
+        payload.width_mm, payload.height_mm, reg.paper_width, reg.label_height,
+    )
+    if from_template:
+        logger.info("label job for %s prints at the template size %sx%s mm",
+                    reg.descriptor.id, label_width, label_height)
+    else:
+        logger.warning(
+            "label job for %s carries no usable template size (%s x %s), "
+            "printing on the registered paper %sx%s mm",
+            reg.descriptor.id, payload.width_mm, payload.height_mm, label_width, label_height,
+        )
     gap = payload.gap_mm if payload.gap_mm is not None else getattr(reg, "label_gap", 2.25)
     protocol = getattr(reg, "protocol", PrintProtocol.escpos)
     protocol_value = protocol.value if hasattr(protocol, "value") else str(protocol)
@@ -281,18 +302,11 @@ async def print_label(
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"invalid image_base64: {exc}")
 
-    # Scale to exactly dot_width pixels wide, preserving aspect ratio.
-    orig_w, orig_h = img.size
-    if orig_w != dot_width:
-        new_h = max(1, int(orig_h * dot_width / orig_w))
-        img = img.resize((dot_width, new_h), Image.LANCZOS)
-
-    # Threshold-binarize without Floyd-Steinberg dithering. PIL's default
-    # convert("1") dithers, which scatters antialiased glyph edges as
-    # speckled mid-grey dots — letters look thin and washed-out on
-    # thermal stock. Pure threshold at 180 instead keeps antialiased
-    # edge pixels as solid black, fattening glyphs by ~1 dot.
-    img = img.convert("L").point(lambda v: 0 if v < 180 else 255, mode="1")
+    # Exactly dot_width dots wide, proportions kept: binarized at the
+    # source resolution, then nearest-neighbour scaled. A smoothing resample
+    # plus a threshold made barcode bars uneven (some one dot wider than
+    # others) and the codes scanned badly.
+    img = label_to_dots(img, dot_width)
     blob = label_job_bytes(
         protocol,
         img,
