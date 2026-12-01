@@ -173,6 +173,30 @@ def render_paragraph(
     return out
 
 
+# Grey level below which a label pixel is black. The image is binarized at
+# its own (higher) resolution, before scaling, so this neutral midpoint keeps
+# barcode bars and spaces at their drawn widths.
+LABEL_BLACK_BELOW = 128
+
+
+def label_to_dots(img: Image.Image, dot_width: int) -> Image.Image:
+    """A label image as a 1-bit bitmap exactly `dot_width` dots wide.
+
+    The image is binarized first with a hard threshold (no dithering, no
+    greys left), then scaled with nearest neighbour, keeping its proportions.
+    No smoothing filter runs, so no new greys appear and every dot is a
+    copy of one source pixel. When the source is an exact multiple of
+    `dot_width` (the app renders 24 px/mm; heads print 6, 8, 12 or 24
+    dots/mm) the sampling grid is regular: every barcode module of a whole
+    number of dots keeps the same width across the label.
+    """
+    bw = img.convert("L").point(lambda v: 0 if v < LABEL_BLACK_BELOW else 255)
+    if bw.width != dot_width:
+        height = max(1, round(bw.height * dot_width / bw.width))
+        bw = bw.resize((dot_width, height), Image.NEAREST)
+    return bw.convert("1", dither=Image.Dither.NONE)
+
+
 def image_to_gs_v_0(img: Image.Image) -> bytes:
     """Encode a PIL 1-bit image as raw `GS v 0` raster bit-image command.
 
