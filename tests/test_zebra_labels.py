@@ -657,6 +657,18 @@ def test_the_template_size_wins_over_the_registered_paper(job, expected):
     assert label_job_size_mm(*job, 58, 25) == expected
 
 
+@pytest.mark.parametrize("stored, expected", [
+    (40, (40, False)),
+    (10, (10, False)),
+    (0, (40, True)),        # would print a label one dot tall
+    (None, (40, True)),
+])
+def test_an_unusable_stored_label_height_falls_back_to_the_default(stored, expected):
+    from src.models.printer import registered_label_height_mm
+
+    assert registered_label_height_mm(stored) == expected
+
+
 def _capture_label_jobs(monkeypatch) -> list[bytes]:
     from src.devices.registry import PrinterRegistry
 

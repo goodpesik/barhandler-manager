@@ -27,6 +27,7 @@ from src.models.printer import (
     PrintProtocol,
     PrinterKind,
     label_job_size_mm,
+    registered_label_height_mm,
 )
 from src.models.receipt import ReceiptPayload
 from src.services.bitmap_render import dots_for, image_to_gs_v_0, label_on_paper, label_to_dots
@@ -274,14 +275,23 @@ async def print_label(
 
     # The template's size when the job carries one, else the registered
     # paper (width x height). The image is fitted to that size below.
+    paper_height, height_fell_back = registered_label_height_mm(
+        getattr(reg, "label_height", None),
+    )
+    if height_fell_back:
+        logger.info(
+            "label printer %s has no usable stored label height (%s), "
+            "using the default %s mm",
+            reg.descriptor.id, getattr(reg, "label_height", None), paper_height,
+        )
     (label_width, label_height), from_template = label_job_size_mm(
-        payload.width_mm, payload.height_mm, reg.paper_width, reg.label_height,
+        payload.width_mm, payload.height_mm, reg.paper_width, paper_height,
     )
     if from_template:
         logger.info("label job for %s prints at the template size %sx%s mm",
                     reg.descriptor.id, label_width, label_height)
     else:
-        logger.warning(
+        logger.info(
             "label job for %s carries no usable template size (%s x %s), "
             "printing on the registered paper %sx%s mm",
             reg.descriptor.id, payload.width_mm, payload.height_mm, label_width, label_height,

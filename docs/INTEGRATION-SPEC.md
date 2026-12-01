@@ -136,9 +136,10 @@ the same physical printer always lands on the same id.
   label, the rest of the label white. An image that would then be taller
   than the label is scaled to the label height keeping its proportions
   and centred across the width; no part of the image is cut. A head
-  narrower than the label scales both sides alike. On an ESC/POS printer in the label role
-  a job without a template size keeps the image's proportions. The image
-  is binarized with a hard threshold and scaled
+  narrower than the label scales both sides alike. On an ESC/POS printer
+  in the label role a job without a template size keeps the image's
+  proportions. A stored `label_height` outside 10–200 mm is replaced
+  with 40 mm. The image is binarized with a hard threshold and scaled
   with nearest neighbour; barcode bars stay even only when the image is
   rendered at a whole multiple of the printer's dots per mm.
 - `render_mode`:
