@@ -130,7 +130,20 @@ the same physical printer always lands on the same id.
   than the head; an ESC/POS printer in the label role prints its roll's
   printable width (58 mm = 384 dots). With a template size the bitmap is
   exactly the template's width × height in dots, whatever the image's
-  proportions. The image is binarized with a hard threshold and scaled
+  proportions. Without a template size, a TSPL, ZPL or EPL2 bitmap is
+  exactly `paper_width` × `label_height` in dots: the image is scaled to
+  the paper width keeping its proportions and placed at the top of the
+  label, the rest of the label white. An image that would then be taller
+  than the label is scaled to the label height keeping its proportions
+  and centred across the width; no part of the image is cut. A head
+  narrower than the label scales both sides alike. On a Zebra printer
+  whose head is narrower than `paper_width`, a job without a template
+  size is scaled to the head width keeping the label's proportions, as
+  a job with a template size is (58 × 25 mm paper on a 56 mm head prints
+  56 × 24.1 mm). On an ESC/POS printer
+  in the label role a job without a template size keeps the image's
+  proportions. A stored `label_height` outside 10–200 mm is replaced
+  with 40 mm. The image is binarized with a hard threshold and scaled
   with nearest neighbour; barcode bars stay even only when the image is
   rendered at a whole multiple of the printer's dots per mm.
 - `render_mode`:
