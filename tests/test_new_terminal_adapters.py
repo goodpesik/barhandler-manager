@@ -337,3 +337,60 @@ def test_a_failing_close_does_not_lose_the_bridge_result(monkeypatch):
         assert writer.closed == 1
 
     asyncio.run(body())
+
+
+# ---------------------------------------------------------------------------
+# Ping says why it failed — a failed check used to leave nothing in the log
+# ---------------------------------------------------------------------------
+
+
+def _one_kind_per_adapter() -> dict:
+    from src.devices.terminal_registry import _ADAPTER_FOR_KIND
+
+    kinds: dict = {}
+    for kind, adapter_cls in _ADAPTER_FOR_KIND.items():
+        kinds.setdefault(adapter_cls, kind)
+    return kinds
+
+
+def test_every_adapter_ping_logs_why_the_terminal_is_unreachable(caplog):
+    async def closed_port() -> int:
+        server, _, port = await _start(lambda r, w: None)
+        server.close()
+        await server.wait_closed()
+        return port
+
+    kinds = _one_kind_per_adapter()
+    assert len(kinds) == 5  # a new adapter must join this check
+    for adapter_cls, kind in kinds.items():
+        caplog.clear()
+        port = asyncio.run(closed_port())
+        adapter = adapter_cls(_reg("127.0.0.1", port, kind))
+        with caplog.at_level("WARNING"):
+            assert asyncio.run(adapter.ping()) is False
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert any(
+            "terminal=t-test" in m and "code=unreachable" in m for m in warnings
+        ), (adapter_cls.__name__, warnings)
+
+
+def test_ping_logs_a_reply_that_is_not_a_positive_answer(caplog):
+    async def refusing_handler(reader, writer):
+        await reader.readuntil(b"\n")
+        writer.write(b'{"function":"ECHO","responseCode":"05"}\n')
+        await writer.drain()
+        writer.close()
+
+    async def body():
+        server, host, port = await _start(refusing_handler)
+        try:
+            adapter = PosApiTerminalAdapter(_reg(host, port, TerminalKind.pumb_pos))
+            assert await adapter.ping() is False
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(body())
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("terminal=t-test" in m and "no positive answer" in m for m in warnings), warnings

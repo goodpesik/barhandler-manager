@@ -157,11 +157,8 @@ class BposTerminalAdapter(TerminalAdapter):
             encode=encode_frame, read_frame=read_frame, timeout=timeout,
         )
 
-    async def ping(self) -> bool:
-        try:
-            response = await self._send({"cmd": _CMD_STATUS}, timeout=3.0)
-        except TerminalUnavailable:
-            return False
+    async def _ping_once(self) -> bool:
+        response = await self._send({"cmd": _CMD_STATUS}, timeout=3.0)
         return "result" in response
 
     async def get_info(self) -> dict:

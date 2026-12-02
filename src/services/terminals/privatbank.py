@@ -538,18 +538,15 @@ class PrivatBankTerminalAdapter(TerminalAdapter):
             connect_attempts=connect_attempts,
         )
 
-    async def ping(self) -> bool:
+    async def _ping_once(self) -> bool:
         """Liveness check. Uses handshake-style leading delimiter on
         the assumption each call is a fresh connection (we don't hold
-        long-lived sockets). Never raises."""
-        try:
-            response = await self._send(
-                {"method": "PingDevice", "step": 0},
-                leading_delimiter=True,
-                timeout=3.0,
-            )
-        except TerminalUnavailable:
-            return False
+        long-lived sockets). Failures raise; the base `ping` logs them."""
+        response = await self._send(
+            {"method": "PingDevice", "step": 0},
+            leading_delimiter=True,
+            timeout=3.0,
+        )
         return isinstance(response, dict) and response.get("error") is False
 
     async def get_info(self) -> dict:

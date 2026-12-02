@@ -145,11 +145,8 @@ class OschadTerminalAdapter(TerminalAdapter):
             encode=encode_frame, read_frame=read_frame, timeout=timeout,
         )
 
-    async def ping(self) -> bool:
-        try:
-            response = await self._send({"op": "ping"}, timeout=3.0)
-        except TerminalUnavailable:
-            return False
+    async def _ping_once(self) -> bool:
+        response = await self._send({"op": "ping"}, timeout=3.0)
         return response.get("rc") == _RC_APPROVED
 
     async def get_info(self) -> dict:

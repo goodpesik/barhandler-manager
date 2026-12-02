@@ -272,12 +272,9 @@ class SSITerminalAdapter(TerminalAdapter):
         host, port = self._addr()
         return await send_tcp(host, port, message, timeout=timeout)
 
-    async def ping(self) -> bool:
-        """Quick liveness — never raises."""
-        try:
-            response = await self._send({"method": "PingDevice"}, timeout=3.0)
-        except TerminalUnavailable:
-            return False
+    async def _ping_once(self) -> bool:
+        """Quick liveness; failures raise, the base `ping` logs them."""
+        response = await self._send({"method": "PingDevice"}, timeout=3.0)
         return isinstance(response, dict) and response.get("error") is False
 
     async def get_info(self) -> dict:
