@@ -147,6 +147,21 @@ def _address_key(address: tuple[str, int]) -> str:
     return f"{address[0]}:{address[1]}"
 
 
+def _parse_address_key(key: object) -> Optional[tuple[str, int]]:
+    """`host:port` back to an address; None when it is not one."""
+    host, _, port = str(key).rpartition(":")
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        return None
+    return host, int(port)
+
+
+def _is_id(value: object) -> bool:
+    """A terminal transaction id as we store it: a non-empty string or number."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, (int, str)) and str(value).strip() != ""
+
+
 @dataclass
 class _Recovery:
     """Terminal transaction ids seen in IDENTIFIER messages.
@@ -164,16 +179,36 @@ class _Recovery:
             return
         try:
             stored = json.loads(self.path.read_text(encoding="utf-8"))
-            by_uid = {str(k): str(v) for k, v in stored.get("by_uid", {}).items()}
-            last = {}
-            for key, trans_id in stored.get("last_by_address", {}).items():
-                host, _, port = str(key).rpartition(":")
-                last[(host, int(port))] = str(trans_id)
+            by_uid_raw = stored.get("by_uid") or {}
+            last_raw = stored.get("last_by_address") or {}
+            if not isinstance(by_uid_raw, dict) or not isinstance(last_raw, dict):
+                raise ValueError("by_uid and last_by_address must be objects")
         except Exception as exc:  # noqa: BLE001 — a bad file must not stop the start
             logger.warning(
                 "[printec] %s unreadable, recovery starts empty: %s", self.path, exc,
             )
             return
+        # One bad entry costs only that entry: the others still let a payment
+        # cut off by the restart be checked on the terminal.
+        by_uid = {}
+        for uid, trans_id in by_uid_raw.items():
+            if _is_id(trans_id):
+                by_uid[str(uid)] = str(trans_id)
+            else:
+                logger.warning(
+                    "[printec] %s: recovery entry for uid %s skipped, bad id %r",
+                    self.path, uid, trans_id,
+                )
+        last = {}
+        for key, trans_id in last_raw.items():
+            address = _parse_address_key(key)
+            if address is not None and _is_id(trans_id):
+                last[address] = str(trans_id)
+            else:
+                logger.warning(
+                    "[printec] %s: recovery entry for terminal %r skipped, "
+                    "bad address or id", self.path, key,
+                )
         self.by_uid = OrderedDict(by_uid)
         self.last_by_address = last
         logger.info(
@@ -189,6 +224,7 @@ class _Recovery:
             "last_by_address": {_address_key(a): t for a, t in self.last_by_address.items()},
         }
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             write_station_json(self.path, payload)
         except Exception as exc:  # noqa: BLE001 — see the class docstring
             logger.error(

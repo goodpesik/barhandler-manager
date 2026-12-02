@@ -43,6 +43,7 @@ from src.services.terminals.privatbank import (
     PrivatBankTerminalAdapter,
     _format_amount,
     _parse_adv,
+    _result_from_purchase,
     decode_frame,
     encode_frame,
     send_tcp,
@@ -467,9 +468,7 @@ async def test_cancel_swallows_errors() -> None:
 
 @pytest.mark.asyncio
 async def test_get_last_result_maps_zero_to_ok() -> None:
-    """Spec §6.7: LastResult="0" → success, "2" → in-progress (we
-    treat in-progress as declined for now; caller should retry or use
-    GetReceiptInfo)."""
+    """Spec §6.7: LastResult="0" → success."""
     async with MockPBTerminal({
         "ServiceMessage:getLastResult": [{
             "method": "ServiceMessage", "step": 0,
@@ -481,6 +480,40 @@ async def test_get_last_result_maps_zero_to_ok() -> None:
         result = await adapter.get_last_result()
         assert result.status == "ok"
         assert "LastResult=0" in (result.raw_transaction_result or "")
+
+
+@pytest.mark.asyncio
+async def test_get_last_result_in_progress_is_unknown_never_declined() -> None:
+    """LastResult="2" is «still in progress»: the money may yet move, so a
+    till must not read it as a refusal and charge again (PET-1718)."""
+    async with MockPBTerminal({
+        "ServiceMessage:getLastResult": [{
+            "method": "ServiceMessage", "step": 0,
+            "params": {"msgType": "getLastResult", "LastResult": "2"},
+            "error": False, "errorDescription": "",
+        }],
+    }) as mock:
+        adapter = PrivatBankTerminalAdapter(_registration(mock.port))
+        with pytest.raises(TerminalUnavailable) as caught:
+            await adapter.get_last_result()
+    assert caught.value.code == "result_unknown"
+
+
+@pytest.mark.parametrize("response", [
+    ["not", "a", "dict"],
+    {"method": "Purchase", "error": False, "params": {}},
+], ids=["bad_shape", "no_status_no_code"])
+def test_a_purchase_answer_without_an_outcome_is_unknown_never_declined(response) -> None:
+    with pytest.raises(TerminalUnavailable) as caught:
+        _result_from_purchase(response)
+    assert caught.value.code == "result_unknown"
+
+
+def test_a_purchase_answer_with_a_refusal_code_stays_declined() -> None:
+    result = _result_from_purchase(
+        {"method": "Purchase", "error": False, "params": {"responseCode": "0005"}},
+    )
+    assert result.status == "declined"
 
 
 # ---------------------------------------------------------------------------

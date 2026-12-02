@@ -40,7 +40,10 @@ from src.models.terminal import (
     TerminalTransport,
 )
 from src.services.terminals.bpos import BposTerminalAdapter
+from src.services.terminals.bpos import _result_from_purchase as bpos_result
 from src.services.terminals.oschad import OschadTerminalAdapter
+from src.services.terminals.oschad import _result_from_purchase as oschad_result
+from src.services.terminals.base import TerminalUnavailable
 from src.services.terminals.privatbank import PrivatBankTerminalAdapter
 from src.services.terminals.ssi import SSITerminalAdapter
 
@@ -441,3 +444,15 @@ def test_the_second_merchant_is_derived_from_custom_ids_without_collision():
     assert [m.merchant_id for m in two] == ["abc", "abc-2"]
     assert [m.terminal_id for m in two] == ["tid", "tid-2"]
     assert [m.merchant_name for m in two] == ["SHOP", "SHOP 2"]
+
+
+# A bridge answer that is not an outcome is never a refusal (PET-1718): a
+# till reads «declined» as safe to charge again.
+@pytest.mark.parametrize("mapper, response", [
+    (bpos_result, {"cmd": "1", "result": "2"}),
+    (oschad_result, {"op": "sale"}),
+], ids=["bpos", "oschad"])
+def test_an_answer_without_an_outcome_is_unknown_never_declined(mapper, response) -> None:
+    with pytest.raises(TerminalUnavailable) as caught:
+        mapper(response)
+    assert caught.value.code == "result_unknown"

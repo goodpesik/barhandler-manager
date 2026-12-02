@@ -447,6 +447,47 @@ def test_recovery_file_survives_a_restart(tmp_path):
     assert restarted.lookup(("10.0.0.5", 5001), None) == "555"
 
 
+def test_recovery_file_folder_is_created_when_missing(tmp_path):
+    path = tmp_path / "not-yet" / "printec-recovery.json"
+    printec._Recovery(path=path).remember(("10.0.0.5", 5001), "uid-1", "555")
+    restarted = printec._Recovery(path=path)
+    restarted.load()
+    assert restarted.lookup(("10.0.0.5", 5001), "uid-1") == "555"
+
+
+def test_one_bad_recovery_entry_costs_only_that_entry(tmp_path, caplog):
+    path = tmp_path / "printec-recovery.json"
+    path.write_text(json.dumps({
+        "by_uid": {"uid-1": "555", "uid-2": None},
+        "last_by_address": {"10.0.0.5:5001": "555", "no-port": "1", "10.0.0.6:x": "2"},
+    }), encoding="utf-8")
+    recovery = printec._Recovery(path=path)
+    with caplog.at_level(logging.WARNING):
+        recovery.load()
+    assert recovery.by_uid == {"uid-1": "555"}
+    assert recovery.last_by_address == {("10.0.0.5", 5001): "555"}
+    assert sum("skipped" in r.getMessage() for r in caplog.records) == 3
+
+
+def test_the_server_start_reads_the_recovery_file(config, tmp_path):
+    """Without this call restart recovery is silently off."""
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from src.server import create_app
+
+    printec._Recovery(path=tmp_path / "printec-recovery.json").remember(
+        ("10.0.0.5", 5001), "uid-1", "555",
+    )
+    with patch("src.devices.scan.discover_usb", return_value=[]), \
+         patch("src.devices.scan.discover_network", return_value=[]), \
+         patch("src.devices.scan.discover_bluetooth", return_value=[]), \
+         patch("src.devices.scan.discover_network_terminals", return_value=[]):
+        with TestClient(create_app(config)):
+            assert printec._RECOVERY.lookup(("10.0.0.5", 5001), "uid-1") == "555"
+
+
 def test_refund_operations_build_their_own_requests():
     def refund(**kw):
         terminal = FakeTerminal([_reply(wire.Response.CONFIRM)])

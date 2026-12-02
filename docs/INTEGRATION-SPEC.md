@@ -47,7 +47,7 @@ first print to that ID and kept warm afterwards.
 | `POST /print/kitchen[?printer_id=]` | yes | kitchen ticket (large item names, no totals) |
 | `POST /print/label[?printer_id=]`   | yes | label image (base64 PNG); Windows spooler queue checked before sending, as for `test-print` |
 | `POST /drawer/open[?printer_id=]` | yes | pulse cash drawer |
-| `POST /terminal/charge` | yes | card payment on the registered terminal (see «Printec PosAPI terminals» for that protocol) |
+| `POST /terminal/charge` | yes | card payment on the registered terminal (see «Printec PosAPI terminals» for that protocol); result `ok` / `declined` / `cancelled`. A terminal answer that is none of these (operation still in progress, no result, a value the manager does not know) is HTTP 503 `result_unknown`, never `declined`: check the terminal before charging again. The same holds for refunds and `GET /terminal/{id}/last-result` on every protocol |
 | `POST /terminal/{id}/close-day` | yes | close the terminal's financial day (Printec PosAPI only; other protocols answer 409 `close_day_unsupported`) |
 | `GET /system/keep-awake` | yes | macOS sleep setting: `{supported, enabled, active}` |
 | `POST /system/keep-awake` | yes | `{enabled}` — on macOS keep the Mac on mains power from system sleep; saved as `mac_keep_awake` in config.yaml, default off; 409 `keep_awake_unsupported` elsewhere |

@@ -61,7 +61,7 @@ ETX_BYTE = bytes([ETX])
 # response-code vocabulary (provisional).                             # SPEC:
 _RC_APPROVED = "000"
 _RC_CANCELLED = "100"
-# Any other rc → declined.
+# Any other non-empty rc → declined; no rc at all → result_unknown.
 
 
 # ---------------------------------------------------------------------------
@@ -211,8 +211,17 @@ def _result_from_purchase(
         status = "cancelled"
     elif rc == _RC_APPROVED:
         status = "ok"
+    elif rc:
+        status = "declined"  # any other response code is the bank's refusal
     else:
-        status = "declined"
+        # No response code says nothing about the money, so it is never
+        # reported as a refusal the till could read as safe to retry.
+        logger.warning("[oschad] answer without rc is not an outcome — check the terminal")
+        raise TerminalUnavailable(
+            "terminal answered without a response code: the outcome is "
+            "unknown — check the terminal",
+            code="result_unknown",
+        )
     return AcquirerResult(
         status=status,
         transaction_uid=transaction_uid,

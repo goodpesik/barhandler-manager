@@ -748,6 +748,9 @@ def test_a_printec_terminal_saved_on_the_old_bridge_port_moves_to_5001(tmp_path:
 
     first_start = TerminalRegistry(path=path)
     first_start.load()
+    # The move is written, not only made in memory on every start.
+    stored = json.loads(path.read_text(encoding="utf-8"))["terminals"]
+    assert sorted(t["descriptor"]["network"]["port"] for t in stored) == [5001, 5001, 8080]
     next_start = TerminalRegistry(path=path)  # reads back what was written
     next_start.load()
 
