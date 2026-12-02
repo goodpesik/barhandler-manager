@@ -120,6 +120,9 @@ def _finalize(cfg: dict) -> dict:
         # Empty while off. Read at boot so a restart does not hand the session
         # another full day.
         "enabled_at": str(uplink_cfg.get("enabled_at", "")),
+        # Per-install token the product server issued for this install_id and
+        # tenant_id. Sent in the uplink handshake; the logs server verifies it.
+        "uplink_token": str(uplink_cfg.get("uplink_token", "")),
     }
     # install_id alone is enough to reach the install from the logs
     # server, so an enabled uplink no longer HARD-requires a tenant label

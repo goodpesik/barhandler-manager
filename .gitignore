@@ -47,6 +47,6 @@ build/
 /offline-fitstudiocrm/
 /offline-runtime/
 
-# Uplink secret generated at build time from the UPLINK_SECRET GitHub secret
-# (scripts/write_uplink_secret.py). Never commit it.
+# Former build-time uplink secret. No longer generated; kept ignored so a
+# leftover local copy is never committed.
 src/_uplink_secret.py

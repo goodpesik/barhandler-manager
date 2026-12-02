@@ -48,6 +48,26 @@ first print to that ID and kept warm afterwards.
 | `POST /print/label[?printer_id=]`   | yes | label image (base64 PNG); Windows spooler queue checked before sending, as for `test-print` |
 | `POST /drawer/open[?printer_id=]` | yes | pulse cash drawer |
 | `POST /terminal/charge` | yes | Phase 2 stub (Monobank acquiring) |
+| `GET /system/uplink` | yes | remote diagnostics state; includes `install_id` and `has_uplink_token` (see «Remote diagnostics token») |
+| `POST /system/uplink` | yes | switch remote diagnostics on/off: `{enabled, uplink_token?}` |
+| `POST /system/uplink/token` | yes | replace only the saved uplink token: `{uplink_token}` |
+
+### Remote diagnostics token
+
+Remote diagnostics connect only with an uplink token issued by the product
+server for this install and tenant. The admin:
+
+1. reads `install_id` and `tenant_id` from `GET /system/uplink`;
+2. asks its own server for the token of that `install_id` and `tenant_id`;
+3. sends it to the manager: `POST /system/uplink` with `{"enabled": true, "uplink_token": "<token>"}`,
+   or `POST /system/uplink/token` with `{"uplink_token": "<token>"}` to replace only the token.
+
+The token is a string of letters, digits, `-` and `_` (at most 128
+characters); anything else is refused with HTTP 422. An empty string clears it.
+It is kept in `config.yaml` and never returned by the API (`has_uplink_token`
+says whether one is saved). `POST /system/uplink` without `uplink_token`
+keeps the saved token while the tenant is unchanged and clears it when the
+tenant changed. A running connection sends the new token at once.
 
 Windows spooler queue check (`POST /devices/{id}/test-print`, `POST /print/label`):
 the queue state is read before the job is sent. A queue that cannot print is
