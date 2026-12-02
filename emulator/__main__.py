@@ -9,8 +9,8 @@ another bank without restarting (the old listener is torn down and the new
 protocol comes up on its own port). Every Purchase pops an arrow-key menu:
 Approve / Decline / Cancel.
 
-Supported: Monobank & generic SSI, PrivatBank, Raiffeisen/PUMB (Printec
-PosAPI), Bank Pivdenny/Sense (BPOS), Oschadbank. Local test tool only —
+Supported: Monobank & generic SSI, PrivatBank, Bank Pivdenny/Sense (BPOS),
+Oschadbank. Local test tool only —
 not imported by the manager app.
 """
 
@@ -40,7 +40,6 @@ from .base_terminal import (
 )
 from .bpos_terminal import BposTerminalEmulator
 from .oschad_terminal import OschadTerminalEmulator
-from .posapi_terminal import PosApiTerminalEmulator
 from .privat_terminal import PrivatTerminalEmulator
 from .ssi_terminal import SSITerminalEmulator
 
@@ -64,7 +63,7 @@ MERCHANT_COUNT_LABELS = {1: "1 мерчант", 2: "2 мерчанти"}
 class Bank:
     key: str            # manager TerminalKind value (register-manual `kind`)
     label: str          # menu label
-    protocol: str       # ssi | privat | posapi | bpos | oschad
+    protocol: str       # ssi | privat | bpos | oschad
     port: int           # default listen port
     build: Callable[..., BankEmulator]
 
@@ -90,10 +89,6 @@ BANKS: list[Bank] = [
          _ssi("com.ssi.pos", "Verifone X990")),
     Bank("privat_pos", "PrivatBank  (JSON)", "privat", 2000,
          _simple(PrivatTerminalEmulator, "Ingenico Desk 5000")),
-    Bank("raif_pos", "Raiffeisen  (Printec PosAPI)", "posapi", 8080,
-         _simple(PosApiTerminalEmulator, "Verifone X990")),
-    Bank("pumb_pos", "PUMB  (Printec PosAPI)", "posapi", 8080,
-         _simple(PosApiTerminalEmulator, "Verifone X990")),
     Bank("pivdenny_pos", "Bank Pivdenny  (BPOS1)", "bpos", 8888,
          _simple(BposTerminalEmulator, "Ingenico Move 5000")),
     Bank("sense_pos", "Sense / Alfa  (BPOS Light)", "bpos", 8888,

@@ -13,6 +13,17 @@ block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
 
+### Added
+- Printec PosAPI terminals (PUMB and other banks' Printec terminals) are driven directly over the LAN, TCP port 5001: payment, refund, void, partial void, cancel, recovery of an operation after a dropped connection, close day. New kind «Printec (PosAPI)»; «ПУМБ», «Райффайзен» and generic PosAPI use it too: a terminal of these kinds saved with port 8080 is moved to port 5001 on start and keeps answering to its old id. The local PosAPI JSON bridge of earlier versions is no longer supported. Manual registration takes an optional merchant profile (e.g. `P0006366`) for terminals with several bank hosts. LAN scan also looks for Printec terminals on port 5001.
+- `POST /terminal/{id}/close-day`.
+- Printec: `last-result` keeps working after a manager restart (the terminal's own transaction ids are kept in `printec-recovery.json`); an operation the terminal does not find is answered `result_unknown`, never as a refusal.
+- Remote diagnostics for Printec terminals: `printec_probe`, `printec_echo`, `printec_status`, `terminal_debug_log` (frame log with card data masked); `terminal_probe_protocol` takes `protocol: "printec"`.
+- macOS: «Режим сну» in the dashboard — keep the Mac on mains power from system sleep while Device Handler runs. Off by default.
+
+### Fixed
+- A terminal answer that is not an outcome is no longer reported as a refusal on any terminal: PrivatBank «operation in progress» (`LastResult` 2) and any other value of it, an SSI (Monobank) result that is empty, still the first-step placeholder or not known, a PrivatBank answer with neither status nor response code, a BPOS result digit other than approved / declined / cancelled, an Oschad answer without a response code. Each is answered HTTP 503 `result_unknown`, which keeps the operation's key, so the till does not charge the card a second time. Explicit refusals are still `declined`.
+- Printec: the recovery file's folder is created when missing, and one damaged entry in it is skipped with a warning instead of discarding every saved id.
+
 ## [2.1.2]
 
 ### Fixed

@@ -32,6 +32,7 @@ from src.services.station_settings import StationSettings
 from src.services.offline_offer import OfflineOffer, offer_product
 from src.services import work_journal as work_journal_service
 from src.services.charge_claim import ChargeClaims
+from src.services.terminals import printec
 from src.services.work_journal import WorkJournal
 from src.services.update_check import UpdateChecker
 from src.version import installed_version
@@ -129,6 +130,11 @@ def create_app(config: dict) -> FastAPI:
         # flight when the process last stopped is read back as unresolved, and
         # a repeat of its key is refused rather than charged again.
         charge_claims.load()
+        # The terminal's own ids of Printec operations, so a payment cut off
+        # by a restart can still be looked up on the terminal afterwards.
+        printec.use_recovery_file(
+            Path(config["server"].get("printec_recovery_path", APP_DIR / "printec-recovery.json")),
+        )
         station_settings.load()
         for offer in offline_offers.values():
             offer.load()

@@ -993,3 +993,119 @@ async def test_outside_s08_a_failed_result_lookup_still_raises(monkeypatch) -> N
 
     assert raised.value.code == "e21"
     assert [m.get("step") for m in sent if m.get("method") == "Purchase"] == ["1"]
+
+
+# ---------------------------------------------------------------------------
+# A result that is not an outcome is never a refusal (PET-1718)
+#
+# A till reads «declined» as safe to charge again. A placeholder, an empty
+# value or one we do not know does not say the money stayed put, so each
+# path that hands a result to the till raises `result_unknown` instead.
+# ---------------------------------------------------------------------------
+
+
+def _last_result(raw: str, method: str = "GetLastResult") -> dict:
+    return {"method": method, **_OK_ACK, "params": {"transactionResult": raw}}
+
+
+@pytest.mark.asyncio
+async def test_recovery_of_an_unfinished_operation_is_unknown_not_declined() -> None:
+    async with MockTerminal({"GetLastResult": [_last_result("FIRST_STEP_COMPLETED")]}) as mock:
+        adapter = SSITerminalAdapter(_registration(mock.port))
+        with pytest.raises(TerminalUnavailable) as caught:
+            await adapter.get_last_result()
+    assert caught.value.code == "result_unknown"
+
+
+@pytest.mark.asyncio
+async def test_a_single_step_charge_with_an_unknown_result_is_unknown() -> None:
+    async with MockTerminal({
+        "Purchase": [{"method": "Purchase", **_OK_ACK}],
+        "GetStatus": [_IDLE],
+        "GetLastResult": [_last_result("PROCESSING")],
+    }) as mock:
+        adapter = SSITerminalAdapter(_registration(mock.port))
+        with pytest.raises(TerminalUnavailable) as caught:
+            await adapter.charge(ChargeRequest(amount_kopecks=100))
+    assert caught.value.code == "result_unknown"
+
+
+@pytest.mark.asyncio
+async def test_a_charge_still_on_its_first_step_after_step_two_is_unknown() -> None:
+    async with MockTerminal({
+        "Purchase": [{"method": "Purchase", **_OK_ACK}],
+        "GetStatus": [{**_IDLE, "status": "S08"}, _IDLE],
+        "GetLastResult": [_last_result("FIRST_STEP_COMPLETED")],
+    }) as mock:
+        adapter = SSITerminalAdapter(_registration(mock.port))
+        with pytest.raises(TerminalUnavailable) as caught:
+            await adapter.charge(ChargeRequest(amount_kopecks=100))
+    assert caught.value.code == "result_unknown"
+    assert [r["step"] for r in mock.requests if r.get("method") == "Purchase"] == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_a_refund_with_an_empty_result_is_unknown() -> None:
+    async with MockTerminal({
+        "Refund": [{"method": "Refund", **_OK_ACK}],
+        "GetStatus": [_IDLE],
+        "GetLastResult": [_last_result("")],
+    }) as mock:
+        adapter = SSITerminalAdapter(_registration(mock.port))
+        with pytest.raises(TerminalUnavailable) as caught:
+            await adapter.refund(RefundRequest(amount_kopecks=100, rrn="1"))
+    assert caught.value.code == "result_unknown"
+
+
+async def _outcome_on_path(path: str, raw: str):
+    """Drive one result-reading path with the terminal answering `raw`."""
+    responses: dict = {
+        "GetStatus": [_IDLE],
+        "GetLastResult": [_last_result(raw)],
+    }
+    if path == "final":
+        responses["GetStatus"] = [{**_IDLE, "status": "S08"}, _IDLE]
+        responses["GetLastResult"] = [
+            _last_result("FIRST_STEP_COMPLETED"), _last_result(raw),
+        ]
+    if path in ("single", "final"):
+        responses["Purchase"] = [{"method": "Purchase", **_OK_ACK}]
+    if path == "refund":
+        responses["Refund"] = [{"method": "Refund", **_OK_ACK}]
+    async with MockTerminal(responses) as mock:
+        adapter = SSITerminalAdapter(_registration(mock.port))
+        if path == "recovery":
+            return await adapter.get_last_result()
+        if path == "refund":
+            return await adapter.refund(RefundRequest(amount_kopecks=100, rrn="1"))
+        return await adapter.charge(ChargeRequest(amount_kopecks=100))
+
+
+_RESULT_PATHS = ["recovery", "single", "final", "refund"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _RESULT_PATHS)
+async def test_a_card_refusal_from_the_spec_is_declined(path: str) -> None:
+    result = await _outcome_on_path(path, "INSUFFICIENT_BALANCE")
+    assert result.status == "declined"
+    assert result.raw_transaction_result == "INSUFFICIENT_BALANCE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _RESULT_PATHS)
+async def test_an_operation_in_progress_is_unknown(path: str) -> None:
+    with pytest.raises(TerminalUnavailable) as caught:
+        await _outcome_on_path(path, "IN_PROGRESS")
+    assert caught.value.code == "result_unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["CONNECTION_TIMEOUT", "PRINTER_ERROR"])
+async def test_a_host_timeout_or_printer_error_is_unknown_not_declined(raw: str) -> None:
+    """A host timeout may follow an approval the terminal never heard back,
+    and a printer error may follow an approved charge: neither says the money
+    stayed put, so neither may be read as a refusal."""
+    with pytest.raises(TerminalUnavailable) as caught:
+        await _outcome_on_path("single", raw)
+    assert caught.value.code == "result_unknown"

@@ -6,9 +6,11 @@ real hardware — no device required:
 
   - SSI ECR JSON       Monobank / generic SSI            (ssi_terminal)
   - PrivatBank JSON    PrivatBank                        (privat_terminal)
-  - Printec PosAPI     Raiffeisen / PUMB                 (posapi_terminal)
   - BPOS1 / Light      Bank Pivdenny / Sense (Alfa)      (bpos_terminal)
   - Oschad ECR         Oschadbank                        (oschad_terminal)
+
+Printec PosAPI terminals have no emulator; tests/test_printec.py drives the
+adapter against a scripted fake terminal.
 
 `python -m emulator` lets you pick a bank at startup and switch banks while
 idle. Every Purchase pops an approve / decline / cancel menu.

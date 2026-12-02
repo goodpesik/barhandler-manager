@@ -35,7 +35,8 @@ from src.models.terminal import (
 from src.services.terminals.base import TerminalAdapter
 from src.services.terminals.bpos import BposTerminalAdapter
 from src.services.terminals.oschad import OschadTerminalAdapter
-from src.services.terminals.posapi import PosApiTerminalAdapter
+from src.services.terminals.printec import DEFAULT_TCP_PORT as PRINTEC_TCP_PORT
+from src.services.terminals.printec import PrintecPosApiAdapter
 from src.services.terminals.privatbank import PrivatBankTerminalAdapter
 from src.services.terminals.ssi import SSITerminalAdapter
 
@@ -54,8 +55,10 @@ class UnknownTerminal(Exception):
 #     units; those register as generic_ssi.
 #   - PrivatBank ECR JSON (TCP 2000, 0x00-terminated) — Ingenico/PAX/
 #     NEWLAND with Privat's JSON firmware.
-#   - Printec PosAPI (bridge, newline JSON) — Raiffeisen & PUMB Verifone
-#     terminals via the Printec service. Brands map here by default.
+#   - Printec PosAPI, direct LAN (TCP 5001, PosAPI frames + CRC-16) —
+#     Raiffeisen, PUMB and any other bank's Printec terminal. Every PosAPI
+#     kind maps here: the newline-JSON bridge model in `posapi.py` was never
+#     a protocol a real terminal or bridge speaks (PET-1718).
 #   - BPOS1 / BPOS Light (bridge, length-prefixed JSON) — Bank Pivdenny
 #     and Sense Bank (formerly Alfa) Ingenico terminals.
 #   - Oschadbank ECR (bridge, STX/ETX JSON).
@@ -67,10 +70,11 @@ _ADAPTER_FOR_KIND: Dict[TerminalKind, Type[TerminalAdapter]] = {
     TerminalKind.generic_ssi: SSITerminalAdapter,
     # PrivatBank
     TerminalKind.privat_pos: PrivatBankTerminalAdapter,
-    # Printec PosAPI
-    TerminalKind.raif_pos: PosApiTerminalAdapter,
-    TerminalKind.pumb_pos: PosApiTerminalAdapter,
-    TerminalKind.generic_posapi: PosApiTerminalAdapter,
+    # Printec PosAPI, direct to the terminal
+    TerminalKind.printec_pos: PrintecPosApiAdapter,
+    TerminalKind.pumb_pos: PrintecPosApiAdapter,
+    TerminalKind.raif_pos: PrintecPosApiAdapter,
+    TerminalKind.generic_posapi: PrintecPosApiAdapter,
     # BPOS
     TerminalKind.pivdenny_pos: BposTerminalAdapter,
     TerminalKind.sense_pos: BposTerminalAdapter,
@@ -78,6 +82,15 @@ _ADAPTER_FOR_KIND: Dict[TerminalKind, Type[TerminalAdapter]] = {
     # Oschadbank
     TerminalKind.oschad_pos: OschadTerminalAdapter,
 }
+
+
+#: Before the direct Printec adapter these kinds dialled a local JSON bridge on
+#: this port. Nothing speaks that model; the terminal itself listens on
+#: `PRINTEC_TCP_PORT`, so a stored registration is moved there on load.
+_POSAPI_BRIDGE_PORT = 8080
+_KINDS_MOVED_OFF_THE_BRIDGE = frozenset({
+    TerminalKind.pumb_pos, TerminalKind.raif_pos, TerminalKind.generic_posapi,
+})
 
 
 def _address_of(reg: TerminalRegistration) -> str:
@@ -308,6 +321,85 @@ class TerminalRegistry:
                 "the rewrite is tried again on a later start",
                 self.path, exc,
             )
+        try:
+            if self._move_posapi_off_the_bridge_port():
+                self._backup_once()
+                self.save()
+        except Exception as exc:  # noqa: BLE001 — same reason as above
+            logger.warning(
+                "%s not rewritten this start (Printec port move): %s — the "
+                "move holds in memory and is written on a later start",
+                self.path, exc,
+            )
+
+    def _move_posapi_off_the_bridge_port(self) -> bool:
+        """Point a Printec terminal saved with the old bridge port at the
+        terminal's own port.
+
+        Up to PET-1718 `pumb_pos`, `raif_pos` and `generic_posapi` dialled
+        a JSON bridge on 8080; now the adapter speaks to the terminal, which
+        listens on `PRINTEC_TCP_PORT`. Left alone, such a registration dials
+        8080 and every charge fails as unreachable. The port is part of the
+        network id, so a registration stored under the id computed from
+        the old port moves to the new one, and the old id keeps resolving
+        (a till still holding it is answered). An id we cannot account for
+        keeps its id and only gets the port. A terminal already registered
+        under the new id is left to the operator: two copies of one device.
+        Answers whether anything changed.
+        """
+        changed = False
+        moved: Dict[str, TerminalRegistration] = {}
+        rekeyed: list[tuple[TerminalRegistration, str, str]] = []
+        for stored_id, reg in self._registrations.items():
+            net = reg.descriptor.network
+            kind = TerminalKind(getattr(reg.kind, "value", reg.kind))
+            if (
+                kind not in _KINDS_MOVED_OFF_THE_BRIDGE
+                or net is None
+                or net.port != _POSAPI_BRIDGE_PORT
+            ):
+                moved[stored_id] = reg
+                continue
+            serial = reg.descriptor.serial
+            old_port_id = make_network_terminal_id(net.host, net.port, serial)
+            new_id = make_network_terminal_id(net.host, PRINTEC_TCP_PORT, serial)
+            rekey = stored_id == old_port_id
+            if rekey and new_id in self._registrations:
+                logger.warning(
+                    "terminal %s (%s, %s) stays on the old bridge port: the "
+                    "same terminal is already registered on port %s as %s — "
+                    "remove the old one from the dashboard",
+                    stored_id, kind.value, _address_of(reg), PRINTEC_TCP_PORT, new_id,
+                )
+                moved[stored_id] = reg
+                continue
+            reg.descriptor.network = net.model_copy(update={"port": PRINTEC_TCP_PORT})
+            changed = True
+            if not rekey:
+                logger.warning(
+                    "terminal %s (%s) moved from port %s to %s, the Printec "
+                    "terminal's own port; its id is kept",
+                    stored_id, kind.value, _POSAPI_BRIDGE_PORT, PRINTEC_TCP_PORT,
+                )
+                moved[stored_id] = reg
+                continue
+            reg.descriptor.id = new_id
+            moved[new_id] = reg
+            rekeyed.append((reg, stored_id, new_id))
+            logger.warning(
+                "terminal %s (%s) moved from port %s to %s, the Printec "
+                "terminal's own port; new id %s, the old id still resolves",
+                stored_id, kind.value, _POSAPI_BRIDGE_PORT, PRINTEC_TCP_PORT, new_id,
+            )
+        self._registrations = moved
+        # After the swap, so the old key no longer counts as a live
+        # registration claiming its own aliases.
+        for reg, old_id, new_id in rekeyed:
+            self._remember_old_id(reg, old_id, new_id)
+            for alias, target in list(self._legacy_ids.items()):
+                if target == old_id:
+                    self._remember_old_id(reg, alias, new_id)
+        return changed
 
     def _index_stored_known_ids(self) -> None:
         """Accept the ids a registration carries from its own past.

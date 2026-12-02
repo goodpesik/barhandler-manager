@@ -6,7 +6,7 @@ Byte-compatible with ``src/services/terminals/ssi.py``. Two-step Mono Purchase:
     GetLastResult    → transactionResult "FIRST_STEP_COMPLETED"
     Purchase step:2  → ack, GetStatus busy (S02) until the console operator
                        decides, then S00 (idle/done)
-    GetLastResult    → final APPROVED / DECLINED / CANCELLED
+    GetLastResult    → final APPROVED / DECLINED-ONLINE / CANCELLED
 
 Framing (SSI doc §1.3): STX(02 66 01) + LEN(2B big-endian, DATA only) +
 DATA(UTF-8 JSON) + LRC(1B), LRC = XOR of the DATA bytes.
@@ -204,7 +204,7 @@ class SSITerminalEmulator(BankEmulator):
         if decision == "c":
             return {"error": False, "params": {"transactionResult": "CANCELLED"}}
         return {"error": False, "params": {
-            "transactionResult": "DECLINED",
+            "transactionResult": "DECLINED-ONLINE",
             "responseCode": "05",
             "errorDescription": "Картку відхилено (емулятор)",
         }}

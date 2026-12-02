@@ -50,6 +50,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from src.services.terminals.ssi import DECLINED_RESULTS as SSI_DECLINED_RESULTS
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_PATH = Path("charge-claims.json")
@@ -125,13 +127,15 @@ def usable_key(key: Optional[str]) -> Optional[str]:
 
 #: Transaction outcomes that NAME a refusal: the card, the terminal or the
 #: bank said no, and no money was taken. `declined` on its own does not mean
-#: that — see `says_what_happened`.
+#: that — see `says_what_happened`. The SSI refusals (no funds, blocked card,
+#: PIN error and the rest of its table) come from the adapter's own list, so
+#: an SSI refusal without a response code still settles the claim.
 NAMED_DECLINE_RESULTS: frozenset[str] = frozenset({
     "DECLINED",
     "DECLINED_ONLINE",
     "DECLINED_OFFLINE",
     "REJECTED",
-})
+}) | SSI_DECLINED_RESULTS
 
 
 #: Codes that mean «approved», across every vocabulary in this tree: SSI and

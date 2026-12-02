@@ -227,3 +227,74 @@ def test_falls_back_when_pyobjc_missing(home, monkeypatch):
     mac_autostart.ensure_launch_agent()
 
     assert _plist(home).exists()
+
+
+# PET-1718 — an idle Mac on mains went to system sleep and the uplink flapped.
+from src.services import mac_keep_awake  # noqa: E402
+
+
+def test_keep_awake_holds_sleep_only_on_mains_and_only_for_our_pid():
+    """-s (AC power only, a laptop on battery still sleeps) and -w <our pid>
+    (the assertion dies with the manager)."""
+    assert mac_keep_awake.caffeinate_command(4242) == ["/usr/bin/caffeinate", "-s", "-w", "4242"]
+
+
+def test_keep_awake_starts_on_darwin_only_and_survives_a_failure(monkeypatch):
+    started = []
+    proc = type("Proc", (), {"pid": 7})()
+    monkeypatch.setattr(mac_keep_awake.subprocess, "Popen", lambda cmd, **kw: started.append(cmd) or proc)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert mac_keep_awake.hold_awake_on_mains() is None
+    assert started == []
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert mac_keep_awake.hold_awake_on_mains() is proc
+    assert started == [mac_keep_awake.caffeinate_command(mac_keep_awake.os.getpid())]
+
+    def boom(cmd, **kw):
+        raise FileNotFoundError(cmd[0])
+    monkeypatch.setattr(mac_keep_awake.subprocess, "Popen", boom)
+    assert mac_keep_awake.hold_awake_on_mains() is None
+
+
+def test_keep_awake_is_off_unless_the_config_says_true():
+    from src.config import _finalize
+
+    assert _finalize({})["mac_keep_awake"] is False
+    assert _finalize({"mac_keep_awake": "yes"})["mac_keep_awake"] is False
+    assert _finalize({"mac_keep_awake": True})["mac_keep_awake"] is True
+
+
+def test_keep_awake_setting_starts_and_stops_caffeinate(monkeypatch):
+    class Proc:
+        pid = 9
+        def __init__(self):
+            self.terminated = False
+        def poll(self):
+            return 0 if self.terminated else None
+        def terminate(self):
+            self.terminated = True
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(mac_keep_awake.subprocess, "Popen", lambda cmd, **kw: Proc())
+
+    assert mac_keep_awake.apply(None, False) is None
+    running = mac_keep_awake.apply(None, True)
+    assert isinstance(running, Proc)
+    assert mac_keep_awake.apply(running, True) is running  # no second caffeinate
+    assert mac_keep_awake.apply(running, False) is None
+    assert running.terminated is True
+
+
+def test_keep_awake_line_is_replaced_or_added_outside_the_uplink_block():
+    from src.routes.system import replace_keep_awake_in_config
+
+    text = "server:\n  port: 9999\n\nuplink:\n  enabled: false\n"
+    added = replace_keep_awake_in_config(text, True)
+    assert added.index("mac_keep_awake: true") < added.index("uplink:")
+    switched = replace_keep_awake_in_config(added, False)
+    assert "mac_keep_awake: false" in switched and "mac_keep_awake: true" not in switched
+    assert switched.count("mac_keep_awake") == 1

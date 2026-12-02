@@ -33,14 +33,14 @@
   | Monobank | SSI ECR JSON (Servus) | 3000 | `mono_pos` |
   | будь-який SSI-термінал | SSI ECR JSON | 3000 | `generic_ssi` |
   | ПриватБанк | PrivatBank ECR JSON | 2000 | `privat_pos` |
-  | Райффайзен / ПУМБ | Verifone Printec PosAPI | 8080¹ | `raif_pos` / `pumb_pos` |
+  | Райффайзен / ПУМБ / інші Printec | Verifone Printec PosAPI | 5001 | `raif_pos` / `pumb_pos` / `printec_pos` / `generic_posapi` |
   | Банк Південний / Sense (Альфа) | BPOS1 / BPOS Light | 8888¹ | `pivdenny_pos` / `sense_pos` |
   | Ощадбанк | Oschad ECR | 7777¹ | `oschad_pos` |
 
-  ¹ Printec/BPOS/Ощад інтегруються через локальний **міст** (Printec-сервіс / СОТА Агент / банківський ECR-драйвер) поруч із менеджером — адаптер вказує на `host:port` мосту.
+  ¹ BPOS/Ощад інтегруються через локальний **міст** (СОТА Агент / банківський ECR-драйвер) поруч із менеджером — адаптер вказує на `host:port` мосту. Термінали Printec PosAPI менеджер веде напряму по LAN (TCP 5001), без моста; термінал цих видів, збережений з портом 8080, під час старту переноситься на 5001.
 - Discover у LAN по всіх портах, реєстрація прямо з дашборду, мультимерчантні термінали з псевдонімами
 - Проведення оплат, скасування, парсинг фіскального ID для ПриватБанку з активованою "Касою"
-- **Увага:** «бренд банку ≠ один протокол». Райф/ПУМБ переважно Printec PosAPI, але частина Android-юнітів говорить SSI — такий реєструйте як `generic_ssi`. Wire-формати Printec/BPOS/Ощад — партнерські (не публічні); наші адаптери — узгоджена модель, перевірена локальним емулятором (`python -m emulator`), місця під реальні доки позначені `# SPEC:`.
+- **Увага:** «бренд банку ≠ один протокол». Райф/ПУМБ переважно Printec PosAPI, але частина Android-юнітів говорить SSI — такий реєструйте як `generic_ssi`. Wire-формати Printec/BPOS/Ощад — партнерські (не публічні); адаптери BPOS/Ощад — узгоджена модель, перевірена локальним емулятором (`python -m emulator`), адаптер Printec — тестами проти скриптованого термінала; місця під реальні доки позначені `# SPEC:`.
 
 **Веб-дашборд**
 - `http://localhost:9999/` — live статус принтерів і терміналів, без авторизації
@@ -266,14 +266,14 @@ Local HTTP bridge between a browser-based POS app and hardware on the same machi
   | Monobank | SSI ECR JSON (Servus) | 3000 | `mono_pos` |
   | any SSI terminal | SSI ECR JSON | 3000 | `generic_ssi` |
   | PrivatBank | PrivatBank ECR JSON | 2000 | `privat_pos` |
-  | Raiffeisen / PUMB | Verifone Printec PosAPI | 8080¹ | `raif_pos` / `pumb_pos` |
+  | Raiffeisen / PUMB / other Printec | Verifone Printec PosAPI | 5001 | `raif_pos` / `pumb_pos` / `printec_pos` / `generic_posapi` |
   | Bank Pivdenny / Sense (Alfa) | BPOS1 / BPOS Light | 8888¹ | `pivdenny_pos` / `sense_pos` |
   | Oschadbank | Oschad ECR | 7777¹ | `oschad_pos` |
 
-  ¹ Printec/BPOS/Oschad integrate through a local **bridge** (Printec service / СОТА Агент / bank ECR driver) next to the manager — the adapter points at the bridge's `host:port`.
+  ¹ BPOS/Oschad integrate through a local **bridge** (СОТА Агент / bank ECR driver) next to the manager — the adapter points at the bridge's `host:port`. Printec PosAPI terminals are driven directly over the LAN (TCP 5001), with no bridge; a terminal of these kinds saved with port 8080 is moved to 5001 on start.
 - LAN discovery across all ports, register straight from the dashboard, multi-merchant terminals with nicknames
 - Charges, cancellation, fiscal-ID parsing for PrivatBank merchants with "Каса" activated
-- **Note:** "bank brand ≠ one protocol". Raif/PUMB are mostly Printec PosAPI, but some Android units speak SSI — register those as `generic_ssi`. The Printec/BPOS/Oschad wire formats are partner-gated (not public); our adapters are a best-effort model validated by the bundled emulator (`python -m emulator`), with real-doc gaps marked `# SPEC:`.
+- **Note:** "bank brand ≠ one protocol". Raif/PUMB are mostly Printec PosAPI, but some Android units speak SSI — register those as `generic_ssi`. The Printec/BPOS/Oschad wire formats are partner-gated (not public); the BPOS/Oschad adapters are a best-effort model validated by the bundled emulator (`python -m emulator`), the Printec adapter by tests against a scripted terminal; real-doc gaps are marked `# SPEC:`.
 
 **Web dashboard**
 - `http://localhost:9999/` — live printer and terminal status, no auth required
