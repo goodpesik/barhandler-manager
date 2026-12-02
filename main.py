@@ -230,6 +230,12 @@ if __name__ == "__main__":
     from src.services.mac_autostart import ensure_launch_agent
     ensure_launch_agent()
 
+    # PET-1718 — an idle Mac on mains power went to system sleep and took the
+    # manager (devices, uplink, remote diagnostics) down with it. Hold the
+    # macOS "no system sleep on AC power" assertion for as long as we run.
+    from src.services.mac_keep_awake import hold_awake_on_mains
+    _keep_awake = hold_awake_on_mains()
+
     # BH-150 — перший запуск мак-збірки відкриває дашборд, щоб було видно, що
     # вона встановилась і працює: іконки в доку немає, вікна немає, і без цього
     # людина не має жодної ознаки життя. Один раз за життя інсталяції.

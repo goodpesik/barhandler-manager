@@ -227,3 +227,32 @@ def test_falls_back_when_pyobjc_missing(home, monkeypatch):
     mac_autostart.ensure_launch_agent()
 
     assert _plist(home).exists()
+
+
+# PET-1718 — an idle Mac on mains went to system sleep and the uplink flapped.
+from src.services import mac_keep_awake  # noqa: E402
+
+
+def test_keep_awake_holds_sleep_only_on_mains_and_only_for_our_pid():
+    """-s (AC power only, a laptop on battery still sleeps) and -w <our pid>
+    (the assertion dies with the manager)."""
+    assert mac_keep_awake.caffeinate_command(4242) == ["/usr/bin/caffeinate", "-s", "-w", "4242"]
+
+
+def test_keep_awake_starts_on_darwin_only_and_survives_a_failure(monkeypatch):
+    started = []
+    proc = type("Proc", (), {"pid": 7})()
+    monkeypatch.setattr(mac_keep_awake.subprocess, "Popen", lambda cmd, **kw: started.append(cmd) or proc)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert mac_keep_awake.hold_awake_on_mains() is None
+    assert started == []
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert mac_keep_awake.hold_awake_on_mains() is proc
+    assert started == [mac_keep_awake.caffeinate_command(mac_keep_awake.os.getpid())]
+
+    def boom(cmd, **kw):
+        raise FileNotFoundError(cmd[0])
+    monkeypatch.setattr(mac_keep_awake.subprocess, "Popen", boom)
+    assert mac_keep_awake.hold_awake_on_mains() is None
