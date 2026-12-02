@@ -514,14 +514,22 @@ def _printec_target(args: dict, allowed: set[str]) -> tuple[Optional[tuple[str, 
 def _answer_output(answer) -> dict:
     from src.services.terminals.printec import response_name
 
-    shown = {k: v for k, v in answer.params.items() if k not in _PRINTEC_HIDDEN}
-    return {"answer": response_name(answer.code), "params": shown}
+    shown = {k: v for k, v in answer.params.items() if k in _PRINTEC_SHOWN}
+    withheld = sorted(k for k in answer.params if k not in _PRINTEC_SHOWN)
+    return {"answer": response_name(answer.code), "params": shown, "withheld": withheld}
 
 
-#: Card and cardholder data never leave the till through a diagnostic.
-_PRINTEC_HIDDEN = frozenset({
-    "card_pan", "card_exp", "card_holder", "track1", "track2", "track3",
-    "pan_sha256", "card_id_nmb", "print",
+#: Reply fields a diagnostic may show: the operation, the bank and the
+#: terminal. Everything else — card and cardholder data, keys, receipts, and
+#: any field not named here — is withheld, only its name is reported.
+_PRINTEC_SHOWN = frozenset({
+    "amount", "currency", "profile", "receipt", "rrn", "trans_rcpt",
+    "approval", "status", "status_code", "action", "action_name", "mtid",
+    "date_time", "msg_title", "msg_body", "msg_break", "merchant_id",
+    "terminal_id", "soft_ver", "pos_serial", "bank_acquir", "payment_sys",
+    "card_type", "host_code", "host_name", "host_state", "orig_amount",
+    "tips", "cshbk_amount", "debit_nmb", "debit_amount", "cred_nmb",
+    "cred_amount", "cancl_nmb", "cancl_amount",
 })
 
 

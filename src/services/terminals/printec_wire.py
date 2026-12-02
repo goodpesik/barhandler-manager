@@ -55,9 +55,9 @@ MIN_FRAME_LEN = HEADER_LEN + LEN_OVERHEAD + len(LINK_PAYLOAD)
 MAX_LEN = 0xFFFF
 
 KEY_WIDTH = 12
-#: The OEM code page of a Ukrainian Windows (CharToOemBuff on the vendor side):
-#: CP866 plus the Ukrainian letters Ґ Є І Ї, which plain CP866 cannot carry.
-TEXT_ENCODING = "cp1125"
+#: Text values are CP866, as the specification names it (CharToOemBuff on the
+#: vendor side). Not yet confirmed on a live terminal; what we send is ASCII.
+TEXT_ENCODING = "cp866"
 MAX_SEQ = 999
 MAX_SESSION = 999_999
 #: A long reply is split over several data frames; every part but the last

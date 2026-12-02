@@ -248,9 +248,11 @@ table their hardware understands.
 
 ## Printec PosAPI terminals
 
-Kinds `printec_pos` («Printec (PosAPI)») and `pumb_pos` (ПУМБ) talk to the
-terminal directly over the LAN, TCP port 5001 by default. `raif_pos` and
-`generic_posapi` keep the local JSON bridge on port 8080.
+Kinds `printec_pos` («Printec (PosAPI)»), `pumb_pos` (ПУМБ), `raif_pos`
+(Райффайзен) and `generic_posapi` talk to the terminal directly over the LAN,
+TCP port 5001 by default. A terminal of these kinds saved with port 8080 (the
+local JSON bridge of earlier versions, no longer supported) is moved to port
+5001 when the manager starts; its old id keeps resolving.
 
 Registration (`POST /terminal/register-manual`): `host`, `port`, `kind`,
 `nickname`, optional `default_merchant_id` — the terminal's authorization
@@ -265,7 +267,7 @@ only merchant; a `merchant_id` sent with a charge or refund overrides it.
 | `POST /terminal/refund`, `extras.operation = "Void"` | `invoice_num` | cancels a payment of the current day; without `invoice_num` → `missing_invoice_num` |
 | `POST /terminal/refund`, `extras.operation = "PartialVoid"` | `amount_kopecks`, `invoice_num` | partial cancel within the current day |
 | `POST /terminal/{id}/cancel` | — | interrupts the running operation when the terminal still allows it |
-| `GET /terminal/{id}/last-result?transaction_uid=` | — | status of the operation started with that uid on this manager since its start; `result_unknown` when the manager has no record of it |
+| `GET /terminal/{id}/last-result?transaction_uid=` | — | the operation started with that uid on this manager, as the terminal's journal of successful operations holds it (the record survives a manager restart); `result_unknown` when the manager has no record of it or the terminal does not find it — not found is not a refusal: the day may have been closed or the operation may still be running, so check the terminal before charging again |
 | `POST /terminal/{id}/close-day` | — | closes the day for the registered profile, or for every bank host when none is set; returns `{status, answer, receipt}` |
 
 Remote diagnostics (uplink commands; none of them moves money):
@@ -276,7 +278,16 @@ Remote diagnostics (uplink commands; none of them moves money):
 | `terminal_probe_protocol` | `ip`, `port`, `protocol: "printec"` | same check as `printec_probe` |
 | `printec_echo` | `ip`, `port`, `profile` | the terminal checks its connection to the bank |
 | `printec_status` | `ip`, `port`, `trans_id` | status of a journalled operation by the terminal's id (default: the last one seen) |
-| `terminal_debug_log` | `ip`, `port`, `enabled: "on" \| "off"` | logs every frame to and from that terminal in hex, card data masked, until switched off or the manager restarts |
+| `terminal_debug_log` | `ip`, `port`, `enabled: "on" \| "off"` | logs every frame to and from that terminal in hex, card data masked, until switched off, two hours pass or the manager restarts |
+
+`printec_echo` and `printec_status` show only the operation, bank and terminal
+fields of the reply; every other field is withheld and only its name is listed
+under `withheld`.
+
+A card operation with no final answer within two minutes fails with `timeout`;
+the manager sends BREAK to the terminal, but the operation may still have
+completed, so the key stays claimed and the terminal is checked before charging
+again.
 
 ## Phase 2 transports (already scaffolded)
 

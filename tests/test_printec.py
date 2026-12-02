@@ -46,11 +46,12 @@ def test_frames_match_the_reference_vectors():
 
 
 def test_frame_and_payload_round_trip_with_cyrillic_text():
-    payload = wire.encode_payload(3, {"status": "Відмова", "rrn": "123456789012"})
+    payload = wire.encode_payload(3, {"status": "Помилка Є", "rrn": "123456789012"})
+    assert "Є".encode("cp866") in payload and b"\xf2" in payload  # CP866, as the specification names it
     raw = wire.build_frame(wire.FRAME_DATA, 777, 12, payload, direction=wire.DIRECTION_TERMINAL)
     frame = wire.parse_frame(raw)
     assert (frame.kind, frame.direction, frame.session, frame.seq) == (1, 2, 777, 12)
-    assert wire.decode_payload(frame.payload) == (3, {"rrn": "123456789012", "status": "Відмова"})
+    assert wire.decode_payload(frame.payload) == (3, {"rrn": "123456789012", "status": "Помилка Є"})
 
 
 def test_parse_rejects_a_damaged_frame():
@@ -86,13 +87,16 @@ class FakeTerminal:
     """Scripted terminal. `script` = payloads sent after the request's ACK."""
 
     def __init__(self, script=(), *, enq_reply="ack", session_offset=0,
-                 drop_after_request=False, damage_first=False, resend_first=False):
+                 drop_after_request=False, damage_first=False, resend_first=False,
+                 linger=False):
         self.script = list(script)
         self.enq_reply = enq_reply
         self.session_offset = session_offset
         self.drop_after_request = drop_after_request
         self.damage_first = damage_first
         self.resend_first = resend_first
+        #: After the script, stay connected and record what the host sends.
+        self.linger = linger
         self.requests: list[tuple[int, dict]] = []
         self.host_frames: list[wire.Frame] = []
         self.connections = 0
@@ -133,7 +137,12 @@ class FakeTerminal:
             if self.drop_after_request:
                 return
             self._send(writer, wire.FRAME_ACK, request.session, request.seq)
-            for seq, payload in enumerate(self.script, start=1):
+            seq = 0
+            for payload in self.script:
+                if isinstance(payload, float):  # a pause before the next reply
+                    await asyncio.sleep(payload)
+                    continue
+                seq += 1
                 raw = wire.build_frame(wire.FRAME_DATA, request.session + self.session_offset,
                                        seq, payload, direction=wire.DIRECTION_TERMINAL)
                 if self.damage_first and seq == 1:
@@ -151,6 +160,8 @@ class FakeTerminal:
                     writer.write(raw)
                     await writer.drain()
                     await self._await_host_ack(reader, seq)
+            if self.linger:
+                await self._await_host_ack(reader, -1)  # until the host hangs up
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
@@ -183,7 +194,7 @@ def _run(terminal: FakeTerminal, body):
 @pytest.fixture(autouse=True)
 def _fresh_state(monkeypatch):
     monkeypatch.setattr(printec, "_RECOVERY", printec._Recovery())
-    monkeypatch.setattr(printec, "_FRAME_LOG", set())
+    monkeypatch.setattr(printec, "_FRAME_LOG", {})
     monkeypatch.setattr(printec, "_ACTIVE_LINKS", {})
     monkeypatch.setattr(printec, "ACK_TIMEOUT_S", 0.5)
 
@@ -227,12 +238,12 @@ def test_purchase_approved_maps_the_result_and_acks_every_terminal_frame():
 
 def test_decline_and_break_are_final_answers():
     decline = FakeTerminal([_reply(wire.Response.DECLINE, host_code="05", status_code="1",
-                                   status="Відмовлено")])
+                                   status="Помилка")])
     result = _run(decline, lambda port: PrintecPosApiAdapter(_reg(port)).charge(
         ChargeRequest(amount_kopecks=100)))
     assert result.status == "declined"
     assert (result.raw_transaction_result, result.response_code, result.error_code) == ("DECLINED", "05", "1")
-    assert result.error_message == "Відмовлено"
+    assert result.error_message == "Помилка"
 
     broken = FakeTerminal([_reply(wire.Response.BREAK)])
     result = _run(broken, lambda port: PrintecPosApiAdapter(_reg(port)).charge(
@@ -366,15 +377,74 @@ def test_recovery_asks_status_with_the_terminal_id_seen_for_that_uid():
     assert unknown_code == "result_unknown"
 
 
-def test_status_not_found_does_not_name_a_refusal():
-    from src.services.charge_claim import says_what_happened
-
+@pytest.mark.parametrize("answer", [wire.Response.BREAK, wire.Response.DECLINE])
+def test_status_not_found_is_unknown_never_a_refusal(answer):
+    # Not in the journal: day closed, still running, or never approved.
     printec._RECOVERY.by_uid["uid-9"] = "999"
-    terminal = FakeTerminal([_reply(wire.Response.BREAK)])
-    result = _run(terminal, lambda port: PrintecPosApiAdapter(_reg(port)).get_last_result(
-        transaction_uid="uid-9"))
-    assert result.status == "declined"
-    assert says_what_happened(result.model_dump()) is False
+    terminal = FakeTerminal([_reply(answer)])
+    with pytest.raises(TerminalUnavailable) as caught:
+        _run(terminal, lambda port: PrintecPosApiAdapter(_reg(port)).get_last_result(
+            transaction_uid="uid-9"))
+    assert caught.value.code == "result_unknown"
+
+
+def test_recovery_id_is_on_disk_before_the_identifier_is_acked(tmp_path, monkeypatch):
+    path = tmp_path / "printec-recovery.json"
+    printec.use_recovery_file(path)
+    terminal = FakeTerminal([_reply(wire.Response.IDENTIFIER, receipt="777")])
+    seen_before_ack = []
+    real_ack = printec._Link._ack
+
+    async def ack_after_reading_the_disk(link, frame):
+        reloaded = printec._Recovery(path=path)
+        reloaded.load()
+        seen_before_ack.append(reloaded.lookup(("127.0.0.1", 0), "uid-7"))
+        await real_ack(link, frame)
+    monkeypatch.setattr(printec._Link, "_ack", ack_after_reading_the_disk)
+
+    with pytest.raises(TerminalUnavailable):
+        _run(terminal, lambda port: PrintecPosApiAdapter(_reg(port)).charge(
+            ChargeRequest(amount_kopecks=100, transaction_uid="uid-7")))
+    assert seen_before_ack == ["777"]
+
+
+def test_a_timeout_reply_is_waited_through_not_broken():
+    terminal = FakeTerminal([_reply(wire.Response.TIMEOUT), _reply(wire.Response.CONFIRM, rrn="5")])
+    result = _run(terminal, lambda port: PrintecPosApiAdapter(_reg(port)).charge(
+        ChargeRequest(amount_kopecks=100)))
+    assert result.status == "ok"
+    assert (wire.Action.BREAK, {}) not in terminal.requests
+
+
+def test_keepalive_extends_the_wait_for_the_answer(monkeypatch):
+    monkeypatch.setattr(printec, "CARD_ANSWER_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(printec, "KEEPALIVE_EXTENSION_S", 1.5)
+    terminal = FakeTerminal([_reply(wire.Response.KEEPALIVE), 0.6,
+                             _reply(wire.Response.CONFIRM, rrn="5")])
+    result = _run(terminal, lambda port: PrintecPosApiAdapter(_reg(port)).charge(
+        ChargeRequest(amount_kopecks=100)))
+    assert result.status == "ok"
+
+
+def test_giving_up_on_the_answer_sends_break_and_keeps_the_key(monkeypatch):
+    monkeypatch.setattr(printec, "CARD_ANSWER_TIMEOUT_S", 0.3)
+    terminal = FakeTerminal([_reply(wire.Response.IDENTIFIER, receipt="1")], linger=True)
+    with pytest.raises(TerminalUnavailable) as caught:
+        _run(terminal, lambda port: PrintecPosApiAdapter(_reg(port)).charge(
+            ChargeRequest(amount_kopecks=100)))
+    assert caught.value.code == "timeout"
+    assert caught.value.nothing_sent is False
+    assert (wire.Action.BREAK, {}) in terminal.requests
+
+
+def test_recovery_file_survives_a_restart(tmp_path):
+    path = tmp_path / "printec-recovery.json"
+    first = printec._Recovery(path=path)
+    first.remember(("10.0.0.5", 5001), "uid-1", "555")
+    restarted = printec._Recovery(path=path)
+    restarted.load()
+    assert restarted.lookup(("10.0.0.5", 5001), "uid-1") == "555"
+    assert restarted.lookup(("10.0.0.5", 5001), None) == "555"
 
 
 def test_refund_operations_build_their_own_requests():
@@ -453,10 +523,13 @@ def test_printec_echo_and_status_send_only_their_own_actions():
     assert out["ok"] is True and json.loads(out["output"])["answer"] == "CONFIRM"
     assert echo.requests == [(0x005, {"profile": "P0006366"})]
 
-    status = FakeTerminal([_reply(wire.Response.CONFIRM, rrn="1", card_pan="411111******1111")])
+    status = FakeTerminal([_reply(wire.Response.CONFIRM, rrn="1", card_pan="411111******1111",
+                                  card_cvv2="123", mac_key="K")])
     out = _diag(status, "printec_status", trans_id="555")
     assert status.requests == [(0x003, {"receipt": "555"})]
-    assert "card_pan" not in json.loads(out["output"])["params"]
+    shown = json.loads(out["output"])
+    assert shown["params"] == {"rrn": "1"}  # only fields named as safe to show
+    assert shown["withheld"] == ["card_cvv2", "card_pan", "mac_key"]
 
 
 @pytest.mark.parametrize("cmd, args", [
@@ -498,3 +571,12 @@ def test_debug_log_switch_logs_masked_frames_only_while_on(caplog):
     assert len(while_on) == 6
     assert all("4111111111111111".encode().hex() not in m for m in while_on)
     assert after_off == while_on
+
+
+def test_debug_log_switches_itself_off_when_its_time_runs_out(monkeypatch):
+    monkeypatch.setattr(printec, "FRAME_LOG_TTL_S", 60.0)
+    printec.set_frame_logging("10.0.0.5", 5001, True)
+    assert printec.frame_logging_enabled("10.0.0.5", 5001) is True
+    monkeypatch.setattr(printec, "FRAME_LOG_TTL_S", -1.0)
+    printec.set_frame_logging("10.0.0.5", 5001, True)
+    assert printec.frame_logging_enabled("10.0.0.5", 5001) is False

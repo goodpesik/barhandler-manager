@@ -57,6 +57,7 @@ def config(tmp_registry: Path, tmp_terminal_registry: Path, tmp_path: Path) -> d
             # test as well: a claim leaking between tests would refuse a
             # charge that nothing had started.
             "charge_claims_path": str(tmp_path / "charge-claims.json"),
+            "printec_recovery_path": str(tmp_path / "printec-recovery.json"),
         },
     }
 

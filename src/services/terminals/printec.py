@@ -15,7 +15,10 @@ Recovery after a dropped link: the terminal journals every successful
 operation of the day by its transaction id, and STATUS with that id returns
 the journalled result. The id only reaches us in the IDENTIFIER message of
 the operation itself, so it is remembered per terminal and per our
-transaction uid for `get_last_result`.
+transaction uid for `get_last_result` — in a file (`use_recovery_file`),
+written BEFORE the IDENTIFIER is acknowledged: the terminal goes to the bank
+only after that ACK, so a restart can never lose the id of an operation that
+may have moved money.
 
 "Merchant" on this adapter is the Printec authorization profile (the
 processing centre's terminal id, e.g. "P0006366"): needed only when the
@@ -26,10 +29,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 import random
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Callable, Optional
 
 from src.models.terminal import (
@@ -42,6 +48,7 @@ from src.models.terminal import (
     TerminalTransport,
     make_network_terminal_id,
 )
+from src.devices.station_text import write_station_json
 from src.services.terminals.base import (
     MerchantInfo,
     TerminalAdapter,
@@ -78,6 +85,13 @@ CONNECT_TIMEOUT_S = 3.0
 ACK_TIMEOUT_S = 3.0
 #: Card operations: the cardholder may take a minute or more on chip + PIN.
 CARD_ANSWER_TIMEOUT_S = 120.0
+#: A KEEPALIVE says the terminal is still working: the wait for the final
+#: answer is pushed to at least this far ahead of it...
+KEEPALIVE_EXTENSION_S = 30.0
+#: ...but never more than this past the original deadline.
+MAX_KEEPALIVE_EXTRA_S = 120.0
+#: Time given to the best-effort BREAK sent when we stop waiting.
+BREAK_ON_GIVE_UP_S = 1.0
 #: Close day talks to every bank host the terminal is set up for.
 CLOSE_DAY_TIMEOUT_S = 180.0
 SERVICE_ANSWER_TIMEOUT_S = 30.0
@@ -85,6 +99,9 @@ SERVICE_ANSWER_TIMEOUT_S = 30.0
 MAX_BAD_FRAMES = 3
 #: Our transaction uids remembered for recovery; older ones are dropped.
 MAX_REMEMBERED_UIDS = 200
+#: The frame log switches itself off after this long, so a forgotten switch
+#: does not keep logging every operation of the shop.
+FRAME_LOG_TTL_S = 2 * 3600.0
 
 REFUND_OPERATIONS = ("Refund", "Void", "PartialVoid")
 
@@ -126,12 +143,59 @@ class LinkCheck:
         }
 
 
+def _address_key(address: tuple[str, int]) -> str:
+    return f"{address[0]}:{address[1]}"
+
+
 @dataclass
 class _Recovery:
-    """Terminal transaction ids seen in IDENTIFIER messages, in memory."""
+    """Terminal transaction ids seen in IDENTIFIER messages.
 
+    Kept in `path` when one is set, so `get_last_result` still knows the id
+    after a restart. A file that cannot be written does not stop the sale:
+    the id is kept in memory and the failure is logged at ERROR."""
+
+    path: Optional[Path] = None
     last_by_address: dict[tuple[str, int], str] = field(default_factory=dict)
     by_uid: "OrderedDict[str, str]" = field(default_factory=OrderedDict)
+
+    def load(self) -> None:
+        if self.path is None or not self.path.exists():
+            return
+        try:
+            stored = json.loads(self.path.read_text(encoding="utf-8"))
+            by_uid = {str(k): str(v) for k, v in stored.get("by_uid", {}).items()}
+            last = {}
+            for key, trans_id in stored.get("last_by_address", {}).items():
+                host, _, port = str(key).rpartition(":")
+                last[(host, int(port))] = str(trans_id)
+        except Exception as exc:  # noqa: BLE001 — a bad file must not stop the start
+            logger.warning(
+                "[printec] %s unreadable, recovery starts empty: %s", self.path, exc,
+            )
+            return
+        self.by_uid = OrderedDict(by_uid)
+        self.last_by_address = last
+        logger.info(
+            "[printec] recovery ids loaded: %d operation(s) from %s",
+            len(self.by_uid), self.path,
+        )
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        payload = {
+            "by_uid": dict(self.by_uid),
+            "last_by_address": {_address_key(a): t for a, t in self.last_by_address.items()},
+        }
+        try:
+            write_station_json(self.path, payload)
+        except Exception as exc:  # noqa: BLE001 — see the class docstring
+            logger.error(
+                "[printec] terminal transaction id not written to %s, held in "
+                "memory only — after a restart the operation can only be "
+                "checked at the terminal: %s", self.path, exc,
+            )
 
     def remember(self, address: tuple[str, int], uid: Optional[str], trans_id: str) -> None:
         self.last_by_address[address] = trans_id
@@ -140,6 +204,7 @@ class _Recovery:
             self.by_uid.move_to_end(uid)
             while len(self.by_uid) > MAX_REMEMBERED_UIDS:
                 self.by_uid.popitem(last=False)
+        self._save()
 
     def lookup(self, address: tuple[str, int], uid: Optional[str]) -> Optional[str]:
         """The id to ask STATUS about. A uid we never saw has no id: falling
@@ -150,28 +215,49 @@ class _Recovery:
 
 
 _RECOVERY = _Recovery()
+
+
+def use_recovery_file(path: Path) -> None:
+    """Keep the recovery ids in `path` and read back what it holds."""
+    global _RECOVERY
+    recovery = _Recovery(path=path)
+    recovery.load()
+    _RECOVERY = recovery
+
+
 #: The session currently running on each terminal, so `cancel()` (a separate
 #: request) can send BREAK inside it.
 _ACTIVE_LINKS: dict[tuple[str, int], "_Link"] = {}
-#: Terminals whose every frame is logged (card data masked) — switched by the
-#: `terminal_debug_log` diagnostic. In memory: a restart switches it off.
-_FRAME_LOG: set[tuple[str, int]] = set()
+#: Terminals whose every frame is logged (card data masked), with the moment
+#: the logging ends — switched by the `terminal_debug_log` diagnostic. In
+#: memory: a restart switches it off, and so does `FRAME_LOG_TTL_S`.
+_FRAME_LOG: dict[tuple[str, int], float] = {}
 
 
 def set_frame_logging(host: str, port: int, enabled: bool) -> None:
     if enabled:
-        _FRAME_LOG.add((host, port))
+        _FRAME_LOG[(host, port)] = time.monotonic() + FRAME_LOG_TTL_S
     else:
-        _FRAME_LOG.discard((host, port))
-    logger.info("[printec] %s:%s frame logging %s", host, port, "on" if enabled else "off")
+        _FRAME_LOG.pop((host, port), None)
+    logger.info(
+        "[printec] %s:%s frame logging %s", host, port,
+        f"on for {FRAME_LOG_TTL_S:.0f} s" if enabled else "off",
+    )
 
 
 def frame_logging_enabled(host: str, port: int) -> bool:
-    return (host, port) in _FRAME_LOG
+    until = _FRAME_LOG.get((host, port))
+    if until is None:
+        return False
+    if time.monotonic() < until:
+        return True
+    _FRAME_LOG.pop((host, port), None)
+    logger.info("[printec] %s:%s frame logging off: its time ran out", host, port)
+    return False
 
 
 def _log_frame(address: tuple[str, int], direction: str, raw: bytes) -> None:
-    if address in _FRAME_LOG:
+    if frame_logging_enabled(*address):
         logger.info("[printec] %s:%s %s %s", address[0], address[1], direction, describe_frame(raw))
 
 
@@ -271,6 +357,20 @@ class _Link:
         """ACTION_BREAK inside this session; its ACK is skipped by `collect`."""
         await self._write(FRAME_DATA, self._take_seq(), encode_payload(Action.BREAK, {}))
 
+    async def break_on_give_up(self) -> bool:
+        """Best-effort BREAK when we stop waiting for the final answer, so the
+        terminal does not finish an operation nobody is listening to any
+        more. Whether it took effect is unknown; never raises."""
+        try:
+            await asyncio.wait_for(self.send_break(), timeout=BREAK_ON_GIVE_UP_S)
+        except (OSError, asyncio.TimeoutError) as exc:
+            logger.warning("[printec] %s BREAK after the timeout not sent (%r)", self.label, exc)
+            return False
+        return True
+
+    async def _ack(self, frame: Frame) -> None:
+        await self._write(FRAME_ACK, frame.seq, LINK_PAYLOAD)
+
     async def _reject_damaged(self, raw_seq: int, bad_frames: int, exc: FrameError) -> None:
         if bad_frames > MAX_BAD_FRAMES:
             raise exc
@@ -278,8 +378,9 @@ class _Link:
         await self._write(FRAME_NAK, raw_seq, LINK_PAYLOAD)
 
     async def _next_data_frame(self, deadline: float) -> Frame:
-        """The next data frame of the terminal, ACKed. Our own BREAK's ACK
-        and damaged frames (NAKed) are consumed here."""
+        """The next data frame of the terminal, NOT yet ACKed — the caller
+        ACKs it once it has dealt with it. Our own BREAK's ACK and damaged
+        frames (NAKed) are consumed here."""
         loop = asyncio.get_running_loop()
         bad_frames = 0
         while True:
@@ -295,7 +396,6 @@ class _Link:
                 continue
             self._check_session(frame)
             if frame.kind == FRAME_DATA:
-                await self._write(FRAME_ACK, frame.seq, LINK_PAYLOAD)
                 return frame
             if frame.kind == FRAME_NAK:
                 logger.warning("[printec] %s terminal refused our frame seq %s", self.label, frame.seq)
@@ -304,31 +404,48 @@ class _Link:
         self, timeout: float, on_identifier: Callable[[str], None],
     ) -> Answer:
         """Read until the final answer, reacting to progress on the way."""
-        deadline = asyncio.get_running_loop().time() + timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        latest_deadline = deadline + MAX_KEEPALIVE_EXTRA_S
         parts: dict[str, str] = {}
         last_seq: Optional[int] = None
         trans_id: Optional[str] = None
         while True:
             frame = await self._next_data_frame(deadline)
             if frame.seq == last_seq:
-                continue  # resent because our ACK was lost; already handled
+                # Resent because our ACK was lost; already handled.
+                await self._ack(frame)
+                continue
             last_seq = frame.seq
             code, params = decode_payload(frame.payload)
             _merge_parts(parts, params)
             if CONTINUED_KEY in params:
+                await self._ack(frame)
                 continue
             params, parts = parts, {}
-            if code in FINAL_RESPONSES:
-                return Answer(code=code, params=params, trans_id=trans_id)
             if code == Response.IDENTIFIER:
                 trans_id = params.get("receipt") or trans_id
                 if trans_id:
+                    # Recorded before the ACK: the terminal goes to the bank
+                    # only once the IDENTIFIER is delivered.
                     on_identifier(trans_id)
-            elif code in (Response.MESSAGE, Response.KEEPALIVE):
+            await self._ack(frame)
+            if code in FINAL_RESPONSES:
+                return Answer(code=code, params=params, trans_id=trans_id)
+            if code == Response.IDENTIFIER:
+                continue
+            if code == Response.MESSAGE:
                 logger.info(
                     "[printec] %s terminal says: %s %s", self.label,
                     params.get("msg_title", ""), params.get("msg_body", ""),
                 )
+            elif code == Response.KEEPALIVE:
+                deadline = min(max(deadline, loop.time() + KEEPALIVE_EXTENSION_S), latest_deadline)
+                logger.info("[printec] %s terminal is still working (KEEPALIVE)", self.label)
+            elif code == Response.TIMEOUT:
+                # The specification: a timeout reply means «ask again», the
+                # operation goes on.
+                logger.info("[printec] %s terminal reported a timeout, waiting on", self.label)
             else:
                 # INPUT and anything unknown: we cannot answer it, and the
                 # protocol says to interrupt the operation instead.
@@ -401,6 +518,13 @@ async def run_session(
         )
     except _SESSION_ERRORS as exc:
         code, message = _failure(exc)
+        if request_written and isinstance(exc, asyncio.TimeoutError):
+            sent = await link.break_on_give_up()
+            message = (
+                f"{message}; BREAK {'sent' if sent else 'not sent'} — the "
+                "operation may still have completed, check the terminal "
+                "before charging again"
+            )
         logger.warning(
             "[printec] %s %s failed code=%s request_sent=%s: %s",
             label, action.name, code, request_written, message,
@@ -415,7 +539,7 @@ async def run_session(
 
 
 def last_trans_id(host: str, port: int) -> Optional[str]:
-    """The terminal's id of the last operation seen on it in this run."""
+    """The terminal's id of the last operation seen on it."""
     return _RECOVERY.lookup((host, port), None)
 
 
@@ -663,10 +787,13 @@ class PrintecPosApiAdapter(TerminalAdapter):
     ) -> AcquirerResult:
         """STATUS by the terminal's id of the operation.
 
-        Only successful operations are journalled, so a terminal that does
-        not know the id answers DECLINE or BREAK. That is reported as
-        `declined` with nothing that names a refusal: the money did not move
-        unless the day was closed in between, and the claim stays open."""
+        Only CONFIRM says what happened: the operation is in the terminal's
+        journal of successful operations. Anything else — BREAK, or DECLINE
+        on newer firmware — means only «not in the journal», which is also
+        the answer after the day was closed, or while the terminal is still
+        finishing the operation. None of that says the money did not move,
+        so it is raised as `result_unknown` and never reported as a
+        refusal the till could read as safe to charge again."""
         address = self._addr()
         trans_id = _RECOVERY.lookup(address, transaction_uid)
         if not trans_id:
@@ -683,11 +810,17 @@ class PrintecPosApiAdapter(TerminalAdapter):
         )
         if answer.code == Response.CONFIRM:
             return result_from_answer(answer, transaction_uid=transaction_uid)
-        return AcquirerResult(
-            status="declined",
-            transaction_uid=transaction_uid,
-            raw_transaction_result="NOT_FOUND",
-            vendor_data={"trans_id": trans_id, "answer": response_name(answer.code)},
+        logger.warning(
+            "[printec] %s status of %s unknown: the terminal answered %s, "
+            "which only says the operation is not in its journal (day closed, "
+            "still running or never approved) — check the terminal",
+            self.descriptor.id, trans_id, response_name(answer.code),
+        )
+        raise TerminalUnavailable(
+            f"terminal answered {response_name(answer.code)} to STATUS of "
+            f"{trans_id}: not in its journal, the outcome is unknown — check "
+            "the terminal",
+            code="result_unknown",
         )
 
     async def close_day(self) -> dict:
@@ -714,4 +847,5 @@ __all__ = [
     "response_name",
     "run_session",
     "set_frame_logging",
+    "use_recovery_file",
 ]
