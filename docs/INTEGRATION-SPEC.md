@@ -51,6 +51,26 @@ first print to that ID and kept warm afterwards.
 | `POST /terminal/{id}/close-day` | yes | close the terminal's financial day (Printec PosAPI only; other protocols answer 409 `close_day_unsupported`) |
 | `GET /system/keep-awake` | yes | macOS sleep setting: `{supported, enabled, active}` |
 | `POST /system/keep-awake` | yes | `{enabled}` — on macOS keep the Mac on mains power from system sleep; saved as `mac_keep_awake` in config.yaml, default off; 409 `keep_awake_unsupported` elsewhere |
+| `GET /system/uplink` | yes | remote diagnostics state; includes `install_id` and `has_uplink_token` (see «Remote diagnostics token») |
+| `POST /system/uplink` | yes | switch remote diagnostics on/off: `{enabled, uplink_token?}` |
+| `POST /system/uplink/token` | yes | replace only the saved uplink token: `{uplink_token}` |
+
+### Remote diagnostics token
+
+Remote diagnostics connect only with an uplink token issued by the product
+server for this install and tenant. The admin:
+
+1. reads `install_id` and `tenant_id` from `GET /system/uplink`;
+2. asks its own server for the token of that `install_id` and `tenant_id`;
+3. sends it to the manager: `POST /system/uplink` with `{"enabled": true, "uplink_token": "<token>"}`,
+   or `POST /system/uplink/token` with `{"uplink_token": "<token>"}` to replace only the token.
+
+The token is a string of letters, digits, `-` and `_` (at most 128
+characters); anything else is refused with HTTP 422. An empty string clears it.
+It is kept in `config.yaml` and never returned by the API (`has_uplink_token`
+says whether one is saved). `POST /system/uplink` without `uplink_token`
+keeps the saved token while the tenant is unchanged and clears it when the
+tenant changed. A running connection sends the new token at once.
 
 Windows spooler queue check (`POST /devices/{id}/test-print`, `POST /print/label`):
 the queue state is read before the job is sent. A queue that cannot print is

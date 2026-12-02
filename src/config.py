@@ -120,6 +120,9 @@ def _finalize(cfg: dict) -> dict:
         # Empty while off. Read at boot so a restart does not hand the session
         # another full day.
         "enabled_at": str(uplink_cfg.get("enabled_at", "")),
+        # Per-install token the product server issued for this install_id and
+        # tenant_id. Sent in the uplink handshake; the logs server verifies it.
+        "uplink_token": str(uplink_cfg.get("uplink_token", "")),
     }
     # PET-1718 — macOS only: hold off system sleep on mains power while the
     # manager runs. Off unless the operator switched it on in the dashboard.

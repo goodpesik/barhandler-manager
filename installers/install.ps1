@@ -120,9 +120,8 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Set-Location $InstallDir
 
 Write-Step "fetching latest release"
-# The release asset, not the branch archive: CI builds it with the uplink
-# secret (src/_uplink_secret.py) inside. Its files sit at the archive root,
-# so it is unpacked into its own folder.
+# The release asset, not the branch archive: it is the published release.
+# Its files sit at the archive root, so it is unpacked into its own folder.
 $TarballUrl = "https://github.com/$Repo/releases/latest/download/barhandler-manager.zip"
 $Tmp        = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "bhm-$(Get-Random)") -Force
 $ZipPath    = Join-Path $Tmp 'src.zip'
