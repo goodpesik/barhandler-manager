@@ -56,15 +56,41 @@ INTER_REQUEST_PAUSE_S = 0.30  # > 0.25 protocol minimum
 STATUS_POLL_INTERVAL_S = 0.5
 STATUS_POLL_MAX_S = 180.0  # outer cap: cardholder can take a couple of minutes
 
-# Outcome mapping. APPROVED-anything → ok; explicit cancel → cancelled;
-# DECLINED-anything → declined, with the SSI verbatim value passed up so the
-# operator sees specifics. Any other value (an empty one, the first-step
-# placeholder, a value we do not know) does not say whether the money moved,
-# so it is never reported as a refusal: it is raised as `result_unknown`
-# (see `_require_outcome`), or a till would read it as safe to charge again.
+# Outcome mapping (transactionResult table of the SSI ECR JSON protocol
+# v1.3.2). Approvals → ok; explicit cancel → cancelled; a definite refusal
+# listed in `DECLINED_RESULTS` → declined, with the SSI verbatim value passed
+# up so the operator sees specifics. Any other value (IN_PROGRESS, an empty
+# one, the first-step placeholder, a host timeout, a printer error that may
+# follow an approval, a value we do not know) does not say whether the money
+# moved, so it is never reported as a refusal: it is raised as
+# `result_unknown` (see `_require_outcome`), or a till would read it as safe
+# to charge again.
 _OK_RESULTS = {"OK", "APPROVED", "APPROVED_ONLINE", "APPROVED_OFFLINE", "COMPLETED"}
 _CANCELLED_RESULTS = {"CANCELLED", "CANCELLED_BEFORE_START"}
-_DECLINED_PREFIX = "DECLINED"
+#: Public: the charge claim reads these as a named refusal too.
+DECLINED_RESULTS: frozenset[str] = frozenset({
+    "DECLINED_ONLINE",
+    "DECLINED_OFFLINE",
+    "CARD_DECLINED_ONLINE",
+    "FORCED_DECLINED_OFFLINE",
+    "INSUFFICIENT_BALANCE",
+    "CARD_BLOCKED",
+    "UNSUPPORTED_CARD",
+    "PIN_ERROR",
+    "CARD_ERROR",
+    "EMV_ERROR",
+    "TRY_AGAIN",
+    "TRY_AGAIN_PHONE",
+    "FAILED",
+    "MESSAGE_ERROR",
+    "NO_CONNECTION",
+    "CONNECTION_ERROR",
+    "INTERNAL_ERROR",
+    "KEY_ERROR",
+    "SIGNATURE_VERIFICATION_ERROR",
+    "BATCH_UPLOAD_NEEDED",
+    "BATCH_CLOSE_NEEDED",
+})
 #: Status of a result that is not an outcome yet; never leaves this module.
 _UNRESOLVED = "unresolved"
 _INTERRUPTABLE_STATUSES = {"S02", "S03", "S08"}  # cancel() works in these only
@@ -957,7 +983,7 @@ def _result_from_params(params: dict) -> AcquirerResult:
         status = "ok"
     elif raw in _CANCELLED_RESULTS:
         status = "cancelled"
-    elif raw.startswith(_DECLINED_PREFIX):
+    elif raw in DECLINED_RESULTS:
         status = "declined"
     else:
         status = _UNRESOLVED

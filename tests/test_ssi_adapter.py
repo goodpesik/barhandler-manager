@@ -1055,3 +1055,46 @@ async def test_a_refund_with_an_empty_result_is_unknown() -> None:
         with pytest.raises(TerminalUnavailable) as caught:
             await adapter.refund(RefundRequest(amount_kopecks=100, rrn="1"))
     assert caught.value.code == "result_unknown"
+
+
+async def _outcome_on_path(path: str, raw: str):
+    """Drive one result-reading path with the terminal answering `raw`."""
+    responses: dict = {
+        "GetStatus": [_IDLE],
+        "GetLastResult": [_last_result(raw)],
+    }
+    if path == "final":
+        responses["GetStatus"] = [{**_IDLE, "status": "S08"}, _IDLE]
+        responses["GetLastResult"] = [
+            _last_result("FIRST_STEP_COMPLETED"), _last_result(raw),
+        ]
+    if path in ("single", "final"):
+        responses["Purchase"] = [{"method": "Purchase", **_OK_ACK}]
+    if path == "refund":
+        responses["Refund"] = [{"method": "Refund", **_OK_ACK}]
+    async with MockTerminal(responses) as mock:
+        adapter = SSITerminalAdapter(_registration(mock.port))
+        if path == "recovery":
+            return await adapter.get_last_result()
+        if path == "refund":
+            return await adapter.refund(RefundRequest(amount_kopecks=100, rrn="1"))
+        return await adapter.charge(ChargeRequest(amount_kopecks=100))
+
+
+_RESULT_PATHS = ["recovery", "single", "final", "refund"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _RESULT_PATHS)
+async def test_a_card_refusal_from_the_spec_is_declined(path: str) -> None:
+    result = await _outcome_on_path(path, "INSUFFICIENT_BALANCE")
+    assert result.status == "declined"
+    assert result.raw_transaction_result == "INSUFFICIENT_BALANCE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _RESULT_PATHS)
+async def test_an_operation_in_progress_is_unknown(path: str) -> None:
+    with pytest.raises(TerminalUnavailable) as caught:
+        await _outcome_on_path(path, "IN_PROGRESS")
+    assert caught.value.code == "result_unknown"

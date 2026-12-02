@@ -221,6 +221,10 @@ def test_only_an_answer_that_names_the_outcome_may_finish_a_claim() -> None:
     assert says_what_happened(
         {"status": "declined", "raw_transaction_result": "DECLINED_ONLINE"},
     )
+    # An SSI refusal from its own table, with no response code beside it.
+    assert says_what_happened(
+        {"status": "declined", "raw_transaction_result": "INSUFFICIENT_BALANCE"},
+    )
 
     # The money may have moved and nothing here says so.
     assert not says_what_happened({"status": "declined"})
