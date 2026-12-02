@@ -58,6 +58,9 @@ class ManualTerminalRequest(BaseModel):
     kind: TerminalKind = TerminalKind.generic_ssi
     nickname: Optional[str] = None
     label: Optional[str] = None
+    # The merchant the terminal charges through. For a Printec terminal set up
+    # for several bank hosts this is its authorization profile ("P0006366").
+    default_merchant_id: Optional[str] = None
 
 
 class SerialTerminalRequest(BaseModel):
@@ -560,6 +563,7 @@ async def register_manual(payload: ManualTerminalRequest, request: Request) -> d
         id=descriptor.id,
         kind=payload.kind,
         nickname=payload.nickname,
+        default_merchant_id=(payload.default_merchant_id or "").strip() or None,
     )
     reg = registry.register(reg_req)
     return {"terminal": reg.model_dump()}
@@ -846,6 +850,32 @@ async def cancel(terminal_id: str, request: Request) -> dict:
     adapter, _ = _resolve(request, terminal_id)
     await adapter.cancel()
     return {"status": "cancel_requested", "terminal_id": terminal_id}
+
+
+@router.post("/{terminal_id}/close-day")
+async def close_day(terminal_id: str, request: Request) -> dict:
+    """Close the terminal's financial day, on terminals whose protocol has
+    the operation (Printec PosAPI). Holds the card slot: the terminal cannot
+    close the day while it is taking a card."""
+    adapter, used_id = _resolve(request, terminal_id)
+    run = getattr(adapter, "close_day", None)
+    if run is None:
+        _log.warning("[close-day] terminal=%s refused: the protocol has no close day", used_id)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "close_day_unsupported",
+                "message": "this terminal cannot close the day from the manager",
+            },
+        )
+    _claim_terminal(used_id, "close-day")
+    try:
+        result = await run()
+    except TerminalUnavailable as exc:
+        raise _surface_terminal_error(exc, operation="close-day", terminal_id=used_id)
+    finally:
+        _release_terminal(used_id)
+    return {"terminal_id": used_id, "result": result}
 
 
 @router.get("/{terminal_id}/last-result")

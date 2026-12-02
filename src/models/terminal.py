@@ -31,7 +31,8 @@ class TerminalKind(str, Enum):
     Protocol families:
       - SSI ECR JSON (TCP 3000)       → mono_pos, generic_ssi
       - PrivatBank ECR JSON (TCP 2000)→ privat_pos
-      - Printec PosAPI (bridge 8080)  → raif_pos, pumb_pos, generic_posapi
+      - Printec PosAPI, direct LAN (TCP 5001) → printec_pos, pumb_pos,
+        raif_pos, generic_posapi
       - BPOS1 / BPOS Light (bridge 8888) → pivdenny_pos, sense_pos, generic_bpos
       - Oschad ECR (bridge 7777)      → oschad_pos
     """
@@ -41,9 +42,10 @@ class TerminalKind(str, Enum):
     generic_ssi = "generic_ssi"      # any other SSI-protocol terminal
     # PrivatBank ECR JSON
     privat_pos = "privat_pos"
-    # Printec PosAPI (Raiffeisen / PUMB)
-    raif_pos = "raif_pos"
+    # Printec PosAPI spoken directly to the terminal over the LAN
+    printec_pos = "printec_pos"      # any bank's Printec terminal
     pumb_pos = "pumb_pos"
+    raif_pos = "raif_pos"
     generic_posapi = "generic_posapi"
     # BPOS (Pivdenny BPOS1 / Sense BPOS Light)
     pivdenny_pos = "pivdenny_pos"

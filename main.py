@@ -231,10 +231,11 @@ if __name__ == "__main__":
     ensure_launch_agent()
 
     # PET-1718 — an idle Mac on mains power went to system sleep and took the
-    # manager (devices, uplink, remote diagnostics) down with it. Hold the
-    # macOS "no system sleep on AC power" assertion for as long as we run.
-    from src.services.mac_keep_awake import hold_awake_on_mains
-    _keep_awake = hold_awake_on_mains()
+    # manager (devices, uplink, remote diagnostics) down with it. The macOS
+    # "no system sleep on AC power" assertion is a dashboard setting, off by
+    # default; the dashboard switch starts and stops it at runtime too.
+    from src.services.mac_keep_awake import apply as apply_keep_awake
+    app.state.keep_awake = apply_keep_awake(None, config.get("mac_keep_awake") is True)
 
     # BH-150 — перший запуск мак-збірки відкриває дашборд, щоб було видно, що
     # вона встановилась і працює: іконки в доку немає, вікна немає, і без цього

@@ -419,19 +419,29 @@ async def _cmd_list_subnets(args: dict) -> dict:
 
 
 async def _cmd_terminal_probe_protocol(args: dict) -> dict:
-    """Probe a specific host:port with SSI (Mono), PB (PrivatBank), or both protocols.
-    Args: ip, port (default 3000), protocol: 'ssi' | 'pb' | 'both' (default 'both')
+    """Probe a specific host:port with SSI (Mono), PB (PrivatBank), both, or
+    Printec PosAPI.
+    Args: ip, port (default 3000; 5001 for printec), protocol: 'ssi' | 'pb' |
+    'both' | 'printec' (default 'both').
+
+    `printec` sends the PosAPI link-open frame and reports whether the
+    terminal acknowledged it, with the raw reply in hex — the first check of
+    a Printec terminal on a new install.
     """
     host = str(args.get("ip", ""))
     if not _HOST_RE.match(host):
         return {"ok": False, "error": "invalid ip"}
+    protocol = str(args.get("protocol", "both")).lower()
+    if protocol not in ("ssi", "pb", "both", "printec"):
+        return {"ok": False, "error": "protocol must be ssi, pb, both, or printec"}
+    from src.services.terminals.printec import DEFAULT_TCP_PORT as PRINTEC_PORT
+    default_port = PRINTEC_PORT if protocol == "printec" else 3000
     try:
-        port = int(args.get("port", 3000))
+        port = int(args.get("port", default_port))
     except (TypeError, ValueError):
         return {"ok": False, "error": "invalid port"}
-    protocol = str(args.get("protocol", "both")).lower()
-    if protocol not in ("ssi", "pb", "both"):
-        return {"ok": False, "error": "protocol must be ssi, pb, or both"}
+    if protocol == "printec":
+        return await _probe_printec(host, port)
 
     from src.services.terminals.ssi import SSITerminalAdapter
     from src.services.terminals.privatbank import PrivatBankTerminalAdapter
@@ -456,6 +466,139 @@ async def _cmd_terminal_probe_protocol(args: dict) -> dict:
         "found": bool(found),
         "output": json.dumps(results, indent=2, ensure_ascii=False),
     }
+
+
+async def _probe_printec(host: str, port: int) -> dict:
+    from src.services.terminals.printec import check_link
+
+    check = await check_link(host, port)
+    return {
+        "ok": True,
+        "found": check.acknowledged,
+        "output": json.dumps({"printec": check.to_dict()}, indent=2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Printec PosAPI — remote checks over the uplink. None of them moves money:
+# the link-open frame, the bank echo, the status of a journalled operation
+# and the frame-log switch. Purchase and refund are not reachable from here.
+# ---------------------------------------------------------------------------
+
+_PRINTEC_PROFILE_RE = re.compile(r"^[A-Za-z0-9]{1,16}$")
+_PRINTEC_TRANS_ID_RE = re.compile(r"^[0-9]{1,20}$")
+#: Inside the server's wait for a diagnostic answer.
+_PRINTEC_ANSWER_S = _SCAN_WAIT_S - 10
+_ON_OFF = {"on": True, "off": False, True: True, False: False}
+
+
+def _printec_target(args: dict, allowed: set[str]) -> tuple[Optional[tuple[str, int]], Optional[str]]:
+    """((host, port), None) from validated args, or (None, error)."""
+    unknown = sorted(set(args or {}) - allowed)
+    if unknown:
+        return None, f"unknown arg(s): {', '.join(map(str, unknown))} — takes {', '.join(sorted(allowed))}"
+    host = str(args.get("ip", ""))
+    if not _HOST_RE.match(host):
+        return None, "invalid ip"
+    from src.services.terminals.printec import DEFAULT_TCP_PORT
+
+    try:
+        port = int(args.get("port", DEFAULT_TCP_PORT))
+    except (TypeError, ValueError):
+        return None, "invalid port"
+    if not 0 < port < 65536:
+        return None, "invalid port"
+    return (host, port), None
+
+
+def _answer_output(answer) -> dict:
+    from src.services.terminals.printec import response_name
+
+    shown = {k: v for k, v in answer.params.items() if k not in _PRINTEC_HIDDEN}
+    return {"answer": response_name(answer.code), "params": shown}
+
+
+#: Card and cardholder data never leave the till through a diagnostic.
+_PRINTEC_HIDDEN = frozenset({
+    "card_pan", "card_exp", "card_holder", "track1", "track2", "track3",
+    "pan_sha256", "card_id_nmb", "print",
+})
+
+
+async def _run_printec(target: tuple[str, int], action, params: dict) -> dict:
+    from src.services.terminals.base import TerminalUnavailable
+    from src.services.terminals.printec import run_session
+
+    try:
+        answer = await run_session(
+            target, f"diag {target[0]}:{target[1]}", action, params,
+            timeout=_PRINTEC_ANSWER_S,
+        )
+    except TerminalUnavailable as exc:
+        return {"ok": False, "error": str(exc), "code": exc.code}
+    return {"ok": True, "output": json.dumps(_answer_output(answer), indent=2, ensure_ascii=False)}
+
+
+async def _cmd_printec_probe(args: dict) -> dict:
+    """Link-open frame, expect ACK (06). Args: ip, port (default 5001)."""
+    target, error = _printec_target(args, {"ip", "port"})
+    if error:
+        return {"ok": False, "error": error}
+    return await _probe_printec(*target)
+
+
+async def _cmd_printec_echo(args: dict) -> dict:
+    """Bank echo (HOST_ECHO_TEST): the terminal checks its link to the bank;
+    no card, no money. Args: ip, port, profile (needed when the terminal
+    has several bank hosts)."""
+    target, error = _printec_target(args, {"ip", "port", "profile"})
+    if error:
+        return {"ok": False, "error": error}
+    params = {}
+    if args.get("profile") is not None:
+        profile = str(args["profile"])
+        if not _PRINTEC_PROFILE_RE.match(profile):
+            return {"ok": False, "error": "invalid profile"}
+        params["profile"] = profile
+    from src.services.terminals.printec_wire import Action
+
+    return await _run_printec(target, Action.HOST_ECHO_TEST, params)
+
+
+async def _cmd_printec_status(args: dict) -> dict:
+    """Read-only STATUS of a journalled operation. Args: ip, port, trans_id
+    (the terminal's id; default: the last one seen on this terminal)."""
+    target, error = _printec_target(args, {"ip", "port", "trans_id"})
+    if error:
+        return {"ok": False, "error": error}
+    from src.services.terminals.printec import last_trans_id
+    from src.services.terminals.printec_wire import Action
+
+    trans_id = args.get("trans_id")
+    trans_id = str(trans_id) if trans_id is not None else last_trans_id(*target)
+    if not trans_id:
+        return {"ok": False, "error": "no trans_id given and none seen on this terminal since the start"}
+    if not _PRINTEC_TRANS_ID_RE.match(trans_id):
+        return {"ok": False, "error": "invalid trans_id"}
+    return await _run_printec(target, Action.STATUS, {"receipt": trans_id})
+
+
+async def _cmd_terminal_debug_log(args: dict) -> dict:
+    """Switch logging of every Printec frame to and from one terminal (hex,
+    card data masked) on or off. Args: ip, port, enabled: "on" | "off"."""
+    target, error = _printec_target(args, {"ip", "port", "enabled"})
+    if error:
+        return {"ok": False, "error": error}
+    raw = args.get("enabled")
+    if not isinstance(raw, (str, bool)):
+        return {"ok": False, "error": "enabled must be on or off"}
+    enabled = _ON_OFF.get(raw.lower() if isinstance(raw, str) else raw)
+    if enabled is None:
+        return {"ok": False, "error": "enabled must be on or off"}
+    from src.services.terminals.printec import set_frame_logging
+
+    set_frame_logging(*target, enabled)
+    return {"ok": True, "output": f"frame logging {'on' if enabled else 'off'} for {target[0]}:{target[1]}"}
 
 
 async def _cmd_terminal_scan_subnet(args: dict) -> dict:
@@ -645,6 +788,10 @@ _DIAGNOSTICS: dict[str, Callable[..., Awaitable[dict]]] = {
     "list_terminals": _cmd_list_terminals,
     "dump_config": _cmd_dump_config,
     "spooler_queues": _cmd_spooler_queues,
+    "printec_probe": _cmd_printec_probe,
+    "printec_echo": _cmd_printec_echo,
+    "printec_status": _cmd_printec_status,
+    "terminal_debug_log": _cmd_terminal_debug_log,
 }
 
 # Команди, яким потрібен конфіг менеджера — його передає make_callback().

@@ -47,7 +47,10 @@ first print to that ID and kept warm afterwards.
 | `POST /print/kitchen[?printer_id=]` | yes | kitchen ticket (large item names, no totals) |
 | `POST /print/label[?printer_id=]`   | yes | label image (base64 PNG); Windows spooler queue checked before sending, as for `test-print` |
 | `POST /drawer/open[?printer_id=]` | yes | pulse cash drawer |
-| `POST /terminal/charge` | yes | Phase 2 stub (Monobank acquiring) |
+| `POST /terminal/charge` | yes | card payment on the registered terminal (see «Printec PosAPI terminals» for that protocol) |
+| `POST /terminal/{id}/close-day` | yes | close the terminal's financial day (Printec PosAPI only; other protocols answer 409 `close_day_unsupported`) |
+| `GET /system/keep-awake` | yes | macOS sleep setting: `{supported, enabled, active}` |
+| `POST /system/keep-awake` | yes | `{enabled}` — on macOS keep the Mac on mains power from system sleep; saved as `mac_keep_awake` in config.yaml, default off; 409 `keep_awake_unsupported` elsewhere |
 
 Windows spooler queue check (`POST /devices/{id}/test-print`, `POST /print/label`):
 the queue state is read before the job is sent. A queue that cannot print is
@@ -242,6 +245,38 @@ Bitmap is the default — UX-wise the operator can just press Save and
 move on. The Native option exists for power users who want native-font
 output and accept that they may need to run `/probe-codepage` to find a
 table their hardware understands.
+
+## Printec PosAPI terminals
+
+Kinds `printec_pos` («Printec (PosAPI)») and `pumb_pos` (ПУМБ) talk to the
+terminal directly over the LAN, TCP port 5001 by default. `raif_pos` and
+`generic_posapi` keep the local JSON bridge on port 8080.
+
+Registration (`POST /terminal/register-manual`): `host`, `port`, `kind`,
+`nickname`, optional `default_merchant_id` — the terminal's authorization
+profile (e.g. `P0006366`), required only when the terminal is set up for
+several bank hosts. `GET /terminal/{id}/merchants` returns that profile as the
+only merchant; a `merchant_id` sent with a charge or refund overrides it.
+
+| Operation | Request | Notes |
+|---|---|---|
+| `POST /terminal/charge` | `amount_kopecks`, `currency`, `transaction_uid` | result `ok` / `declined` / `cancelled`; `invoice_num` is the terminal receipt number |
+| `POST /terminal/refund`, `extras.operation = "Refund"` (default) | `amount_kopecks`, `rrn` (optional) | refund of an earlier payment |
+| `POST /terminal/refund`, `extras.operation = "Void"` | `invoice_num` | cancels a payment of the current day; without `invoice_num` → `missing_invoice_num` |
+| `POST /terminal/refund`, `extras.operation = "PartialVoid"` | `amount_kopecks`, `invoice_num` | partial cancel within the current day |
+| `POST /terminal/{id}/cancel` | — | interrupts the running operation when the terminal still allows it |
+| `GET /terminal/{id}/last-result?transaction_uid=` | — | status of the operation started with that uid on this manager since its start; `result_unknown` when the manager has no record of it |
+| `POST /terminal/{id}/close-day` | — | closes the day for the registered profile, or for every bank host when none is set; returns `{status, answer, receipt}` |
+
+Remote diagnostics (uplink commands; none of them moves money):
+
+| Command | Args | Does |
+|---|---|---|
+| `printec_probe` | `ip`, `port` | link-open frame; reports whether the terminal acknowledged it and the raw reply |
+| `terminal_probe_protocol` | `ip`, `port`, `protocol: "printec"` | same check as `printec_probe` |
+| `printec_echo` | `ip`, `port`, `profile` | the terminal checks its connection to the bank |
+| `printec_status` | `ip`, `port`, `trans_id` | status of a journalled operation by the terminal's id (default: the last one seen) |
+| `terminal_debug_log` | `ip`, `port`, `enabled: "on" \| "off"` | logs every frame to and from that terminal in hex, card data masked, until switched off or the manager restarts |
 
 ## Phase 2 transports (already scaffolded)
 

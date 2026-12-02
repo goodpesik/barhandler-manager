@@ -1,5 +1,9 @@
 """Verifone Printec PosAPI adapter — Raiffeisen Bank Aval / PUMB.
 
+NOT MAPPED TO ANY TERMINAL KIND since PET-1718: the real protocol is spoken
+by the terminal itself and lives in `printec.py`. This newline-JSON model is
+kept only for the bundled emulator and its tests.
+
 Raiffeisen and PUMB ship Verifone terminals running Printec's payment
 application, integrated through **Printec PosAPI**. In the field that API
 is reached not by talking to the terminal directly but through a small

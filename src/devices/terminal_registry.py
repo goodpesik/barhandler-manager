@@ -35,7 +35,7 @@ from src.models.terminal import (
 from src.services.terminals.base import TerminalAdapter
 from src.services.terminals.bpos import BposTerminalAdapter
 from src.services.terminals.oschad import OschadTerminalAdapter
-from src.services.terminals.posapi import PosApiTerminalAdapter
+from src.services.terminals.printec import PrintecPosApiAdapter
 from src.services.terminals.privatbank import PrivatBankTerminalAdapter
 from src.services.terminals.ssi import SSITerminalAdapter
 
@@ -54,8 +54,10 @@ class UnknownTerminal(Exception):
 #     units; those register as generic_ssi.
 #   - PrivatBank ECR JSON (TCP 2000, 0x00-terminated) — Ingenico/PAX/
 #     NEWLAND with Privat's JSON firmware.
-#   - Printec PosAPI (bridge, newline JSON) — Raiffeisen & PUMB Verifone
-#     terminals via the Printec service. Brands map here by default.
+#   - Printec PosAPI, direct LAN (TCP 5001, PosAPI frames + CRC-16) —
+#     Raiffeisen, PUMB and any other bank's Printec terminal. Every PosAPI
+#     kind maps here: the newline-JSON bridge model in `posapi.py` was never
+#     a protocol a real terminal or bridge speaks (PET-1718).
 #   - BPOS1 / BPOS Light (bridge, length-prefixed JSON) — Bank Pivdenny
 #     and Sense Bank (formerly Alfa) Ingenico terminals.
 #   - Oschadbank ECR (bridge, STX/ETX JSON).
@@ -67,10 +69,11 @@ _ADAPTER_FOR_KIND: Dict[TerminalKind, Type[TerminalAdapter]] = {
     TerminalKind.generic_ssi: SSITerminalAdapter,
     # PrivatBank
     TerminalKind.privat_pos: PrivatBankTerminalAdapter,
-    # Printec PosAPI
-    TerminalKind.raif_pos: PosApiTerminalAdapter,
-    TerminalKind.pumb_pos: PosApiTerminalAdapter,
-    TerminalKind.generic_posapi: PosApiTerminalAdapter,
+    # Printec PosAPI, direct to the terminal
+    TerminalKind.printec_pos: PrintecPosApiAdapter,
+    TerminalKind.pumb_pos: PrintecPosApiAdapter,
+    TerminalKind.raif_pos: PrintecPosApiAdapter,
+    TerminalKind.generic_posapi: PrintecPosApiAdapter,
     # BPOS
     TerminalKind.pivdenny_pos: BposTerminalAdapter,
     TerminalKind.sense_pos: BposTerminalAdapter,

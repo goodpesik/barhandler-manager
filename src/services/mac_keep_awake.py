@@ -15,6 +15,9 @@ We hold the standard macOS power assertion through ``/usr/bin/caffeinate``:
 - ``-w <pid>`` ties the assertion to this process: when the manager exits,
   caffeinate exits too and nothing is left behind.
 
+Off by default: the operator switches it on in the dashboard (saved as
+`mac_keep_awake` in config.yaml), and `apply` starts or stops it at runtime.
+
 Best effort: any failure is logged and never stops the server from starting.
 """
 
@@ -51,3 +54,31 @@ def hold_awake_on_mains() -> Optional[subprocess.Popen]:
         return None
     logger.info("keep awake: system sleep on AC power is held off while the manager runs (caffeinate pid=%s)", proc.pid)
     return proc
+
+
+def is_supported() -> bool:
+    return sys.platform == "darwin"
+
+
+def release(proc: Optional[subprocess.Popen]) -> None:
+    """Stop a caffeinate we started; the Mac may sleep again when idle."""
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception as exc:  # noqa: BLE001 — best effort, like the start
+        logger.warning("keep awake: caffeinate pid=%s did not stop cleanly (%s)", proc.pid, exc)
+        return
+    logger.info("keep awake: released, the Mac may sleep when idle")
+
+
+def apply(current: Optional[subprocess.Popen], enabled: bool) -> Optional[subprocess.Popen]:
+    """Bring the running state in line with the setting; returns the process
+    now holding the assertion (None when off, off-mac or failed to start)."""
+    if not enabled:
+        release(current)
+        return None
+    if current is not None and current.poll() is None:
+        return current
+    return hold_awake_on_mains()
