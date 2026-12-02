@@ -13,6 +13,8 @@ block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
 
+## [2.2.0]
+
 ### Added
 - Printec PosAPI terminals (PUMB and other banks' Printec terminals) are driven directly over the LAN, TCP port 5001: payment, refund, void, partial void, cancel, recovery of an operation after a dropped connection, close day. New kind «Printec (PosAPI)»; «ПУМБ», «Райффайзен» and generic PosAPI use it too: a terminal of these kinds saved with port 8080 is moved to port 5001 on start and keeps answering to its old id. The local PosAPI JSON bridge of earlier versions is no longer supported. Manual registration takes an optional merchant profile (e.g. `P0006366`) for terminals with several bank hosts. LAN scan also looks for Printec terminals on port 5001.
 - `POST /terminal/{id}/close-day`.
