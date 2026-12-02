@@ -56,11 +56,43 @@ INTER_REQUEST_PAUSE_S = 0.30  # > 0.25 protocol minimum
 STATUS_POLL_INTERVAL_S = 0.5
 STATUS_POLL_MAX_S = 180.0  # outer cap: cardholder can take a couple of minutes
 
-# ESC/POS-style outcome mapping. APPROVED-anything → ok; explicit cancel →
-# cancelled; everything else (decline / error / timeout) → declined and we
-# pass the SSI verbatim value up to the UI so the operator sees specifics.
+# Outcome mapping (transactionResult table of the SSI ECR JSON protocol
+# v1.3.2). Approvals → ok; explicit cancel → cancelled; a definite refusal
+# listed in `DECLINED_RESULTS` → declined, with the SSI verbatim value passed
+# up so the operator sees specifics. Any other value (IN_PROGRESS, an empty
+# one, the first-step placeholder, a host timeout, a printer error that may
+# follow an approval, a value we do not know) does not say whether the money
+# moved, so it is never reported as a refusal: it is raised as
+# `result_unknown` (see `_require_outcome`), or a till would read it as safe
+# to charge again.
 _OK_RESULTS = {"OK", "APPROVED", "APPROVED_ONLINE", "APPROVED_OFFLINE", "COMPLETED"}
 _CANCELLED_RESULTS = {"CANCELLED", "CANCELLED_BEFORE_START"}
+#: Public: the charge claim reads these as a named refusal too.
+DECLINED_RESULTS: frozenset[str] = frozenset({
+    "DECLINED_ONLINE",
+    "DECLINED_OFFLINE",
+    "CARD_DECLINED_ONLINE",
+    "FORCED_DECLINED_OFFLINE",
+    "INSUFFICIENT_BALANCE",
+    "CARD_BLOCKED",
+    "UNSUPPORTED_CARD",
+    "PIN_ERROR",
+    "CARD_ERROR",
+    "EMV_ERROR",
+    "TRY_AGAIN",
+    "TRY_AGAIN_PHONE",
+    "FAILED",
+    "MESSAGE_ERROR",
+    "NO_CONNECTION",
+    "CONNECTION_ERROR",
+    "INTERNAL_ERROR",
+    "KEY_ERROR",
+    "SIGNATURE_VERIFICATION_ERROR",
+    "BATCH_UPLOAD_NEEDED",
+    "BATCH_CLOSE_NEEDED",
+})
+#: Status of a result that is not an outcome yet; never leaves this module.
+_UNRESOLVED = "unresolved"
 _INTERRUPTABLE_STATUSES = {"S02", "S03", "S08"}  # cancel() works in these only
 _IDLE_STATUSES = {"S00", "S08"}  # charge complete + ready for next op
 
@@ -272,12 +304,9 @@ class SSITerminalAdapter(TerminalAdapter):
         host, port = self._addr()
         return await send_tcp(host, port, message, timeout=timeout)
 
-    async def ping(self) -> bool:
-        """Quick liveness — never raises."""
-        try:
-            response = await self._send({"method": "PingDevice"}, timeout=3.0)
-        except TerminalUnavailable:
-            return False
+    async def _ping_once(self) -> bool:
+        """Quick liveness; failures raise, the base `ping` logs them."""
+        response = await self._send({"method": "PingDevice"}, timeout=3.0)
         return isinstance(response, dict) and response.get("error") is False
 
     async def get_info(self) -> dict:
@@ -490,9 +519,7 @@ class SSITerminalAdapter(TerminalAdapter):
                 )
                 first = None
         else:
-            first = await self.get_last_result(
-                transaction_uid=request.transaction_uid,
-            )
+            first = await self._read_result(request.transaction_uid)
         needs_step_two = (
             idle_status == "S08"
             or (first.raw_transaction_result == "FIRST_STEP_COMPLETED")
@@ -502,7 +529,7 @@ class SSITerminalAdapter(TerminalAdapter):
                 "[%s] single-step charge complete: status=%s raw=%s",
                 self.descriptor.id, first.status, first.raw_transaction_result,
             )
-            return first
+            return _require_outcome(first, self.descriptor.id)
 
         logger.info(
             "[%s] first step done (raw=%s), sending step:2 for authorisation",
@@ -527,8 +554,9 @@ class SSITerminalAdapter(TerminalAdapter):
             "[%s] step:2 idle reached (status=%s), fetching final result",
             self.descriptor.id, idle2,
         )
-        result = await self._fetch_result(
-            request.transaction_uid, stage="final",
+        result = _require_outcome(
+            await self._fetch_result(request.transaction_uid, stage="final"),
+            self.descriptor.id,
         )
         logger.info(
             "[%s] charge final: status=%s raw=%s rrn=%s auth=%s",
@@ -726,8 +754,11 @@ class SSITerminalAdapter(TerminalAdapter):
                 f"{operation} left the terminal waiting for a second step",
                 code="refund_incomplete",
             )
-        result = await self._fetch_result(
-            request.transaction_uid, stage=f"{operation} final",
+        result = _require_outcome(
+            await self._fetch_result(
+                request.transaction_uid, stage=f"{operation} final",
+            ),
+            self.descriptor.id,
         )
         logger.info(
             "[%s] %s final: status=%s raw=%s rrn=%s auth=%s",
@@ -805,7 +836,7 @@ class SSITerminalAdapter(TerminalAdapter):
         (no operation with that uid), falls back to GetLastResult,
         which right after our own operation is that same operation."""
         try:
-            return await self.get_last_result(transaction_uid=transaction_uid)
+            return await self._read_result(transaction_uid)
         except TerminalUnavailable as exc:
             if not transaction_uid or exc.code != "e21":
                 raise
@@ -814,7 +845,7 @@ class SSITerminalAdapter(TerminalAdapter):
                 "falling back to GetLastResult",
                 self.descriptor.id, stage, transaction_uid[-6:],
             )
-            return await self.get_last_result()
+            return await self._read_result(None)
 
     async def get_last_result(
         self, transaction_uid: Optional[str] = None,
@@ -822,7 +853,15 @@ class SSITerminalAdapter(TerminalAdapter):
         """Fetch the final outcome of the most recent operation. Uses
         GetResultByUid when the caller has a transaction_uid (more
         precise — survives a second operation between the failure and
-        the recovery call); otherwise GetLastResult."""
+        the recovery call); otherwise GetLastResult. A value that is not
+        an outcome is raised as `result_unknown`."""
+        return _require_outcome(
+            await self._read_result(transaction_uid), self.descriptor.id,
+        )
+
+    async def _read_result(self, transaction_uid: Optional[str]) -> AcquirerResult:
+        """What the terminal holds for the operation, which may still be the
+        first-step placeholder (status `_UNRESOLVED`)."""
         if transaction_uid:
             request: dict = {
                 "method": "GetResultByUid",
@@ -860,6 +899,23 @@ _BUSINESS_ERROR_CODES = {
     "e16": "declined",   # Card read error
     "e17": "declined",   # EMV error
 }
+
+
+def _require_outcome(result: AcquirerResult, terminal_id: str) -> AcquirerResult:
+    """`result` when it is an outcome; otherwise `result_unknown`, which keeps
+    the operation's key so the till does not charge again."""
+    if result.status != _UNRESOLVED:
+        return result
+    logger.warning(
+        "[%s] terminal result %r is not an outcome, the operation is left "
+        "unknown — check the terminal",
+        terminal_id, result.raw_transaction_result,
+    )
+    raise TerminalUnavailable(
+        f"terminal answered {result.raw_transaction_result or 'an empty result'}: "
+        "the outcome is unknown — check the terminal",
+        code="result_unknown",
+    )
 
 
 def _business_error_to_result(response: dict) -> Optional[AcquirerResult]:
@@ -927,8 +983,10 @@ def _result_from_params(params: dict) -> AcquirerResult:
         status = "ok"
     elif raw in _CANCELLED_RESULTS:
         status = "cancelled"
-    else:
+    elif raw in DECLINED_RESULTS:
         status = "declined"
+    else:
+        status = _UNRESOLVED
     return AcquirerResult(
         status=status,
         transaction_uid=params.get("transactionUid"),

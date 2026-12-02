@@ -121,6 +121,9 @@ def _finalize(cfg: dict) -> dict:
         # another full day.
         "enabled_at": str(uplink_cfg.get("enabled_at", "")),
     }
+    # PET-1718 — macOS only: hold off system sleep on mains power while the
+    # manager runs. Off unless the operator switched it on in the dashboard.
+    cfg["mac_keep_awake"] = cfg.get("mac_keep_awake") is True
     # install_id alone is enough to reach the install from the logs
     # server, so an enabled uplink no longer HARD-requires a tenant label
     # (it fills in as soon as the PWA pings the manager). We keep a soft

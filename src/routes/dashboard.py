@@ -209,6 +209,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
          мак-застосунку (/version віддає mac_app_install): у скриптовій
          інсталяції та на вінді знімають власні інсталятори, і кнопка, яка
          нічого не зніме, гірша за її відсутність. -->
+    <!-- PET-1718 — macOS only: keep the Mac on mains power from sleeping. -->
+    <button id="btn-keep-awake" class="btn btn-default" data-i18n="btn_keep_awake" onclick="openKeepAwakeModal()" style="display:none;">💤 Режим сну</button>
     <button id="btn-uninstall" class="btn btn-danger" data-i18n="btn_uninstall" onclick="doUninstall()" style="display:none;">🗑 Видалити менеджер</button>
   </div>
 
@@ -247,9 +249,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
               <option value="privat_pos">ПриватБанк — JSON</option>
             </optgroup>
             <optgroup label="Printec PosAPI">
-              <option value="raif_pos">Райффайзен — PosAPI</option>
-              <option value="pumb_pos">ПУМБ — PosAPI</option>
-              <option value="generic_posapi">Інший PosAPI</option>
+              <option value="pumb_pos">ПУМБ — Printec PosAPI</option>
+              <option value="raif_pos">Райффайзен — Printec PosAPI</option>
+              <option value="printec_pos">Printec (PosAPI)</option>
             </optgroup>
             <optgroup label="BPOS">
               <option value="pivdenny_pos">Південний — BPOS1</option>
@@ -260,6 +262,10 @@ _HTML_TEMPLATE = r"""<!doctype html>
               <option value="oschad_pos">Ощадбанк — ECR</option>
             </optgroup>
           </select>
+        </label>
+        <label class="modal-row" id="mt-profile-row" style="display:none;">
+          <span data-i18n="mt_profile_label">Профіль мерчанта (опційно)</span>
+          <input id="mt-profile" type="text" placeholder="P0006366" />
         </label>
         <label class="modal-row">
           <span data-i18n="mt_nickname_label">Псевдонім (опційно)</span>
@@ -364,6 +370,22 @@ _HTML_TEMPLATE = r"""<!doctype html>
         <button class="btn btn-default" data-i18n="btn_close" onclick="closeUplinkModal()">Закрити</button>
         <button id="uplink-disable" class="btn btn-default" data-i18n="uplink_disable" onclick="saveUplink(false)" style="display:none;">Вимкнути</button>
         <button id="uplink-enable" class="btn btn-update" data-i18n="uplink_enable" onclick="saveUplink(true)">Підключити</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="keep-awake-modal" class="modal-backdrop" style="display:none;">
+    <div class="modal">
+      <h2 data-i18n="keep_awake_title">Режим сну</h2>
+      <p class="modal-desc" data-i18n="keep_awake_desc">Під час роботи від мережі компʼютер Mac не переходить у режим сну, поки працює менеджер пристроїв. Вимкнення дисплея та закриття кришки працюють як зазвичай; від батареї Mac засинає як зазвичай.</p>
+      <label class="modal-row">
+        <span data-i18n="keep_awake_status_label">Стан</span>
+        <span id="keep-awake-status" class="muted">—</span>
+      </label>
+      <div class="modal-actions">
+        <button class="btn btn-default" data-i18n="btn_close" onclick="closeKeepAwakeModal()">Закрити</button>
+        <button id="keep-awake-disable" class="btn btn-default" data-i18n="keep_awake_disable" onclick="saveKeepAwake(false)" style="display:none;">Вимкнути</button>
+        <button id="keep-awake-enable" class="btn btn-update" data-i18n="keep_awake_enable" onclick="saveKeepAwake(true)">Увімкнути</button>
       </div>
     </div>
   </div>
@@ -491,22 +513,25 @@ _HTML_TEMPLATE = r"""<!doctype html>
   // discovered terminal. Kept in sync with TerminalKind / _ADAPTER_FOR_KIND.
   const KIND_PORT = {
     mono_pos: 3000, generic_ssi: 3000, privat_pos: 2000,
-    raif_pos: 8080, pumb_pos: 8080, generic_posapi: 8080,
+    printec_pos: 5001, pumb_pos: 5001, raif_pos: 5001, generic_posapi: 5001,
     pivdenny_pos: 8888, sense_pos: 8888, generic_bpos: 8888,
     oschad_pos: 7777,
   };
   const BANK_KINDS = [
     ["mono_pos", "Monobank — SSI"], ["generic_ssi", "Інший SSI / Other SSI"],
     ["privat_pos", "ПриватБанк — JSON"],
-    ["raif_pos", "Райффайзен — PosAPI"], ["pumb_pos", "ПУМБ — PosAPI"],
-    ["generic_posapi", "Інший PosAPI"],
+    ["pumb_pos", "ПУМБ — Printec PosAPI"], ["raif_pos", "Райффайзен — Printec PosAPI"],
+    ["printec_pos", "Printec (PosAPI)"],
     ["pivdenny_pos", "Південний — BPOS1"], ["sense_pos", "Sense / Альфа — BPOS"],
     ["generic_bpos", "Інший BPOS"],
     ["oschad_pos", "Ощадбанк — ECR"],
   ];
+  // Kinds whose registration takes a merchant profile (Printec PosAPI).
+  const PROFILE_KINDS = ["printec_pos", "pumb_pos", "raif_pos", "generic_posapi"];
   function mtKindChanged() {
     const k = $("mt-kind").value;
     if (KIND_PORT[k]) $("mt-port").value = KIND_PORT[k];
+    $("mt-profile-row").style.display = PROFILE_KINDS.includes(k) ? "" : "none";
   }
 
   // ---- i18n ----------------------------------------------------------------
@@ -577,6 +602,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
       mt_opt_pivdenny: "Південний (SSI)",
       mt_opt_generic: "Інший SSI",
       mt_nickname_label: "Псевдонім (опційно)",
+      mt_profile_label: "Профіль мерчанта (опційно)",
+      btn_keep_awake: "💤 Режим сну",
+      keep_awake_title: "Режим сну",
+      keep_awake_desc: "Під час роботи від мережі компʼютер Mac не переходить у режим сну, поки працює менеджер пристроїв. Вимкнення дисплея та закриття кришки працюють як зазвичай; від батареї Mac засинає як зазвичай.",
+      keep_awake_status_label: "Стан",
+      keep_awake_on: "Mac не засинає під час роботи від мережі",
+      keep_awake_off: "Вимкнено: Mac засинає за налаштуваннями системи",
+      keep_awake_enable: "Увімкнути",
+      keep_awake_disable: "Вимкнути",
       mt_nickname_ph: "Бар / Каса 1",
       btn_cancel: "Скасувати",
       btn_mt_save: "Додати",
@@ -738,6 +772,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
       mt_opt_pivdenny: "Pivdenny (SSI)",
       mt_opt_generic: "Other SSI",
       mt_nickname_label: "Nickname (optional)",
+      mt_profile_label: "Merchant profile (optional)",
+      btn_keep_awake: "💤 Sleep mode",
+      keep_awake_title: "Sleep mode",
+      keep_awake_desc: "While on mains power, the Mac does not go to sleep as long as Device Handler runs. The display still turns off and closing the lid still works; on battery the Mac sleeps as usual.",
+      keep_awake_status_label: "Status",
+      keep_awake_on: "The Mac stays awake on mains power",
+      keep_awake_off: "Off: the Mac sleeps per system settings",
+      keep_awake_enable: "Enable",
+      keep_awake_disable: "Disable",
       mt_nickname_ph: "Bar / Register 1",
       btn_cancel: "Cancel",
       btn_mt_save: "Add",
@@ -1311,6 +1354,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
     $("mt-port").value = "3000";
     $("mt-kind").value = "mono_pos";
     $("mt-nickname").value = "";
+    $("mt-profile").value = "";
+    mtKindChanged();
     mtTab("network");
   }
 
@@ -1386,6 +1431,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
     const port = Number($("mt-port").value) || 3000;
     const kind = $("mt-kind").value;
     const nickname = $("mt-nickname").value.trim() || null;
+    const default_merchant_id = PROFILE_KINDS.includes(kind)
+      ? ($("mt-profile").value.trim() || null) : null;
     if (!host) {
       showToast(t("toast_enter_host"), "err");
       return;
@@ -1395,7 +1442,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     btn.textContent = t("btn_adding");
     try {
       await api("POST", "/terminal/register-manual", true, {
-        host, port, kind, nickname,
+        host, port, kind, nickname, default_merchant_id,
       });
       showToast(t("toast_terminal_added"), "ok");
       closeManualTerminalModal();
@@ -1812,6 +1859,41 @@ _HTML_TEMPLATE = r"""<!doctype html>
     }
   }
 
+  // ---- keep awake (macOS) ---------------------------------------------------
+
+  async function refreshKeepAwakeButton() {
+    try {
+      const s = await api("GET", "/system/keep-awake", true);
+      if (s && s.supported) $("btn-keep-awake").style.display = "";
+    } catch (_) {}
+  }
+
+  async function openKeepAwakeModal() {
+    $("keep-awake-modal").style.display = "flex";
+    try {
+      const s = await api("GET", "/system/keep-awake", true);
+      $("keep-awake-status").textContent = t(s.enabled ? "keep_awake_on" : "keep_awake_off");
+      $("keep-awake-enable").style.display = s.enabled ? "none" : "";
+      $("keep-awake-disable").style.display = s.enabled ? "" : "none";
+    } catch (e) {
+      $("keep-awake-status").textContent = t("error_prefix", { err: e.message || e });
+    }
+  }
+
+  function closeKeepAwakeModal() {
+    $("keep-awake-modal").style.display = "none";
+  }
+
+  async function saveKeepAwake(enabled) {
+    try {
+      await api("POST", "/system/keep-awake", true, { enabled });
+      showToast(t("toast_saved"), "ok");
+      closeKeepAwakeModal();
+    } catch (e) {
+      showToast(t("error_prefix", { err: e.message || e }), "err");
+    }
+  }
+
   // ---- main poll loop ------------------------------------------------------
 
   async function refresh() {
@@ -1832,6 +1914,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       $("uplink-badge").style.display = (uplink && uplink.connected) ? "" : "none";
       $("updated").textContent = new Date().toLocaleTimeString(localeTag());
       refreshUninstallButton();
+      refreshKeepAwakeButton();
       refreshOfflineButton();
       $("status-dot").className = "dot ok";
       $("error-banner").className = "error-banner";

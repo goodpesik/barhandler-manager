@@ -722,3 +722,43 @@ def test_registering_an_id_kept_unparsed_replaces_that_entry(tmp_path: Path) -> 
 
     stored = json.loads(path.read_text(encoding="utf-8"))["terminals"]
     assert stored == [other]
+
+
+def test_a_printec_terminal_saved_on_the_old_bridge_port_moves_to_5001(tmp_path: Path) -> None:
+    """PET-1718 — PosAPI kinds dialled a JSON bridge on 8080; the Printec
+    terminal itself listens on 5001. A saved registration is moved on load,
+    and every id the till may hold keeps resolving."""
+    path = tmp_path / "terminals.json"
+
+    def entry(host: str, kind: str, sid: str, serial=None, port: int = 8080) -> dict:
+        descriptor = _descriptor(host=host, port=port, sid=sid).model_copy(
+            update={"kind": kind, "serial": serial},
+        )
+        return {"descriptor": descriptor.model_dump(), "kind": kind, "nickname": host}
+
+    pumb_old = make_network_terminal_id("10.0.0.7", 8080, None)
+    raif_legacy = legacy_network_terminal_id("10.0.0.8", 8080, _SERIAL)
+    raif_8080 = make_network_terminal_id("10.0.0.8", 8080, _SERIAL)
+    ssi_id = make_network_terminal_id("10.0.0.9", 8080, None)
+    path.write_text(json.dumps({"terminals": [
+        entry("10.0.0.7", "pumb_pos", pumb_old),
+        entry("10.0.0.8", "raif_pos", raif_legacy, serial=_SERIAL),
+        entry("10.0.0.9", "generic_ssi", ssi_id),
+    ]}))
+
+    first_start = TerminalRegistry(path=path)
+    first_start.load()
+    # The move is written, not only made in memory on every start.
+    stored = json.loads(path.read_text(encoding="utf-8"))["terminals"]
+    assert sorted(t["descriptor"]["network"]["port"] for t in stored) == [5001, 5001, 8080]
+    next_start = TerminalRegistry(path=path)  # reads back what was written
+    next_start.load()
+
+    pumb_new = make_network_terminal_id("10.0.0.7", 5001, None)
+    raif_new = make_network_terminal_id("10.0.0.8", 5001, _SERIAL)
+    for registry in (first_start, next_start):
+        for held, current in [(pumb_old, pumb_new), (raif_legacy, raif_new), (raif_8080, raif_new)]:
+            reg = registry.get_registration(held)
+            assert (reg.descriptor.id, reg.descriptor.network.port) == (current, 5001), held
+        # Not a PosAPI kind: an SSI unit on 8080 is left where it is.
+        assert registry.get_registration(ssi_id).descriptor.network.port == 8080

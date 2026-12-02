@@ -136,6 +136,9 @@ _TRN_CANCELED = 4
 
 # responseCode signals (Purchase 5.1.2 / spec intro)
 _RESPONSE_OK = "0000"
+#: getLastResult: "0" is a success; "2" (in progress) and anything else are
+#: not an outcome.
+_LAST_RESULT_OK = "0"
 # >=1000 → device-level error (1000 General, 1001 UserCanceled, 1002 EMVDecline,
 #         1003 BatchFull, 1004 NoHostConn, 1005 NoPaper, 1006 KeysError,
 #         1007 NoCardReader, 1008 TxnAlreadyComplete)
@@ -538,18 +541,15 @@ class PrivatBankTerminalAdapter(TerminalAdapter):
             connect_attempts=connect_attempts,
         )
 
-    async def ping(self) -> bool:
+    async def _ping_once(self) -> bool:
         """Liveness check. Uses handshake-style leading delimiter on
         the assumption each call is a fresh connection (we don't hold
-        long-lived sockets). Never raises."""
-        try:
-            response = await self._send(
-                {"method": "PingDevice", "step": 0},
-                leading_delimiter=True,
-                timeout=3.0,
-            )
-        except TerminalUnavailable:
-            return False
+        long-lived sockets). Failures raise; the base `ping` logs them."""
+        response = await self._send(
+            {"method": "PingDevice", "step": 0},
+            leading_delimiter=True,
+            timeout=3.0,
+        )
         return isinstance(response, dict) and response.get("error") is False
 
     async def get_info(self) -> dict:
@@ -675,9 +675,21 @@ class PrivatBankTerminalAdapter(TerminalAdapter):
         _raise_if_error(response)
         params = response.get("params") or {}
         last_result = str(params.get("LastResult") or "")
-        status = "ok" if last_result == "0" else "declined"
+        if last_result != _LAST_RESULT_OK:
+            # "2" is «still in progress»; it and any other value say nothing
+            # about the money, so they are never reported as a refusal.
+            logger.warning(
+                "[%s] getLastResult answered LastResult=%r, the outcome is "
+                "unknown — check the terminal",
+                self.descriptor.id, last_result,
+            )
+            raise TerminalUnavailable(
+                f"terminal answered LastResult={last_result or 'empty'}: "
+                "the outcome is unknown — check the terminal",
+                code="result_unknown",
+            )
         return AcquirerResult(
-            status=status,
+            status="ok",
             raw_transaction_result=f"LastResult={last_result}",
             vendor_data=params,
         )
@@ -802,9 +814,10 @@ def _result_from_purchase(
     `responseCode` (>=1000 → device error) so we catch both signals.
     """
     if not isinstance(response, dict):
-        return AcquirerResult(
-            status="declined",
-            error_message=f"unexpected response shape: {type(response).__name__}",
+        raise TerminalUnavailable(
+            f"unexpected response shape: {type(response).__name__}, "
+            "the outcome is unknown — check the terminal",
+            code="result_unknown",
         )
     params = response.get("params") or {}
     response_code = str(params.get("responseCode") or "")
@@ -830,8 +843,17 @@ def _result_from_purchase(
             status = "cancelled"
         elif response_code == _RESPONSE_OK:
             status = "ok"  # some methods (GetReceiptInfo) don't set trnStatus
+        elif response_code:
+            status = "declined"  # the bank's or the device's own refusal code
         else:
-            status = "declined"
+            # Neither a status nor a response code: nothing says whether the
+            # money moved, so this is never reported as a refusal.
+            raise TerminalUnavailable(
+                f"terminal answered no trnStatus and no responseCode "
+                f"(trnStatus={trn_status_raw!r}): the outcome is unknown — "
+                "check the terminal",
+                code="result_unknown",
+            )
 
     fiscal_id, bank_id = _parse_adv(params.get("adv"))
 

@@ -801,17 +801,24 @@ def _rewrite_uplink_block(
     Raises on an OSError so the caller can decide what that is worth —
     for a shutdown it is worth a log line, not a refusal.
     """
+    _rewrite_config(lambda text: _replace_uplink_in_config(
+        text, enabled, tenant,
+        tenant_id=tenant_id, tenant_name=tenant_name, url=url,
+        enabled_at=enabled_at,
+    ))
+
+
+def _rewrite_config(change) -> None:
+    """Read config.yaml, apply `change` to its text, write it back atomically
+    (temporary file, fsync, rename). Every config.yaml writer goes through
+    here — see `_rewrite_uplink_block` for why each step is there."""
     _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     text = (
         _CONFIG_PATH.read_text(encoding="utf-8")
         if _CONFIG_PATH.exists()
         else "server:\n  port: 9999\n"
     )
-    new_text = _replace_uplink_in_config(
-        text, enabled, tenant,
-        tenant_id=tenant_id, tenant_name=tenant_name, url=url,
-        enabled_at=enabled_at,
-    )
+    new_text = change(text)
     tmp = _CONFIG_PATH.with_suffix(_CONFIG_PATH.suffix + ".tmp")
     # No `newline=` on purpose: this keeps the line endings the ones the
     # file has always had on each platform, so an operator editing the
@@ -989,6 +996,60 @@ async def set_uplink(payload: UplinkPayload, request: Request) -> dict:
             "url": _DEFAULT_UPLINK_URL,
         },
     }
+
+
+_KEEP_AWAKE_LINE_RE = re.compile(r"^mac_keep_awake:[^\n]*$", re.MULTILINE)
+
+
+def replace_keep_awake_in_config(text: str, enabled: bool) -> str:
+    """Set the top-level `mac_keep_awake` line; added at the top when absent
+    (after `uplink:` it would sit inside the block the uplink rewrite owns)."""
+    line = f"mac_keep_awake: {'true' if enabled else 'false'}"
+    if _KEEP_AWAKE_LINE_RE.search(text):
+        return _KEEP_AWAKE_LINE_RE.sub(line, text, count=1)
+    header = "# macOS: keep the Mac on mains power awake (dashboard setting)\n"
+    return header + line + "\n\n" + text
+
+
+class KeepAwakePayload(BaseModel):
+    enabled: bool
+
+
+@router.get("/keep-awake")
+async def get_keep_awake(request: Request) -> dict:
+    from src.services import mac_keep_awake
+
+    cfg = getattr(request.app.state, "config", {})
+    return {
+        "supported": mac_keep_awake.is_supported(),
+        "enabled": cfg.get("mac_keep_awake") is True,
+        "active": getattr(request.app.state, "keep_awake", None) is not None,
+    }
+
+
+@router.post("/keep-awake")
+async def set_keep_awake(payload: KeepAwakePayload, request: Request) -> dict:
+    """Turn «keep the Mac awake on mains power» on or off: saved to
+    config.yaml for the next start and applied now, no restart."""
+    from src.services import mac_keep_awake
+
+    if not mac_keep_awake.is_supported():
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "keep_awake_unsupported", "message": "only macOS has this setting"},
+        )
+    try:
+        _rewrite_config(lambda text: replace_keep_awake_in_config(text, payload.enabled))
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"can't write {_CONFIG_PATH}: {exc}",
+        ) from exc
+    state = request.app.state
+    cfg = getattr(state, "config", None)
+    if isinstance(cfg, dict):
+        cfg["mac_keep_awake"] = payload.enabled
+    state.keep_awake = mac_keep_awake.apply(getattr(state, "keep_awake", None), payload.enabled)
+    return {"enabled": payload.enabled, "active": state.keep_awake is not None}
 
 
 @router.get("/update-log")

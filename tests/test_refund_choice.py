@@ -107,14 +107,14 @@ class TestEveryAdapterAnswersTheSameRefundContract:
         from src.services.terminals.base import TerminalAdapter
         from src.services.terminals.bpos import BposTerminalAdapter
         from src.services.terminals.oschad import OschadTerminalAdapter
-        from src.services.terminals.posapi import PosApiTerminalAdapter
+        from src.services.terminals.printec import PrintecPosApiAdapter
         from src.services.terminals.privatbank import PrivatBankTerminalAdapter
         from src.services.terminals.ssi import SSITerminalAdapter
 
         adapters = [
             BposTerminalAdapter,
             OschadTerminalAdapter,
-            PosApiTerminalAdapter,
+            PrintecPosApiAdapter,
             PrivatBankTerminalAdapter,
             SSITerminalAdapter,
         ]

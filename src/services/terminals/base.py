@@ -14,6 +14,7 @@ loop with the rest of the FastAPI app.
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from typing import Awaitable, Callable, Optional
 
@@ -24,6 +25,8 @@ from src.models.terminal import (
     TerminalDescriptor,
     TerminalRegistration,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TerminalUnavailable(RuntimeError):
@@ -201,10 +204,36 @@ class TerminalAdapter(ABC):
         bool decision per host.
         """
 
-    @abstractmethod
     async def ping(self) -> bool:
         """Quick liveness check — `PingDevice` in SSI. Returns False on
-        any failure, never raises."""
+        any failure, never raises.
+
+        Every failure is logged here with its reason, for every adapter:
+        the route answers `{"ok": false}` without raising, so nothing else
+        would record whether the terminal refused the connection, timed
+        out, or answered something other than a positive reply."""
+        terminal_id = self.descriptor.id
+        try:
+            alive = await self._ping_once()
+        except TerminalUnavailable as exc:
+            logger.warning(
+                "[ping] terminal=%s kind=%s failed code=%s msg=%s",
+                terminal_id, self.registration.kind,
+                getattr(exc, "code", None), exc,
+            )
+            return False
+        if not alive:
+            logger.warning(
+                "[ping] terminal=%s kind=%s replied with no positive answer",
+                terminal_id, self.registration.kind,
+            )
+        return alive
+
+    @abstractmethod
+    async def _ping_once(self) -> bool:
+        """One liveness exchange. Raises `TerminalUnavailable` when the
+        terminal cannot be reached or the reply cannot be read; returns
+        True only on a positive reply."""
 
     @abstractmethod
     async def get_info(self) -> dict:

@@ -15,7 +15,7 @@ loop.
 
 The console handoff is the shared `decisions` queue: `_await_decision()` pushes
 a `Pending` and blocks until the console thread sets the outcome — used by the
-single-step protocols (Privat / PosAPI / BPOS / Oschad). SSI/Mono is two-step
+single-step protocols (Privat / BPOS / Oschad). SSI/Mono is two-step
 (ack then poll) and drives the same queue from its own state machine.
 """
 
@@ -119,7 +119,7 @@ class Pending:
 class BankEmulator(ABC):
     """Device side of one bank's ECR protocol."""
 
-    #: short protocol id, e.g. "ssi" / "posapi"
+    #: short protocol id, e.g. "ssi" / "bpos"
     protocol: str = "generic"
     #: default listen port for this protocol
     default_port: int = 0

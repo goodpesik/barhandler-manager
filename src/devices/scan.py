@@ -630,7 +630,7 @@ def _without_loopback_twins(descriptors: list) -> list:
     return kept
 SSI_TCP_PORT = 3000     # SSI ECR JSON framed-TCP transport (doc §1.1)
 PB_TCP_PORT = 2000      # PrivatBank ECR JSON direct-terminal port (spec §1)
-POSAPI_TCP_PORT = 8080  # Printec PosAPI bridge (Raiffeisen / PUMB)
+PRINTEC_TCP_PORT = 5001  # Printec PosAPI spoken by the terminal itself
 BPOS_TCP_PORT = 8888    # BPOS1 / BPOS Light bridge (Pivdenny / Sense)
 OSCHAD_TCP_PORT = 7777  # Oschadbank ECR bridge
 
@@ -648,14 +648,14 @@ def _terminal_port_adapters() -> dict[int, list]:
     """
     from src.services.terminals.bpos import BposTerminalAdapter
     from src.services.terminals.oschad import OschadTerminalAdapter
-    from src.services.terminals.posapi import PosApiTerminalAdapter
+    from src.services.terminals.printec import PrintecPosApiAdapter
     from src.services.terminals.privatbank import PrivatBankTerminalAdapter
     from src.services.terminals.ssi import SSITerminalAdapter
 
     return {
         SSI_TCP_PORT: [SSITerminalAdapter, PrivatBankTerminalAdapter],
         PB_TCP_PORT: [PrivatBankTerminalAdapter, SSITerminalAdapter],
-        POSAPI_TCP_PORT: [PosApiTerminalAdapter],
+        PRINTEC_TCP_PORT: [PrintecPosApiAdapter],
         BPOS_TCP_PORT: [BposTerminalAdapter],
         OSCHAD_TCP_PORT: [OschadTerminalAdapter],
     }
@@ -757,7 +757,7 @@ def discover_network_terminals(
     reporting a clean empty result for a scan that was cut short.
 
     Covered: SSI ECR JSON (Mono, 3000), PrivatBank JSON (2000),
-    Printec PosAPI (Raif/PUMB bridge, 8080), BPOS1/Light (Pivdenny/Sense
+    Printec PosAPI direct to the terminal (Raiffeisen/PUMB, 5001), BPOS1/Light (Pivdenny/Sense
     bridge, 8888), Oschad ECR (bridge, 7777).
     """
     started = time.monotonic()
@@ -880,7 +880,7 @@ def discover_network_terminals(
         hosts_scanned=len(hosts),
         ssi_port_found=len(open_by_port.get(SSI_TCP_PORT, [])),
         pb_port_found=len(open_by_port.get(PB_TCP_PORT, [])),
-        posapi_port_found=len(open_by_port.get(POSAPI_TCP_PORT, [])),
+        printec_port_found=len(open_by_port.get(PRINTEC_TCP_PORT, [])),
         bpos_port_found=len(open_by_port.get(BPOS_TCP_PORT, [])),
         oschad_port_found=len(open_by_port.get(OSCHAD_TCP_PORT, [])),
     )

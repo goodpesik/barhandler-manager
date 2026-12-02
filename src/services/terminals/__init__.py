@@ -2,7 +2,7 @@
 
   - ssi        SSI ECR JSON (Servus) — Monobank + any SSI-firmware unit
   - privatbank PrivatBank ECR JSON — Ingenico/PAX/NEWLAND
-  - posapi     Verifone Printec PosAPI — Raiffeisen / PUMB (via bridge)
+  - printec    Printec PosAPI direct over LAN — Raiffeisen / PUMB / any Printec terminal
   - bpos       BPOS1 / BPOS Light — Bank Pivdenny / Sense (via bridge)
   - oschad     Oschadbank ECR (via bridge)
 
@@ -15,7 +15,7 @@ Adding a vendor with a different protocol = new module implementing the
 from src.services.terminals.base import TerminalAdapter, TerminalUnavailable
 from src.services.terminals.bpos import BposTerminalAdapter
 from src.services.terminals.oschad import OschadTerminalAdapter
-from src.services.terminals.posapi import PosApiTerminalAdapter
+from src.services.terminals.printec import PrintecPosApiAdapter
 from src.services.terminals.privatbank import PrivatBankTerminalAdapter
 from src.services.terminals.ssi import SSITerminalAdapter
 
@@ -24,7 +24,7 @@ __all__ = [
     "TerminalUnavailable",
     "SSITerminalAdapter",
     "PrivatBankTerminalAdapter",
-    "PosApiTerminalAdapter",
+    "PrintecPosApiAdapter",
     "BposTerminalAdapter",
     "OschadTerminalAdapter",
 ]

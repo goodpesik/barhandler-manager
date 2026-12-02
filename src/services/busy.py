@@ -47,6 +47,8 @@ CRITICAL_OPERATIONS: dict[tuple[str, str], str] = {
     # оплаті, тож оновлення посеред нього так само неприпустиме.
     ("POST", "/terminal/refund"): "повернення на картку",
     ("POST", "/terminal/{terminal_id}/cancel"): "скасування оплати на терміналі",
+    # PET-1718 — closing the day talks to every bank host of the terminal.
+    ("POST", "/terminal/{terminal_id}/close-day"): "закриття дня на терміналі",
     ("POST", "/print/receipt"): "друк чека",
     ("POST", "/print/fiscal"): "друк фіскального чека",
     ("POST", "/print/text"): "друк",

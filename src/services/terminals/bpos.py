@@ -157,11 +157,8 @@ class BposTerminalAdapter(TerminalAdapter):
             encode=encode_frame, read_frame=read_frame, timeout=timeout,
         )
 
-    async def ping(self) -> bool:
-        try:
-            response = await self._send({"cmd": _CMD_STATUS}, timeout=3.0)
-        except TerminalUnavailable:
-            return False
+    async def _ping_once(self) -> bool:
+        response = await self._send({"cmd": _CMD_STATUS}, timeout=3.0)
         return "result" in response
 
     async def get_info(self) -> dict:
@@ -226,8 +223,17 @@ def _result_from_purchase(
         status = "cancelled"
     elif result == _RESULT_APPROVED:
         status = "ok"
-    else:
+    elif result == _RESULT_DECLINED:
         status = "declined"
+    else:
+        # Any other digit (or none) says nothing about the money, so it is
+        # never reported as a refusal the till could read as safe to retry.
+        logger.warning("[bpos] result %r is not an outcome — check the terminal", result)
+        raise TerminalUnavailable(
+            f"terminal answered result={result or 'empty'}: the outcome is "
+            "unknown — check the terminal",
+            code="result_unknown",
+        )
     return AcquirerResult(
         status=status,
         transaction_uid=transaction_uid,

@@ -93,7 +93,7 @@ Wire-level brief; full spec in `docs/SSI-ECR-JSON-protocol-v1.3.2.pdf`.
 3. ECR polls `{"method":"GetStatus"}` every 500ms (with 300ms inter-request pause). Wait for `status` to become **S00** (idle, single-step done) OR **S08** (waiting for step 2).
 4. ECR calls `GetLastResult` (or `GetResultByUid` if we have a `transactionUid`).
    - If `transactionResult` = `"FIRST_STEP_COMPLETED"` OR the idle status was S08 → **send Purchase step:2 with same params**, wait for next S00, call GetLastResult again. The second call has the real `APPROVED`/`DECLINED` + `rrn` + `authCode`.
-   - If `transactionResult` is anything else → that's the final outcome. Map via `_OK_RESULTS` / `_CANCELLED_RESULTS` sets in `ssi.py`.
+   - Otherwise it is the final outcome: `_OK_RESULTS` → ok, `_CANCELLED_RESULTS` → cancelled, `DECLINED*` → declined. Any other value (empty, a placeholder, unknown) is raised as `result_unknown`, never declined — a till reads declined as safe to charge again.
 5. On `status == "ok"` (success), pull `{"method":"GetLastReceipt"}` — terminal hands back the cardholder slip text (plain text on Linux X990, JSON array with `DynamicImageItem` hex-PNG on Android). Stored in `AcquirerResult.terminal_receipt` so the frontend can print it on a receipt printer. (Terminal doesn't auto-print slip in SSI-driven mode by design — the ECR owns slip printing.)
 
 ### Status codes (§4.3.4)
