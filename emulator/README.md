@@ -5,7 +5,7 @@ manager flow with no hardware:
 
 | Run | Emulates | What you do |
 |---|---|---|
-| `python3 -m emulator` | **POS terminal** — any supported bank (SSI / Privat / PosAPI / BPOS / Oschad) | pick a bank, approve / decline / cancel charges **and refunds** from a console menu |
+| `python3 -m emulator` | **POS terminal** — any supported bank (SSI / Privat / BPOS / Oschad) | pick a bank, approve / decline / cancel charges **and refunds** from a console menu |
 | `python3 -m emulator.printer` | **ESC/POS thermal printer** (RAW/9100) | watch receipts render live in your browser |
 | `python3 -m emulator.label_printer` | **TSPL label printer** (RAW/9100) | watch labels render live in your browser |
 | `python3 -m emulator.zebra_label_printer` | **Zebra LP 2824 Plus** (ZPL II + EPL2, RAW/9100) | watch labels render live in your browser; a TSPL job pauses it like the real printer |
@@ -286,7 +286,7 @@ restarting.
 all — SSI (`Refund` / `Void` / `PartialVoid`) and PrivatBank (`Refund`). The
 console says which one it is asking about, and the emulator refuses a refund
 that arrives without the key the real terminal needs: `rrn` or `authCode` for
-a refund, the terminal receipt number for a void. PosAPI / BPOS / Oschad have
+a refund, the terminal receipt number for a void. BPOS / Oschad have
 no refund in the manager either (`base.refund` answers `refund_unsupported`),
 so their emulators do not pretend to have one: an unknown command is refused,
 never answered with a quiet "success".
@@ -298,8 +298,8 @@ merchant. The second is derived from the first: the trailing
 number of `--merchant-id` and of `--terminal-id` steps up by one, and
 `--merchant-name` gets its position appended. Every protocol reports the whole
 list in its merchant-list response (`GetMerchantListDetailed`,
-`ServiceMessage getMerchantList`, `GET_MERCHANTS`, cmd `80`, `merchants`);
-PrivatBank keys that response by the merchant's index, the other four carry the
+`ServiceMessage getMerchantList`, cmd `80`, `merchants`);
+PrivatBank keys that response by the merchant's index, the other three carry the
 merchant id. Operations run for the first merchant.
 
 | Bank(s) | Protocol | Default port | `kind` |
@@ -307,14 +307,15 @@ merchant id. Operations run for the first merchant.
 | Monobank | SSI ECR JSON (STX/LEN/LRC) | 3000 | `mono_pos` |
 | any SSI-firmware unit | SSI ECR JSON | 3000 | `generic_ssi` |
 | PrivatBank | PrivatBank JSON (`\x00`-terminated) | 2000 | `privat_pos` |
-| Raiffeisen / PUMB | Printec PosAPI (newline JSON) | 8080 | `raif_pos` / `pumb_pos` |
 | Bank Pivdenny / Sense (Alfa) | BPOS1 / Light (len-prefixed JSON) | 8888 | `pivdenny_pos` / `sense_pos` |
 | Oschadbank | Oschad ECR (STX/ETX JSON) | 7777 | `oschad_pos` |
 
 Each emulator is byte-consistent with its manager adapter
 (`src/services/terminals/*.py`); `tests/test_emulator_roundtrip.py` drives the
-real adapters against every emulator to keep them in lock-step. The bridge
-protocols (PosAPI/BPOS/Oschad) reproduce our best-effort model of those wire
+real adapters against every emulator to keep them in lock-step. Printec PosAPI
+terminals (`raif_pos` / `pumb_pos` / `printec_pos`) have no emulator here; the
+adapter is tested against a scripted fake terminal in `tests/test_printec.py`.
+The bridge protocols (BPOS/Oschad) reproduce our best-effort model of those wire
 formats — see the `# SPEC:` notes in the adapters.
 
 > **Local only.** Not imported by the manager app, not wired into any route,
@@ -326,11 +327,11 @@ formats — see the `# SPEC:` notes in the adapters.
 cd barhandler-manager
 pip install -r emulator/requirements.txt
 python -m emulator                    # menu: pick a bank
-python -m emulator --kind raif_pos    # or start straight on one bank
+python -m emulator --kind privat_pos  # or start straight on one bank
 ```
 
-Options: `--kind {mono_pos,generic_ssi,privat_pos,raif_pos,pumb_pos,
-pivdenny_pos,sense_pos,oschad_pos}`, `--host`, `--port` (override the bank's
+Options: `--kind {mono_pos,generic_ssi,privat_pos,pivdenny_pos,sense_pos,
+oschad_pos}`, `--host`, `--port` (override the bank's
 default port), `--manager-port` (default 9999), `--merchant-id`,
 `--merchant-name`, `--terminal-id` (all three name the **first** merchant).
 
@@ -352,7 +353,7 @@ bank you picked:
 curl -X POST http://127.0.0.1:9999/terminal/register-manual \
   -H "X-Api-Key: bf11b47b-e139-4f03-8e02-9c2e692f91b8" \
   -H "Content-Type: application/json" \
-  -d '{"host":"127.0.0.1","port":8080,"kind":"raif_pos","nickname":"Емулятор"}'
+  -d '{"host":"127.0.0.1","port":2000,"kind":"privat_pos","nickname":"Емулятор"}'
 ```
 
 (`X-Api-Key` is the manager's `DEFAULT_API_KEY`; override if your `config.yaml`

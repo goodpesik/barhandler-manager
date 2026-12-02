@@ -1,8 +1,7 @@
-"""Adapter ↔ fake-bridge round-trip tests for the three new protocols.
+"""Adapter ↔ fake-bridge round-trip tests for the bridge protocols.
 
 Each protocol gets a tiny in-process asyncio server that speaks its exact
-framing (newline for PosAPI, 4-byte length prefix for BPOS, STX/ETX for
-Oschad) and returns canned responses. We drive the real adapter against it
+framing (4-byte length prefix for BPOS, STX/ETX for Oschad) and returns canned responses. We drive the real adapter against it
 and assert the unified AcquirerResult mapping — this is the contract the
 bundled emulator must also satisfy.
 
@@ -25,52 +24,11 @@ from src.models.terminal import (
 )
 from src.services.terminals.bpos import BposTerminalAdapter
 from src.services.terminals.oschad import OschadTerminalAdapter
-from src.services.terminals.posapi import PosApiTerminalAdapter
 
 
 # ---------------------------------------------------------------------------
 # Fake bridges — one framing + responder per protocol
 # ---------------------------------------------------------------------------
-
-
-def _posapi_respond(req: dict) -> dict:
-    fn = req.get("function")
-    if fn == "ECHO":
-        return {"function": "ECHO", "responseCode": "00"}
-    if fn == "GET_INFO":
-        return {"function": "GET_INFO", "responseCode": "00",
-                "model": "Verifone X990", "serial": "SN-POSAPI"}
-    if fn == "GET_MERCHANTS":
-        return {"function": "GET_MERCHANTS", "responseCode": "00",
-                "merchants": [{"merchantId": "M1", "terminalId": "T1", "name": "Бар"}]}
-    if fn == "PURCHASE":
-        amt = req.get("amount")
-        if amt == 1:  # sentinel → decline
-            return {"function": "PURCHASE", "responseCode": "05", "approved": False,
-                    "responseText": "Do not honour"}
-        return {"function": "PURCHASE", "responseCode": "00", "approved": True,
-                "rrn": "000000000123", "authCode": "654321", "pan": "**1234",
-                "cardScheme": "Visa", "terminalId": "T1",
-                "reference": req.get("reference")}
-    if fn in ("ABORT", "VOID"):
-        return {"function": fn, "responseCode": "00"}
-    if fn == "GET_LAST":
-        return {"function": "GET_LAST", "responseCode": "00", "approved": True,
-                "rrn": "000000000123", "authCode": "654321"}
-    return {"function": fn, "responseCode": "00"}
-
-
-async def _posapi_handler(reader, writer):
-    try:
-        line = await reader.readuntil(b"\n")
-        req = json.loads(line[:-1].decode())
-        resp = _posapi_respond(req)
-        writer.write(json.dumps(resp).encode() + b"\n")
-        await writer.drain()
-    except (asyncio.IncompleteReadError, ConnectionError):
-        pass
-    finally:
-        writer.close()
 
 
 def _bpos_respond(req: dict) -> dict:
@@ -165,44 +123,6 @@ def _reg(host: str, port: int, kind: TerminalKind) -> TerminalRegistration:
 
 
 # ---------------------------------------------------------------------------
-# PosAPI (Printec) — Raiffeisen / PUMB
-# ---------------------------------------------------------------------------
-
-
-def test_posapi_probe_ping_merchants_and_charge():
-    async def body():
-        server, host, port = await _start(_posapi_handler)
-        try:
-            desc = await PosApiTerminalAdapter.probe(host, port)
-            assert desc is not None
-            assert desc.kind == TerminalKind.generic_posapi.value
-            assert desc.model == "Verifone X990"
-
-            adapter = PosApiTerminalAdapter(_reg(host, port, TerminalKind.raif_pos))
-            assert await adapter.ping() is True
-
-            merchants = await adapter.list_merchants()
-            assert [m.merchant_id for m in merchants] == ["M1"]
-
-            res = await adapter.charge(
-                ChargeRequest(amount_kopecks=12300, transaction_uid="u1"))
-            assert res.status == "ok"
-            assert res.rrn == "000000000123"
-            assert res.auth_code == "654321"
-            assert res.paysys == "Visa"
-            assert res.transaction_uid == "u1"
-
-            decl = await adapter.charge(ChargeRequest(amount_kopecks=1))
-            assert decl.status == "declined"
-            assert decl.error_code == "05"
-        finally:
-            server.close()
-            await server.wait_closed()
-
-    asyncio.run(body())
-
-
-# ---------------------------------------------------------------------------
 # BPOS — Pivdenny / Sense
 # ---------------------------------------------------------------------------
 
@@ -265,32 +185,12 @@ def test_oschad_probe_and_charge():
 
 
 # ---------------------------------------------------------------------------
-# A wrong-protocol server must NOT be mis-probed as another protocol
-# ---------------------------------------------------------------------------
-
-
-def test_posapi_probe_rejects_bpos_server():
-    async def body():
-        server, host, port = await _start(_bpos_handler)
-        try:
-            # PosAPI probe sends newline-JSON; the BPOS server expects a
-            # length prefix, so the handshake must fail → None, not a crash.
-            desc = await PosApiTerminalAdapter.probe(host, port)
-            assert desc is None
-        finally:
-            server.close()
-            await server.wait_closed()
-
-    asyncio.run(body())
-
-
-# ---------------------------------------------------------------------------
-# Socket release — shared by all three protocols above
+# Socket release — shared by the bridge protocols above
 # ---------------------------------------------------------------------------
 
 
 def test_a_failing_close_does_not_lose_the_bridge_result(monkeypatch):
-    """`exchange` is the single transport under BPOS, Oschad and PosAPI.
+    """`exchange` is the single transport under BPOS and Oschad.
     Its release runs in a `finally`, so an unguarded `close()` that throws
     on a half-dead socket replaces whatever the caller was about to
     return — on a bridge that had just approved a payment that turns an
@@ -376,15 +276,17 @@ def test_every_adapter_ping_logs_why_the_terminal_is_unreachable(caplog):
 
 def test_ping_logs_a_reply_that_is_not_a_positive_answer(caplog):
     async def refusing_handler(reader, writer):
-        await reader.readuntil(b"\n")
-        writer.write(b'{"function":"ECHO","responseCode":"05"}\n')
+        header = await reader.readexactly(4)
+        await reader.readexactly(int.from_bytes(header, "big"))
+        reply = b'{"cmd":"0"}'  # no `result`: not a positive answer
+        writer.write(len(reply).to_bytes(4, "big") + reply)
         await writer.drain()
         writer.close()
 
     async def body():
         server, host, port = await _start(refusing_handler)
         try:
-            adapter = PosApiTerminalAdapter(_reg(host, port, TerminalKind.pumb_pos))
+            adapter = BposTerminalAdapter(_reg(host, port, TerminalKind.pivdenny_pos))
             assert await adapter.ping() is False
         finally:
             server.close()

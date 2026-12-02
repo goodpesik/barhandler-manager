@@ -28,7 +28,6 @@ from emulator.base_terminal import (
 )
 from emulator.bpos_terminal import BposTerminalEmulator
 from emulator.oschad_terminal import OschadTerminalEmulator
-from emulator.posapi_terminal import PosApiTerminalEmulator
 from emulator.privat_terminal import PrivatTerminalEmulator
 from emulator.ssi_terminal import SSITerminalEmulator
 from src.models.terminal import (
@@ -42,14 +41,12 @@ from src.models.terminal import (
 )
 from src.services.terminals.bpos import BposTerminalAdapter
 from src.services.terminals.oschad import OschadTerminalAdapter
-from src.services.terminals.posapi import PosApiTerminalAdapter
 from src.services.terminals.privatbank import PrivatBankTerminalAdapter
 from src.services.terminals.ssi import SSITerminalAdapter
 
 CASES = [
     ("ssi", SSITerminalEmulator, SSITerminalAdapter, TerminalKind.mono_pos),
     ("privat", PrivatTerminalEmulator, PrivatBankTerminalAdapter, TerminalKind.privat_pos),
-    ("posapi", PosApiTerminalEmulator, PosApiTerminalAdapter, TerminalKind.raif_pos),
     ("bpos", BposTerminalEmulator, BposTerminalAdapter, TerminalKind.pivdenny_pos),
     ("oschad", OschadTerminalEmulator, OschadTerminalAdapter, TerminalKind.oschad_pos),
 ]
@@ -79,16 +76,15 @@ def _wire_merchant_ids(name: str, merchants: list[Merchant]) -> list[str]:
 
 
 #: Protocols whose merchant-list entry carries a terminal id of its own. The
-#: other three answer with the merchant id and the name only, so their
+#: others answer with the merchant id and the name only, so their
 #: adapters have no terminal id to report.
-PROTOCOLS_WITH_WIRE_TERMINAL_ID = frozenset({"ssi", "posapi"})
+PROTOCOLS_WITH_WIRE_TERMINAL_ID = frozenset({"ssi"})
 
 
 def _wire_terminal_ids(name: str, merchants: list[Merchant]) -> list[Optional[str]]:
     """The terminal id each protocol reports per merchant-list entry.
 
-    SSI (`GetMerchantListDetailed`) and PosAPI (`GET_MERCHANTS`) carry one per
-    entry; BPOS (cmd `80`), Oschad (`merchants`) and PrivatBank
+    SSI (`GetMerchantListDetailed`) carries one per entry; BPOS (cmd `80`), Oschad (`merchants`) and PrivatBank
     (`getMerchantList`) carry none, so the adapter reports None.
     """
     if name in PROTOCOLS_WITH_WIRE_TERMINAL_ID:
@@ -250,10 +246,9 @@ def test_ssi_unknown_method_is_refused_instead_of_approved():
 @pytest.mark.parametrize("name,emu_cls,request_frame,ok_field,ok_value", [
     ("ssi", SSITerminalEmulator, {"method": "Nope"}, "error", False),
     ("privat", PrivatTerminalEmulator, {"method": "Nope"}, "error", False),
-    ("posapi", PosApiTerminalEmulator, {"function": "NOPE"}, "responseCode", "00"),
     ("bpos", BposTerminalEmulator, {"cmd": "777"}, "result", "0"),
     ("oschad", OschadTerminalEmulator, {"op": "nope"}, "rc", "000"),
-], ids=["ssi", "privat", "posapi", "bpos", "oschad"])
+], ids=["ssi", "privat", "bpos", "oschad"])
 def test_an_unknown_command_is_refused_by_every_emulator(
     name, emu_cls, request_frame, ok_field, ok_value,
 ):

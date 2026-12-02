@@ -107,7 +107,6 @@ class TestEveryAdapterAnswersTheSameRefundContract:
         from src.services.terminals.base import TerminalAdapter
         from src.services.terminals.bpos import BposTerminalAdapter
         from src.services.terminals.oschad import OschadTerminalAdapter
-        from src.services.terminals.posapi import PosApiTerminalAdapter
         from src.services.terminals.printec import PrintecPosApiAdapter
         from src.services.terminals.privatbank import PrivatBankTerminalAdapter
         from src.services.terminals.ssi import SSITerminalAdapter
@@ -115,14 +114,13 @@ class TestEveryAdapterAnswersTheSameRefundContract:
         adapters = [
             BposTerminalAdapter,
             OschadTerminalAdapter,
-            PosApiTerminalAdapter,
             PrintecPosApiAdapter,
             PrivatBankTerminalAdapter,
             SSITerminalAdapter,
         ]
         # Перелік іменований, а не виведений з модуля: інакше тест погодився
         # б із тим, що якийсь адаптер просто зник із перевірки.
-        assert len(adapters) == 6
+        assert len(adapters) == 5
 
         base = list(inspect.signature(TerminalAdapter.refund).parameters)
         for cls in adapters:
