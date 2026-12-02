@@ -1098,3 +1098,14 @@ async def test_an_operation_in_progress_is_unknown(path: str) -> None:
     with pytest.raises(TerminalUnavailable) as caught:
         await _outcome_on_path(path, "IN_PROGRESS")
     assert caught.value.code == "result_unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["CONNECTION_TIMEOUT", "PRINTER_ERROR"])
+async def test_a_host_timeout_or_printer_error_is_unknown_not_declined(raw: str) -> None:
+    """A host timeout may follow an approval the terminal never heard back,
+    and a printer error may follow an approved charge: neither says the money
+    stayed put, so neither may be read as a refusal."""
+    with pytest.raises(TerminalUnavailable) as caught:
+        await _outcome_on_path("single", raw)
+    assert caught.value.code == "result_unknown"
