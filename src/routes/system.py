@@ -1084,10 +1084,13 @@ async def set_keep_awake(payload: KeepAwakePayload, request: Request) -> dict:
 def _token_to_keep(presented: Optional[str], tenant_id: str, saved: dict) -> str:
     """The token to store after a toggle: the one sent with it, else the saved
     one while the tenant is unchanged. A token is signed for one install and
-    one tenant, so a saved token of another tenant could never verify."""
+    one tenant, so a saved token of another tenant could never verify.
+    A tenant that was not known yet (empty saved id) is not a change: a token
+    saved before the tenant was first detected stays."""
     if presented is not None:
         return presented
-    if tenant_id == saved.get("tenant_id", ""):
+    saved_tenant_id = saved.get("tenant_id", "")
+    if not saved_tenant_id or tenant_id == saved_tenant_id:
         return str(saved.get("uplink_token", ""))
     return ""
 
