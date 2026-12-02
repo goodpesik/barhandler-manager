@@ -114,6 +114,13 @@ def test_which_token_a_toggle_keeps(presented, tenant_id, expected):
     assert system._token_to_keep(presented, tenant_id, saved) == expected
 
 
+def test_a_token_saved_before_the_tenant_was_known_stays():
+    # The token came through /system/uplink/token while no tenant was saved;
+    # the first detected tenant is not a tenant change.
+    saved = {"tenant_id": "", "uplink_token": "saved"}
+    assert system._token_to_keep(None, "app_x", saved) == "saved"
+
+
 def test_a_token_that_is_not_base64url_is_refused():
     from pydantic import ValidationError
 
