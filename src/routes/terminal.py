@@ -50,12 +50,21 @@ class ManualTerminalRequest(BaseModel):
 
     Use when the scan can't reach the terminal (CGNAT / mobile hotspot /
     VLAN). Operator looks up the terminal's IP in its admin menu and
-    types it in. `kind` picks the SSI variant — picks `mono_pos` /
-    `privat_pos` /  `raif_pos` / `pivdenny_pos` / `generic_ssi`.
+    types it in. `kind` names the protocol family — `mono_pos` /
+    `privat_pos` / `raif_pos` / `pivdenny_pos` / `generic_ssi` and the
+    rest — and named, it is the one used.
+
+    It is optional, like on `/terminal/register`: omitted, the kind is
+    the one already known for that address (the descriptor a scan filed
+    for it, then the previous registration), and SSI only when nothing
+    is known. Defaulted here instead, a Printec terminal the scan had
+    already identified became an SSI registration as soon as it was
+    entered by address, and the address-keyed descriptor it overwrote
+    then carried SSI into every later registration at that id too.
     """
     host: str = Field(min_length=1)
     port: int = Field(default=3000, ge=1, le=65535)
-    kind: TerminalKind = TerminalKind.generic_ssi
+    kind: Optional[TerminalKind] = None
     nickname: Optional[str] = None
     label: Optional[str] = None
     # The merchant the terminal charges through. For a Printec terminal set up
@@ -65,11 +74,19 @@ class ManualTerminalRequest(BaseModel):
 
 class SerialTerminalRequest(BaseModel):
     """Body for POST /terminal/register-serial — a USB terminal reached over a
-    virtual COM port (Windows). Same ECR JSON as TCP, driven over the port."""
+    virtual COM port (Windows). Same ECR JSON as TCP, driven over the port.
+
+    `kind` is optional on the same terms as on the other two registration
+    endpoints: named, it is used as named; omitted, the kind is the one
+    already known for that port (the descriptor on file, then the previous
+    registration), and SSI only when nothing is known. A COM port is never
+    probed — writing to an arbitrary port could disturb another serial
+    device — so what is known for it is what an earlier registration left,
+    and a default here replaced exactly that."""
 
     port: str = Field(min_length=1)      # "COM4" / "/dev/ttyACM0"
     baudrate: int = Field(default=115200)
-    kind: TerminalKind = TerminalKind.privat_pos
+    kind: Optional[TerminalKind] = None
     nickname: Optional[str] = None
     label: Optional[str] = None
 

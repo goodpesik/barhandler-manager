@@ -100,6 +100,16 @@ def _kind_enum(value: object) -> TerminalKind:
     return TerminalKind(getattr(value, "value", value))
 
 
+def _descriptor_kind(descriptor: Optional[TerminalDescriptor]) -> Optional[TerminalKind]:
+    """The kind a descriptor carries, as the enum, or nothing when the
+    descriptor is absent or was filed without one (no probe has read the
+    protocol yet). `TerminalDescriptor` is built with `use_enum_values`,
+    so the field is a plain string."""
+    if descriptor is None or descriptor.kind is None:
+        return None
+    return _kind_enum(descriptor.kind)
+
+
 def _descriptor_address(descriptor: TerminalDescriptor) -> str:
     net = descriptor.network
     if net is not None:
@@ -748,11 +758,28 @@ class TerminalRegistry:
 
     # ---------- mutations ----------
 
+    def _descriptor_on_file(self, terminal_id: str) -> Optional[TerminalDescriptor]:
+        """What is already known about this id: the descriptor the last
+        scan filed for it, else the one kept with its registration.
+
+        Both are richer than anything an operator can type — they come
+        from a probe that has spoken a protocol to the device — so a
+        manually entered terminal is merged onto them instead of over
+        them.
+        """
+        known = self._last_discovery.get(terminal_id)
+        if known is not None:
+            return known
+        resolved = self._resolve(terminal_id)
+        if resolved is None:
+            return None
+        return self._registrations[resolved].descriptor
+
     def add_manual_descriptor(
         self,
         host: str,
         port: int,
-        kind: TerminalKind = TerminalKind.generic_ssi,
+        kind: Optional[TerminalKind] = None,
         label: Optional[str] = None,
     ) -> TerminalDescriptor:
         """Stage a TerminalDescriptor from operator-provided host/port
@@ -763,19 +790,41 @@ class TerminalRegistry:
         into `_last_discovery` so the existing `register()` path picks
         it up.
 
+        `kind` is what the operator named, and nothing when the operator
+        named nothing. Without a serial the id is the address alone, so
+        it is the same id the scan files its own descriptor under: a
+        typed descriptor written over that one drops the kind the probe
+        identified, and every later registration at that id — including
+        an `id` + `nickname` one from the till — is then driven by the
+        default adapter. So what the operator typed is merged onto what
+        is on file: the address, and the kind and label only where they
+        were given. The kind left out stays the one on file, and the
+        model and the HTTP-or-framed detail of the address stay too.
+
         Serial is unknown here — the operator types an address, nobody
         has talked to the device yet — so the id can only be the address
         itself, and it does change if the terminal later moves to a new
         IP. That is the same fallback discovery uses when its probe
         could not read a serial; both go through one helper so the two
-        paths cannot drift apart."""
+        paths cannot drift apart. It also means a descriptor on file
+        under this id carries no serial of its own to keep."""
         terminal_id = make_network_terminal_id(host, port, None)
+        known = self._descriptor_on_file(terminal_id)
         descriptor = TerminalDescriptor(
             id=terminal_id,
             transport=TerminalTransport.network,
-            label=label or f"{kind.value} @ {host}",
-            kind=kind,
-            network=TerminalNetworkAddress(host=host, port=port),
+            label=label or self._manual_label(known, kind, host),
+            kind=kind if kind is not None else _descriptor_kind(known),
+            model=known.model if known is not None else None,
+            network=TerminalNetworkAddress(
+                host=host,
+                port=port,
+                use_http=bool(
+                    known is not None
+                    and known.network is not None
+                    and known.network.use_http
+                ),
+            ),
         )
         self._last_discovery[terminal_id] = descriptor
         return descriptor
@@ -784,25 +833,45 @@ class TerminalRegistry:
         self,
         port: str,
         baudrate: int = 115200,
-        kind: TerminalKind = TerminalKind.privat_pos,
+        kind: Optional[TerminalKind] = None,
         label: Optional[str] = None,
     ) -> TerminalDescriptor:
         """Stage a serial/COM terminal (USB terminal on Windows = virtual COM
         port). Same JSON protocol as TCP, driven over the port. Caches into
         `_last_discovery` so the existing `register()` path binds it — mirrors
-        add_manual_descriptor for network."""
+        add_manual_descriptor for network, down to the merge: a kind the
+        operator did not name is taken from what is on file for the port
+        rather than replaced by a default."""
         from src.models.terminal import TerminalSerialAddress
 
         terminal_id = make_terminal_id(TerminalTransport.serial, port, "")
+        known = self._descriptor_on_file(terminal_id)
         descriptor = TerminalDescriptor(
             id=terminal_id,
             transport=TerminalTransport.serial,
-            label=label or f"{kind.value} @ {port}",
-            kind=kind,
+            label=label or self._manual_label(known, kind, port),
+            kind=kind if kind is not None else _descriptor_kind(known),
+            model=known.model if known is not None else None,
             com=TerminalSerialAddress(port=port, baudrate=baudrate),
         )
         self._last_discovery[terminal_id] = descriptor
         return descriptor
+
+    @staticmethod
+    def _manual_label(
+        known: Optional[TerminalDescriptor],
+        kind: Optional[TerminalKind],
+        address: str,
+    ) -> str:
+        """Label for a manually entered terminal: the named kind and the
+        address, else the label on file, else the address alone. The kind
+        is part of the label, so a kind the operator names relabels; a
+        kind the operator leaves out keeps the label as it is."""
+        if kind is not None:
+            return f"{kind.value} @ {address}"
+        if known is not None and known.label:
+            return known.label
+        return f"POS terminal @ {address}"
 
     def _kind_for_registration(
         self,
@@ -822,14 +891,16 @@ class TerminalRegistry:
         into the descriptor, else the one this terminal was registered
         under before, else SSI. A caller that names nothing — the POS
         "Add" button sends `id` and `nickname` — therefore gets the
-        probed protocol rather than a default.
+        probed protocol rather than a default. This is the only place
+        the order is decided; registration by address and by COM port
+        reach it through the descriptor they stage.
 
         A stored kind that disagrees with the descriptor is replaced,
         and the replacement is logged. Both the chosen kind and where it
         came from go to the log at a level production keeps, because
         this is the one decision that makes a live terminal look dead.
         """
-        probed = TerminalKind(descriptor.kind) if descriptor.kind is not None else None
+        probed = _descriptor_kind(descriptor)
         stored = _kind_enum(existing.kind) if existing is not None else None
         if req.kind is not None:
             kind, source = req.kind, "the caller"
@@ -841,11 +912,15 @@ class TerminalRegistry:
         else:
             kind, source = TerminalKind.generic_ssi, "the default"
         if probed is not None and kind is not probed:
+            # The source is the one the chain above actually used, never a
+            # fixed phrase: named in the line, a source that did not decide
+            # this registration sends whoever reads the log after the
+            # terminal has gone quiet looking in the wrong place.
             logger.warning(
                 "terminal %s (%s) is registered as %s although its descriptor "
-                "says %s: the caller named the kind, so the named one wins",
+                "says %s: the kind from %s wins",
                 descriptor.id, _descriptor_address(descriptor),
-                kind.value, probed.value,
+                kind.value, probed.value, source,
             )
         if stored is not None and kind is not stored:
             logger.warning(

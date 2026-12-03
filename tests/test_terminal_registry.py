@@ -865,3 +865,129 @@ def test_re_registering_with_no_descriptor_keeps_the_stored_kind(tmp_path: Path)
     ))
 
     assert (reg.kind, reg.nickname) == (TerminalKind.printec_pos, "Каса 1")
+
+
+def test_a_terminal_entered_by_address_keeps_the_kind_the_scan_identified(
+    tmp_path: Path,
+) -> None:
+    """The operator types the address of a terminal the scan has already
+    identified (the scan reached it, the dashboard's "add by address" form
+    is the one in front of them, and that form may be sent with no
+    protocol). Entered with no protocol named, the registration must still
+    be the identified one, and the descriptor staged for that address must
+    keep it — the id is the address alone, so the very next registration
+    at that id, the till's `id` + `nickname` Add, reads this descriptor."""
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    discovered = _printec_descriptor()
+    registry.remember_descriptors([discovered])
+
+    staged = registry.add_manual_descriptor(host="127.0.0.1", port=5001)
+    manual = registry.register(TerminalRegistrationRequest(
+        id=staged.id, nickname="Бар",
+    ))
+    from_the_till = registry.register(TerminalRegistrationRequest(
+        id=staged.id, nickname="Бар",
+    ))
+
+    assert staged.id == discovered.id
+    assert staged.kind == TerminalKind.printec_pos
+    assert (manual.kind, from_the_till.kind) == (
+        TerminalKind.printec_pos, TerminalKind.printec_pos,
+    )
+    assert isinstance(registry.adapter_for(staged.id), PrintecPosApiAdapter)
+
+
+def test_a_kind_named_by_address_wins_and_holds(tmp_path: Path) -> None:
+    """Registration by address exists for the terminal the scan cannot
+    reach or has read wrong, so a protocol named in that form is the one
+    used — and it stays used: the till's next Add must not take the
+    terminal back off the named protocol."""
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    registry.remember_descriptors([_printec_descriptor()])
+
+    staged = registry.add_manual_descriptor(
+        host="127.0.0.1", port=5001, kind=TerminalKind.generic_ssi,
+    )
+    named = registry.register(TerminalRegistrationRequest(
+        id=staged.id, kind=TerminalKind.generic_ssi,
+    ))
+    from_the_till = registry.register(TerminalRegistrationRequest(
+        id=staged.id, nickname="Бар",
+    ))
+
+    assert (named.kind, from_the_till.kind) == (
+        TerminalKind.generic_ssi, TerminalKind.generic_ssi,
+    )
+    assert isinstance(registry.adapter_for(staged.id), SSITerminalAdapter)
+
+
+def test_a_com_port_entered_again_keeps_the_kind_it_is_registered_under(
+    tmp_path: Path,
+) -> None:
+    """A COM port is never probed, so what is known about it is what its
+    last registration left. Re-entering the port — the operator corrects
+    the baud rate or the nickname — with no protocol named must keep that
+    kind instead of taking the port back to a default."""
+    path = tmp_path / "terminals.json"
+    registry = TerminalRegistry(path=path)
+    first = registry.add_manual_descriptor_serial(
+        port="COM4", kind=TerminalKind.mono_pos,
+    )
+    registry.register(TerminalRegistrationRequest(
+        id=first.id, kind=TerminalKind.mono_pos,
+    ))
+
+    # A fresh manager process: the discovery cache is empty, the file is all.
+    restarted = TerminalRegistry(path=path)
+    restarted.load()
+    staged = restarted.add_manual_descriptor_serial(port="COM4", baudrate=9600)
+    reg = restarted.register(TerminalRegistrationRequest(
+        id=staged.id, nickname="Каса 1",
+    ))
+
+    assert staged.kind == TerminalKind.mono_pos
+    assert reg.kind == TerminalKind.mono_pos
+    assert reg.descriptor.com is not None and reg.descriptor.com.baudrate == 9600
+
+
+def test_the_log_names_the_source_the_kind_really_came_from(
+    tmp_path: Path, caplog,
+) -> None:
+    """Both lines that report a kind being overridden or replaced name the
+    source the chain used. A fixed phrase there sends whoever reads the log
+    after a terminal has gone quiet to the wrong place: the caller is asked
+    to stop naming a kind it never named."""
+    path = tmp_path / "terminals.json"
+    descriptor = _printec_descriptor()
+
+    registry = TerminalRegistry(path=path)
+    registry.remember_descriptors([descriptor])
+    with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
+        registry.register(TerminalRegistrationRequest(
+            id=descriptor.id, kind=TerminalKind.generic_ssi,
+        ))
+    overridden = [
+        r.getMessage() for r in caplog.records
+        if "although its descriptor" in r.getMessage()
+    ]
+    assert len(overridden) == 1, overridden
+    assert "from the caller wins" in overridden[0]
+
+    # Nothing named this time: the kind comes from the descriptor, so the
+    # line about the replaced kind must say that and not "the caller".
+    caplog.clear()
+    restarted = TerminalRegistry(path=path)
+    restarted.load()
+    restarted.remember_descriptors([descriptor])
+    with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
+        reg = restarted.register(TerminalRegistrationRequest(
+            id=descriptor.id, nickname="Бар",
+        ))
+
+    assert reg.kind == TerminalKind.printec_pos
+    replaced = [
+        r.getMessage() for r in caplog.records if "changes kind" in r.getMessage()
+    ]
+    assert len(replaced) == 1, replaced
+    assert "from discovery" in replaced[0]
+    assert "the caller" not in replaced[0]
