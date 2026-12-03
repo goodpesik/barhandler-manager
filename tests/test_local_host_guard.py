@@ -30,11 +30,29 @@ def test_foreign_host_is_refused_before_any_route(
     assert r.status_code == 403
 
 
-def test_foreign_host_websocket_upgrade_is_refused(client: TestClient) -> None:
-    from starlette.websockets import WebSocketDisconnect
+def test_foreign_host_websocket_upgrade_is_refused() -> None:
+    # The manager has no WebSocket route of its own, so the guard is put in
+    # front of a throwaway one: a local Host gets through, a foreign one is
+    # refused at the upgrade.
+    from starlette.applications import Starlette
+    from starlette.routing import WebSocketRoute
+    from starlette.websockets import WebSocket, WebSocketDisconnect
 
+    from src.services.local_host_guard import LocalHostOnly
+
+    async def greet(ws: WebSocket) -> None:
+        await ws.accept()
+        await ws.send_text("hello")
+        await ws.close()
+
+    app = Starlette(routes=[WebSocketRoute("/ws", greet)])
+    app.add_middleware(LocalHostOnly)
+    ws_client = TestClient(app)
+
+    with ws_client.websocket_connect("/ws", headers={"Host": "localhost:9999"}) as ws:
+        assert ws.receive_text() == "hello"
     with pytest.raises(WebSocketDisconnect):
-        with client.websocket_connect("/", headers={"Host": "rebind.attacker.example"}):
+        with ws_client.websocket_connect("/ws", headers={"Host": "rebind.attacker.example"}):
             pass
 
 
