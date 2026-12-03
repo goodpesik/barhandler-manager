@@ -50,3 +50,48 @@ def test_our_pages_may_call(client, origin):
 def test_other_pages_may_not(client, origin):
     r = preflight(client, origin)
     assert r.headers.get("access-control-allow-origin") != origin
+
+
+# Firebase Hosting is free for anyone: only our own sites may call, by exact
+# name, and only they get the Private Network Access answer.
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://petshandler-production.web.app",
+        "https://fitstudiocrm.web.app",
+        "https://bar-handler.firebaseapp.com",
+    ],
+)
+def test_our_firebase_sites_may_call_the_private_network(client, origin):
+    r = client.options(
+        "/printers",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Private-Network": "true",
+        },
+    )
+    assert r.headers.get("access-control-allow-origin") == origin
+    assert r.headers.get("access-control-allow-private-network") == "true"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://evil.web.app",
+        "https://evil.firebaseapp.com",
+        "https://bar-handler--preview-abc.web.app",
+        "https://petshandler-dev.web.app.evil.example",
+    ],
+)
+def test_other_firebase_sites_get_no_cors_answer(client, origin):
+    r = client.options(
+        "/printers",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Private-Network": "true",
+        },
+    )
+    assert r.headers.get("access-control-allow-origin") != origin
+    assert r.headers.get("access-control-allow-private-network") is None

@@ -20,6 +20,18 @@ from src.constants import DEFAULT_API_KEY
 from src.server import create_app
 
 
+@pytest.fixture(autouse=True)
+def testclient_host_is_local(monkeypatch):
+    """TestClient sends `Host: testserver`; the manager refuses any Host that
+    is not this machine. Count TestClient's name as local for the suite —
+    the Host check itself is tested with explicit foreign Host headers."""
+    from src.services import local_host_guard
+    monkeypatch.setattr(
+        local_host_guard, "LOCAL_HOST_NAMES",
+        local_host_guard.LOCAL_HOST_NAMES | {"testserver"},
+    )
+
+
 @pytest.fixture
 def auth_headers() -> dict:
     """Send the real product handshake on every authenticated call —
