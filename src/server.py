@@ -10,6 +10,7 @@ import functools
 from contextlib import asynccontextmanager
 from pathlib import Path
 import logging
+import re
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Security
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -27,6 +28,7 @@ from src.routes import (
     dashboard, devices, drawer, fiscal_it, health, offline, print_routes, station, system, terminal,
     version,
 )
+from src.services.local_host_guard import LocalHostOnly
 from src.services.busy import BusyTracker, guard_critical
 from src.services.station_settings import StationSettings
 from src.services.offline_offer import OfflineOffer, offer_product
@@ -36,6 +38,18 @@ from src.services.terminals import printec
 from src.services.work_journal import WorkJournal
 from src.services.update_check import UpdateChecker
 from src.version import installed_version
+
+# Firebase Hosting sites our admin apps are deployed to (dev and production of
+# Petshandler, Fitshandler and BarHandler). The browser may call the manager
+# from `<site>.web.app` and `<site>.firebaseapp.com` of these sites only.
+OUR_FIREBASE_SITES = (
+    "petshandler-dev",
+    "petshandler-production",
+    "fitstudiocrm",
+    "fitstudiocrm-production",
+    "bar-handler",
+    "barhandler-production",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -241,36 +255,31 @@ def create_app(config: dict) -> FastAPI:
         work_journal_service.set_active(None)
         await registry.disconnect_all()
 
-    app = FastAPI(title="Handler Device Manager", version="2.2.0", lifespan=lifespan)
+    app = FastAPI(title="Handler Device Manager", version="2.2.1", lifespan=lifespan)
 
     # CORS — the browser drives this service directly from the
     # BarHandler/FitStudio web apps (and from any future local web UI).
-    # All callers live on the same host so a permissive policy is safe;
-    # the X-Api-Key middleware below is what actually gates access.
+    # Only the pages listed here may read the answers; the X-Api-Key check
+    # below refuses every acting request that does not carry the key.
     cors_origins = config["server"].get("cors_origins") or [
         "http://localhost:4115",      # bar-handler-app dev server
         "http://localhost:4200",      # generic Angular default
         "http://localhost:8080",
         "https://barhandler.com",
     ]
-    # Match every Firebase Hosting subdomain (production sites, preview
-    # channels, and *.firebaseapp.com fallback URLs) so newly-deployed
-    # projects don't need a manager-side config bump to talk to the
-    # local bridge. Preview channels use a `--` separator like
-    # `bar-handler--preview-abc.web.app`, which the regex below covers.
-    # Operators can still override with their own cors_origin_regex
-    # in config.yaml if they need something narrower.
     # Default regex covers:
-    #  - any Firebase Hosting subdomain (production + preview channels)
-    #  - any *.firebaseapp.com fallback URL
-    #  - tenant deployments on barhandler.com / petshandler.com /
-    #    fitstudiocrm.com / fitshandler.com — apex domains AND any subdomain depth
-    #    (biergarten-lviv.barhandler.com, app.fitstudiocrm.com, etc.)
-    #  - localhost on any port via http or https (covers dev servers
-    #    and Capacitor Android wrappers, which use `https://localhost`)
+    #  - the Firebase Hosting sites our admin apps are deployed to, by exact
+    #    name (default `.web.app` and `.firebaseapp.com` URLs). Any other
+    #    Firebase site is refused: anyone can publish one there for free, and
+    #    the API key below ships in public code, so it cannot be the only gate.
+    #  - our own domains barhandler.com / petshandler.com / fitstudiocrm.com /
+    #    fitshandler.com — apex domains AND any subdomain depth
+    #  - localhost / 127.0.0.1 on any port via http or https (dev servers, the
+    #    offline till, Capacitor Android wrappers on `https://localhost`)
     #  - capacitor://localhost (Capacitor 4+ native bridge)
-    # X-Api-Key middleware still gates every request, so liberal CORS
-    # here is safe — the key is what actually authorises calls.
+    # Operators can still override with their own cors_origin_regex in
+    # config.yaml.
+    firebase_sites = "|".join(re.escape(site) for site in OUR_FIREBASE_SITES)
     cors_origin_regex = config["server"].get("cors_origin_regex") or (
         r"^("
         r"https?://localhost(:\d+)?"
@@ -279,7 +288,7 @@ def create_app(config: dict) -> FastAPI:
         # manager; without this its preflight got 400 and nothing printed.
         r"|https?://127\.0\.0\.1(:\d+)?"
         r"|capacitor://localhost"
-        r"|https://[a-zA-Z0-9-]+\.(web\.app|firebaseapp\.com)"
+        rf"|https://({firebase_sites})\.(web\.app|firebaseapp\.com)"
         r"|https://([a-zA-Z0-9-]+\.)*barhandler\.com"
         r"|https://([a-zA-Z0-9-]+\.)*petshandler\.com"
         r"|https://([a-zA-Z0-9-]+\.)*fitstudiocrm\.com"
@@ -532,5 +541,10 @@ def create_app(config: dict) -> FastAPI:
     # PET-1087 — this station: its identifier, its work journal, the device
     # settings the app keeps here.
     app.include_router(station.router, prefix="/station", dependencies=[Depends(verify_key)])
+
+    # Added last, so it is the outermost layer: a request whose Host header
+    # does not name this machine (DNS rebinding) is refused before CORS, the
+    # key check or any route sees it, WebSocket upgrades included.
+    app.add_middleware(LocalHostOnly)
 
     return app
