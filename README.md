@@ -171,7 +171,7 @@ server:
 ```
 
 - **`api_key`** — статичний handshake-токен; не секрет в класичному сенсі, просто щоб сторонній процес на хості не відкрив скриньку випадково.
-- **`cors_origin_regex`** — матчить будь-який субдомен barhandler.com / petshandler.com / fitstudiocrm.com та їхні `.web.app` деплої.
+- **`cors_origin_regex`** — за замовчуванням пускає субдомени barhandler.com / petshandler.com / fitstudiocrm.com / fitshandler.com, localhost і лише наші власні сайти Firebase Hosting (за точною назвою); інші сайти `.web.app` / `.firebaseapp.com` відхиляються. Запити, у яких заголовок Host не localhost / 127.0.0.1 / [::1], відхиляються з кодом 403.
 
 Ширина паперу, drawer pin, code page — налаштовуються через UI веб-додатку і зберігаються у `printers.json`.
 
@@ -404,7 +404,7 @@ server:
 ```
 
 - **`api_key`** — static handshake token; not a secret in the traditional sense, just prevents random processes on the host from accidentally opening the drawer.
-- **`cors_origin_regex`** — matches any subdomain of barhandler.com / petshandler.com / fitstudiocrm.com and their `.web.app` deploys.
+- **`cors_origin_regex`** — by default allows subdomains of barhandler.com / petshandler.com / fitstudiocrm.com / fitshandler.com, localhost, and only our own Firebase Hosting sites (by exact name); any other `.web.app` / `.firebaseapp.com` site is refused. Requests whose Host header is not localhost / 127.0.0.1 / [::1] are refused with 403.
 
 Paper width, drawer pin, code page — configured through the web app UI and stored in `printers.json`.
 
