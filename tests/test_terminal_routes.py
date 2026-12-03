@@ -699,7 +699,7 @@ async def _two_charges_the_second_while_the_first_runs(
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
-        transport=transport, base_url="http://manager",
+        transport=transport, base_url="http://127.0.0.1:9999",
     ) as ac:
         with patch(
             "src.services.terminals.ssi.SSITerminalAdapter.charge", new=charge,
@@ -820,7 +820,7 @@ async def test_a_refund_waits_for_the_charge_on_the_same_terminal(
         import httpx
 
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://manager",
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:9999",
         ) as ac:
             with patch(
                 "src.services.terminals.ssi.SSITerminalAdapter.charge",

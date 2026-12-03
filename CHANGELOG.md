@@ -13,6 +13,11 @@ block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
 
+## [2.2.1]
+
+### Security
+- Only our own admin sites and localhost may call the device; requests with a foreign Host are refused.
+
 ## [2.2.0]
 
 ### Added
