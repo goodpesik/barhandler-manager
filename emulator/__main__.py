@@ -3,6 +3,7 @@
     python -m emulator                    # pick a bank from a menu
     python -m emulator --kind raif_pos    # start straight on one bank
     python -m emulator --host 0.0.0.0     # listen on all interfaces
+    python -m emulator --kind pumb_pos --answer approve   # no console menu
 
 Pick which bank/terminal to emulate at startup. While idle you can switch to
 another bank without restarting (the old listener is torn down and the new
@@ -10,7 +11,8 @@ protocol comes up on its own port). Every Purchase pops an arrow-key menu:
 Approve / Decline / Cancel.
 
 Supported: Monobank & generic SSI, PrivatBank, Bank Pivdenny/Sense (BPOS),
-Oschadbank. Local test tool only —
+Oschadbank, Printec PosAPI (PUMB / Raiffeisen / any Printec). Local test
+tool only —
 not imported by the manager app.
 """
 
@@ -40,6 +42,7 @@ from .base_terminal import (
 )
 from .bpos_terminal import BposTerminalEmulator
 from .oschad_terminal import OschadTerminalEmulator
+from .printec_terminal import PrintecTerminalEmulator
 from .privat_terminal import PrivatTerminalEmulator
 from .ssi_terminal import SSITerminalEmulator
 
@@ -58,12 +61,15 @@ API_KEY = "bf11b47b-e139-4f03-8e02-9c2e692f91b8"  # manager DEFAULT_API_KEY
 #: Menu labels for how many merchants the emulated terminal carries.
 MERCHANT_COUNT_LABELS = {1: "1 мерчант", 2: "2 мерчанти"}
 
+#: `--answer` value -> the console decision it stands for.
+AUTO_ANSWERS = {"approve": "a", "decline": "d", "cancel": "c"}
+
 
 @dataclass(frozen=True)
 class Bank:
     key: str            # manager TerminalKind value (register-manual `kind`)
     label: str          # menu label
-    protocol: str       # ssi | privat | bpos | oschad
+    protocol: str       # ssi | privat | bpos | oschad | printec
     port: int           # default listen port
     build: Callable[..., BankEmulator]
 
@@ -95,6 +101,12 @@ BANKS: list[Bank] = [
          _simple(BposTerminalEmulator, "Ingenico Move 2500")),
     Bank("oschad_pos", "Oschadbank  (ECR)", "oschad", 7777,
          _simple(OschadTerminalEmulator, "PAX A930")),
+    Bank("pumb_pos", "PUMB  (Printec PosAPI)", "printec", 5001,
+         _simple(PrintecTerminalEmulator, "Verifone VX520")),
+    Bank("raif_pos", "Raiffeisen  (Printec PosAPI)", "printec", 5001,
+         _simple(PrintecTerminalEmulator, "Verifone VX520")),
+    Bank("printec_pos", "Any Printec  (PosAPI)", "printec", 5001,
+         _simple(PrintecTerminalEmulator, "Verifone VX520")),
 ]
 BANKS_BY_KEY = {b.key: b for b in BANKS}
 
@@ -132,21 +144,46 @@ def _select_merchant_count(current: Optional[int] = None) -> Optional[int]:
     ).ask()
 
 
+def register_body(bank: Bank, host: str, port: int, profile: Optional[str]) -> str:
+    """JSON body of `POST /terminal/register-manual` for this emulator.
+
+    Only a Printec terminal takes a profile: the manager has no other way to
+    learn it (PosAPI has no merchant list) and reports it as the terminal's
+    single merchant.
+    """
+    extra = (
+        f',"default_merchant_id":"{profile}"'
+        if profile and bank.protocol == "printec" else ""
+    )
+    return (
+        f'{{"host":"{host}","port":{port},"kind":"{bank.key}",'
+        f'"nickname":"Емулятор"{extra}}}'
+    )
+
+
 def _banner(
     bank: Bank, host: str, port: int, manager_port: int,
-    merchants: list[Merchant],
+    merchants: list[Merchant], profile: Optional[str] = None,
 ) -> None:
     register = (
         f"curl -X POST http://127.0.0.1:{manager_port}/terminal/register-manual \\\n"
         f'  -H "X-Api-Key: {API_KEY}" -H "Content-Type: application/json" \\\n'
-        f'  -d \'{{"host":"{host}","port":{port},"kind":"{bank.key}","nickname":"Емулятор"}}\''
+        f"  -d '{register_body(bank, host, port, profile)}'"
     )
     body = Text()
     body.append(f"{bank.label}\n", style="bold cyan")
     body.append(f"protocol {bank.protocol}\n\n", style="dim")
     body.append("Listening on  ", style="dim")
     body.append(f"{host}:{port}\n\n", style="bold green")
-    body.append(f"Мерчантів: {len(merchants)}\n", style="dim")
+    if bank.protocol == "printec":
+        body.append(
+            "PosAPI не має списку мерчантів: менеджер покаже "
+            + (f"один — профіль {profile}" if profile else "порожній список")
+            + "\n", style="dim",
+        )
+        merchants = []
+    else:
+        body.append(f"Мерчантів: {len(merchants)}\n", style="dim")
     for index, merchant in enumerate(merchants):
         body.append(
             f"  {index + 1}. {merchant.merchant_name}  "
@@ -161,7 +198,7 @@ def _banner(
     console.print(Panel(body, title="🏦  BARHANDLER TERMINAL EMULATOR", border_style="cyan"))
 
 
-def _prompt_outcome(pending: Pending) -> str:
+def _show_pending(pending: Pending) -> None:
     amount = _format_amount(pending.amount_kopecks, pending.currency)
     console.print()
     # BH-177 — видно, ЩО саме підтверджують: повернення від оплати тут
@@ -173,6 +210,10 @@ def _prompt_outcome(pending: Pending) -> str:
         border_style="magenta" if pending.kind == "purchase" else "yellow",
         title="Нова транзакція",
     ))
+
+
+def _prompt_outcome(pending: Pending) -> str:
+    _show_pending(pending)
     choice = questionary.select(
         "Що робить термінал?",
         choices=[
@@ -194,13 +235,22 @@ def _print_result(decision: str, amount: str) -> None:
         console.print(f"   [bold yellow]⊘ CANCELLED[/]  {amount}\n")
 
 
-def _wait_for_transactions(decisions: "queue.Queue[Pending]") -> None:
-    """Serve Purchases until the operator presses Ctrl-C to return to the menu."""
+def _wait_for_transactions(
+    decisions: "queue.Queue[Pending]", auto_answer: Optional[str] = None,
+) -> None:
+    """Serve Purchases until the operator presses Ctrl-C to return to the menu.
+
+    With `auto_answer` ('a' | 'd' | 'c') every operation gets that outcome
+    without the menu."""
     console.print("[dim]Чекаю на транзакції… (Ctrl-C — назад у меню)[/]\n")
     try:
         while True:
             pending = decisions.get()
-            decision = _prompt_outcome(pending)
+            if auto_answer:
+                _show_pending(pending)
+                decision = auto_answer
+            else:
+                decision = _prompt_outcome(pending)
             pending.decision = decision
             pending.event.set()
             _print_result(decision, _format_amount(pending.amount_kopecks, pending.currency))
@@ -222,6 +272,13 @@ def main() -> None:
                         help="name of the first merchant")
     parser.add_argument("--terminal-id", default=DEFAULT_TERMINAL_ID,
                         help="terminal id of the first merchant")
+    parser.add_argument("--answer", choices=list(AUTO_ANSWERS), default=None,
+                        help="answer every operation this way, no console menu "
+                             "(with --kind the emulator starts waiting at once)")
+    parser.add_argument("--profile", default=None,
+                        help="Printec only: the bank profile put into the printed "
+                             "register command; the manager then reports it as "
+                             "the terminal's merchant")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -230,6 +287,7 @@ def main() -> None:
     )
 
     decisions: "queue.Queue[Pending]" = queue.Queue()
+    auto_answer = AUTO_ANSWERS.get(args.answer) if args.answer else None
 
     def on_traffic(direction: str, message: dict) -> None:
         logging.getLogger("emulator").info("%s %s", direction.upper(), message)
@@ -270,7 +328,12 @@ def main() -> None:
                 running_bank = selected
                 running_merchants = merchant_count
                 _banner(selected, args.host, port, args.manager_port,
-                        emulator.merchants)
+                        emulator.merchants, args.profile)
+
+            if args.kind and auto_answer:
+                # Unattended run: no idle menu, Ctrl-C quits.
+                _wait_for_transactions(decisions, auto_answer)
+                break
 
             action = questionary.select(
                 "Режим очікування:",
@@ -288,7 +351,7 @@ def main() -> None:
             ).ask()
 
             if action == "wait":
-                _wait_for_transactions(decisions)
+                _wait_for_transactions(decisions, auto_answer)
             elif action == "switch":
                 picked = _select_bank(current=running_bank)
                 if picked is not None:

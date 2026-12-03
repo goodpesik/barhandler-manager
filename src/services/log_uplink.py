@@ -20,7 +20,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Protocol
 
-from src.services.uplink_secret import uplink_secret
 
 
 MAX_LINE_BYTES = 4096
@@ -179,10 +178,12 @@ class LogUplinkClient:
         # the network — the one thing the remote diagnostics are for — runs in
         # exactly such a thread (`asyncio.to_thread`, a blocking TCP sweep).
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-        # Resolve the build-time secret now, so its «missing» warning is
-        # written before the socket exists and not between connect and the
-        # handshake.
-        uplink_secret()
+        # Said before the socket exists, not between connect and the handshake.
+        if not self._cfg.get("uplink_token"):
+            self._log.warning(
+                "uplink: no uplink token saved; the logs server accepts this "
+                "connection only in transition mode, as unverified",
+            )
         self._sio.on("connect", self._on_connect, namespace="/managers")
         self._sio.on("disconnect", self._on_disconnect, namespace="/managers")
         self._sio.on("diagnostic", self._on_diagnostic, namespace="/managers")
@@ -461,8 +462,21 @@ class LogUplinkClient:
             self._log.debug(f"uplink emit {event} skipped: {e!r}")
 
     async def _on_connect(self) -> None:
-        # The handshake goes first: a server that requires the uplink secret
+        # The handshake goes first: a server that requires the uplink token
         # drops every message sent before it.
+        await self._send_handshake()
+        self._log.info(f"uplink connected to {self._cfg['url']}")
+        if self._handler is not None:
+            self._handler.flush_buffer()
+
+    async def update_token(self, token: str) -> None:
+        """Take a new uplink token and, when connected, send the handshake
+        again on the live socket so the logs server re-checks it."""
+        self._cfg["uplink_token"] = token
+        if self.connected:
+            await self._send_handshake()
+
+    async def _send_handshake(self) -> None:
         tenant_id = self._cfg.get("tenant_id", "")
         tenant_name = self._cfg.get("tenant_name", "")
         handshake = {
@@ -478,13 +492,12 @@ class LogUplinkClient:
             "platform": _platform.platform(),
             "started_at": datetime.now(timezone.utc).isoformat(),
         }
-        secret = uplink_secret()
-        if secret:
-            handshake["uplink_secret"] = secret
+        # Per-install token from the product server; the logs server verifies
+        # it for this install_id and tenant_id. Never logged.
+        token = self._cfg.get("uplink_token", "")
+        if token:
+            handshake["uplink_token"] = token
         await self._safe_emit("handshake", handshake)
-        self._log.info(f"uplink connected to {self._cfg['url']}")
-        if self._handler is not None:
-            self._handler.flush_buffer()
 
     async def _on_disconnect(self) -> None:
         self._log.warning("uplink disconnected")

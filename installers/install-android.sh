@@ -136,9 +136,8 @@ fi
 
 # --- download release ------------------------------------------------
 mkdir -p "$INSTALL_DIR"
-# The release asset, not the branch archive: CI builds it with the uplink
-# secret (src/_uplink_secret.py) inside. Its files sit at the archive root,
-# so it is unpacked into its own folder.
+# The release asset, not the branch archive: it is the published release.
+# Its files sit at the archive root, so it is unpacked into its own folder.
 TARBALL_URL="https://github.com/${REPO}/releases/latest/download/barhandler-manager.tar.gz"
 TMP="$(mktemp -d)"
 

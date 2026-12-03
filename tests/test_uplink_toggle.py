@@ -93,6 +93,44 @@ def test_render_block_is_valid_yaml():
     assert parsed["uplink"]["tenant"] == "t.barhandler.com"
 
 
+def test_the_uplink_token_survives_a_rewrite_and_reads_back(tmp_path, monkeypatch):
+    # The day running out rewrites the block through persist_uplink_state;
+    # the token must come out of it as it went in.
+    path = tmp_path / "config.yaml"
+    path.write_text(_BASE_CONFIG, encoding="utf-8")
+    monkeypatch.setattr(system, "_CONFIG_PATH", path)
+    system.persist_uplink_state({"enabled": False, "tenant_id": "app_x", "uplink_token": "tok_-1"})
+    assert load_config(path)["uplink"]["uplink_token"] == "tok_-1"
+
+
+@pytest.mark.parametrize("presented, tenant_id, expected", [
+    ("new", "app_other", "new"),   # a token sent with the toggle wins
+    ("", "app_x", ""),             # an empty one clears
+    (None, "app_x", "saved"),      # same tenant: the saved token stays
+    (None, "app_other", ""),       # another tenant: it could never verify
+])
+def test_which_token_a_toggle_keeps(presented, tenant_id, expected):
+    saved = {"tenant_id": "app_x", "uplink_token": "saved"}
+    assert system._token_to_keep(presented, tenant_id, saved) == expected
+
+
+def test_a_token_saved_before_the_tenant_was_known_stays():
+    # The token came through /system/uplink/token while no tenant was saved;
+    # the first detected tenant is not a tenant change.
+    saved = {"tenant_id": "", "uplink_token": "saved"}
+    assert system._token_to_keep(None, "app_x", saved) == "saved"
+
+
+def test_a_token_that_is_not_base64url_is_refused():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        system.UplinkTokenPayload(uplink_token='a"b\nuplink: x')
+    with pytest.raises(ValidationError):
+        system.UplinkPayload(enabled=True, uplink_token="a b")
+    assert system.UplinkTokenPayload(uplink_token="Ab-_9").uplink_token == "Ab-_9"
+
+
 def test_extract_tenant_from_origin_strips_scheme_and_port():
     assert _extract_tenant_from_origin("https://biergarten-lviv.barhandler.com") == "biergarten-lviv.barhandler.com"
     assert _extract_tenant_from_origin("https://app.fitstudiocrm.com:443") == "app.fitstudiocrm.com"

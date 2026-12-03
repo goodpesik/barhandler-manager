@@ -659,6 +659,8 @@ async def usb_probe() -> dict:
 
 _DEFAULT_UPLINK_URL = "https://manager.barhandler.com"
 _ORIGIN_HOST_RE = re.compile(r"^https?://([a-zA-Z0-9.\-]{1,253})(:\d+)?$")
+# base64url of an HMAC-SHA256, no padding: 43 characters. Empty clears it.
+_UPLINK_TOKEN_PATTERN = r"^[A-Za-z0-9_-]{0,128}$"
 
 
 def _extract_tenant_from_origin(origin: str) -> Optional[str]:
@@ -673,8 +675,19 @@ class UplinkPayload(BaseModel):
     from the most recent PWA Origin seen by the manager (see server.py's
     `last_tenant_origin`); URL is hardcoded to manager.barhandler.com.
     Operator can override via direct config.yaml edit if they need a
-    custom host."""
+    custom host.
+
+    `uplink_token` is the per-install token the product server issued for
+    this install_id and tenant_id. Omitted → the saved one stays, unless the
+    tenant changed (a token signed for another tenant can never verify, so it
+    is dropped)."""
     enabled: bool
+    uplink_token: Optional[str] = Field(default=None, pattern=_UPLINK_TOKEN_PATTERN)
+
+
+class UplinkTokenPayload(BaseModel):
+    """POST /system/uplink/token body — replaces only the saved token."""
+    uplink_token: str = Field(pattern=_UPLINK_TOKEN_PATTERN)
 
 
 # BH-158 — РОБОЧІ дані, а не спакований ресурс: лише APP_DIR. Відносний до
@@ -706,6 +719,7 @@ def _render_uplink_block(
     tenant_name: str = "",
     url: str = _DEFAULT_UPLINK_URL,
     enabled_at: str = "",
+    uplink_token: str = "",
 ) -> str:
     # tenant_name may contain quotes/Cyrillic — YAML double-quoted scalar
     # only needs backslash + double-quote escaped.
@@ -728,6 +742,9 @@ def _render_uplink_block(
         # to stay on: this is what the day-long life is counted from, and it
         # has to survive a restart or the clock would start again every boot.
         f"  enabled_at: \"{enabled_at}\"\n"
+        # Issued by the product server for this install and tenant; the
+        # logs server checks it in the handshake. Base64url, nothing to escape.
+        f"  uplink_token: \"{uplink_token}\"\n"
         "  reconnect_delay: 2\n"
     )
 
@@ -740,9 +757,10 @@ def _replace_uplink_in_config(
     tenant_name: str = "",
     url: str = _DEFAULT_UPLINK_URL,
     enabled_at: str = "",
+    uplink_token: str = "",
 ) -> str:
     new_block = _render_uplink_block(
-        enabled, tenant, tenant_id, tenant_name, url, enabled_at,
+        enabled, tenant, tenant_id, tenant_name, url, enabled_at, uplink_token,
     )
     m = _UPLINK_BLOCK_RE.search(text)
     if m:
@@ -762,6 +780,7 @@ def _rewrite_uplink_block(
     tenant_name: str = "",
     url: str = _DEFAULT_UPLINK_URL,
     enabled_at: str = "",
+    uplink_token: str = "",
 ) -> None:
     """Put a new uplink block into config.yaml, in one step.
 
@@ -804,7 +823,7 @@ def _rewrite_uplink_block(
     _rewrite_config(lambda text: _replace_uplink_in_config(
         text, enabled, tenant,
         tenant_id=tenant_id, tenant_name=tenant_name, url=url,
-        enabled_at=enabled_at,
+        enabled_at=enabled_at, uplink_token=uplink_token,
     ))
 
 
@@ -843,11 +862,14 @@ def persist_uplink_state(uplink: dict) -> None:
         tenant_name=str(uplink.get("tenant_name", "")),
         url=str(uplink.get("url") or _DEFAULT_UPLINK_URL),
         enabled_at=str(uplink.get("enabled_at", "")),
+        uplink_token=str(uplink.get("uplink_token", "")),
     )
 
 
 @router.get("/uplink")
 async def get_uplink(request: Request) -> dict:
+    from src.services.log_uplink import get_or_create_install_id
+
     state = request.app.state
     cfg = getattr(state, "config", {})
     uplink_cfg = cfg.get("uplink", {})
@@ -863,6 +885,10 @@ async def get_uplink(request: Request) -> dict:
         "tenant_id": uplink_cfg.get("tenant_id", ""),
         "tenant_name": uplink_cfg.get("tenant_name", ""),
         "connected": bool(client and client.connected),
+        # What the product admin needs to ask its server for a token. The
+        # token itself is never returned.
+        "install_id": get_or_create_install_id(APP_DIR / "install_id.txt"),
+        "has_uplink_token": bool(uplink_cfg.get("uplink_token")),
         "detected_tenant": detected_tenant,
         # Live identity from the most recent PWA ping — lets the dashboard
         # show who it will register as before the operator hits enable.
@@ -907,6 +933,7 @@ async def set_uplink(payload: UplinkPayload, request: Request) -> dict:
         tenant_id = saved.get("tenant_id", "")
         tenant_name = saved.get("tenant_name", "")
         tenant = saved.get("tenant", "")
+    uplink_token = _token_to_keep(payload.uplink_token, tenant_id, saved)
 
     # PET-928 — the countdown starts now; switching off clears it.
     from datetime import datetime, timezone
@@ -925,7 +952,7 @@ async def set_uplink(payload: UplinkPayload, request: Request) -> dict:
         _rewrite_uplink_block(
             payload.enabled, tenant,
             tenant_id=tenant_id, tenant_name=tenant_name,
-            enabled_at=enabled_at,
+            enabled_at=enabled_at, uplink_token=uplink_token,
         )
     except OSError as exc:
         raise HTTPException(
@@ -941,6 +968,7 @@ async def set_uplink(payload: UplinkPayload, request: Request) -> dict:
     cfg["uplink"]["tenant_name"] = tenant_name
     cfg["uplink"]["url"] = _DEFAULT_UPLINK_URL
     cfg["uplink"]["enabled_at"] = enabled_at
+    cfg["uplink"]["uplink_token"] = uplink_token
 
     # Runtime toggle — start or stop the LogUplinkClient in place.
     from src.services.log_uplink import (
@@ -965,6 +993,7 @@ async def set_uplink(payload: UplinkPayload, request: Request) -> dict:
             "tenant": tenant,
             "tenant_id": tenant_id,
             "tenant_name": tenant_name,
+            "uplink_token": uplink_token,
             "reconnect_delay": 2,
         })
         client.attach_handler_to_root()
@@ -1050,6 +1079,50 @@ async def set_keep_awake(payload: KeepAwakePayload, request: Request) -> dict:
         cfg["mac_keep_awake"] = payload.enabled
     state.keep_awake = mac_keep_awake.apply(getattr(state, "keep_awake", None), payload.enabled)
     return {"enabled": payload.enabled, "active": state.keep_awake is not None}
+
+
+def _token_to_keep(presented: Optional[str], tenant_id: str, saved: dict) -> str:
+    """The token to store after a toggle: the one sent with it, else the saved
+    one while the tenant is unchanged. A token is signed for one install and
+    one tenant, so a saved token of another tenant could never verify.
+    A tenant that was not known yet (empty saved id) is not a change: a token
+    saved before the tenant was first detected stays."""
+    if presented is not None:
+        return presented
+    saved_tenant_id = saved.get("tenant_id", "")
+    if not saved_tenant_id or tenant_id == saved_tenant_id:
+        return str(saved.get("uplink_token", ""))
+    return ""
+
+
+@router.post("/uplink/token")
+async def set_uplink_token(payload: UplinkTokenPayload, request: Request) -> dict:
+    """Replace only the saved uplink token; nothing else in the block changes.
+
+    A running uplink client sends the handshake again on its live socket, so
+    the logs server re-checks the connection without a reconnect.
+    """
+    state = request.app.state
+    cfg = getattr(state, "config", {})
+    uplink = cfg.setdefault("uplink", {})
+    previous = uplink.get("uplink_token", "")
+    uplink["uplink_token"] = payload.uplink_token
+    try:
+        persist_uplink_state(uplink)
+    except OSError as exc:
+        uplink["uplink_token"] = previous
+        raise HTTPException(
+            status_code=500, detail=f"can't write {_CONFIG_PATH}: {exc}",
+        ) from exc
+    import logging
+
+    logging.getLogger("uplink").info(
+        "uplink: token %s", "saved" if payload.uplink_token else "cleared",
+    )
+    client = getattr(state, "uplink", None)
+    if client is not None:
+        await client.update_token(payload.uplink_token)
+    return {"status": "saved", "has_uplink_token": bool(payload.uplink_token)}
 
 
 @router.get("/update-log")

@@ -8,6 +8,7 @@ JSON file, unregister, and the UnknownTerminal error path.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,8 @@ from src.models.terminal import (
     legacy_network_terminal_id,
     make_network_terminal_id,
 )
+from src.services.terminals.printec import PrintecPosApiAdapter
+from src.services.terminals.privatbank import PrivatBankTerminalAdapter
 from src.services.terminals.ssi import SSITerminalAdapter
 
 
@@ -762,3 +765,341 @@ def test_a_printec_terminal_saved_on_the_old_bridge_port_moves_to_5001(tmp_path:
             assert (reg.descriptor.id, reg.descriptor.network.port) == (current, 5001), held
         # Not a PosAPI kind: an SSI unit on 8080 is left where it is.
         assert registry.get_registration(ssi_id).descriptor.network.port == 8080
+
+
+def _printec_descriptor(host: str = "127.0.0.1", port: int = 5001) -> TerminalDescriptor:
+    """What discovery files for a Printec terminal: the probe spoke PosAPI
+    to it, so the descriptor carries `printec_pos`. No serial is read over
+    that protocol, so the id is the address alone."""
+    return TerminalDescriptor(
+        id=make_network_terminal_id(host, port, None),
+        transport=TerminalTransport.network,
+        label=f"Printec PosAPI @ {host}",
+        kind=TerminalKind.printec_pos,
+        network=TerminalNetworkAddress(host=host, port=port),
+    )
+
+
+def test_a_discovered_printec_terminal_is_registered_as_printec(
+    tmp_path: Path, caplog,
+) -> None:
+    """The caller may know nothing but the id — the POS "Add" button sends
+    `id` and `nickname`. The kind then comes from the descriptor the probe
+    identified, not from a default: registered as SSI, a Printec terminal
+    is driven by the SSI adapter and every call to it ends as unreachable.
+    """
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    descriptor = _printec_descriptor()
+    registry.remember_descriptors([descriptor])
+
+    with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
+        reg = registry.register(TerminalRegistrationRequest(id=descriptor.id))
+
+    assert reg.kind == TerminalKind.printec_pos
+    assert isinstance(registry.adapter_for(descriptor.id), PrintecPosApiAdapter)
+    # The pick is in the log, with the kind and where it came from, at a
+    # level production keeps.
+    picked = [r for r in caplog.records if "registered as kind=" in r.getMessage()]
+    assert len(picked) == 1 and picked[0].levelno >= logging.INFO
+    assert "kind=printec_pos" in picked[0].getMessage()
+    assert "discovery" in picked[0].getMessage()
+
+
+def test_a_kind_named_by_the_caller_wins_over_the_probed_one(tmp_path: Path) -> None:
+    """A bank whose terminals are normally Printec can have an SSI-firmware
+    unit; the operator picks that kind in the dashboard and it must hold."""
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    descriptor = _printec_descriptor()
+    registry.remember_descriptors([descriptor])
+
+    reg = registry.register(TerminalRegistrationRequest(
+        id=descriptor.id, kind=TerminalKind.generic_ssi,
+    ))
+
+    assert reg.kind == TerminalKind.generic_ssi
+    assert isinstance(registry.adapter_for(descriptor.id), SSITerminalAdapter)
+
+
+def test_a_stored_kind_that_disagrees_with_the_descriptor_is_refreshed(
+    tmp_path: Path, caplog,
+) -> None:
+    """Without a serial the id is the address alone, so a terminal
+    registered under one kind and a terminal discovered at that address
+    now share an id. Re-registering takes the kind discovery reports and
+    says in the log that the stored one was replaced — left in place, the
+    disagreement is invisible and the terminal answers nothing."""
+    path = tmp_path / "terminals.json"
+    descriptor = _printec_descriptor()
+    stale = TerminalRegistry(path=path)
+    stale.remember_descriptors([descriptor])
+    stale.register(TerminalRegistrationRequest(
+        id=descriptor.id, kind=TerminalKind.generic_ssi, nickname="Бар",
+    ))
+
+    registry = TerminalRegistry(path=path)
+    registry.load()
+    registry.remember_descriptors([descriptor])
+    with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
+        reg = registry.register(TerminalRegistrationRequest(id=descriptor.id))
+
+    assert reg.kind == TerminalKind.printec_pos
+    assert isinstance(registry.adapter_for(descriptor.id), PrintecPosApiAdapter)
+    replaced = [r for r in caplog.records if "changes kind" in r.getMessage()]
+    assert len(replaced) == 1 and replaced[0].levelno >= logging.WARNING
+    assert "generic_ssi" in replaced[0].getMessage()
+    assert "printec_pos" in replaced[0].getMessage()
+
+
+def test_re_registering_with_no_descriptor_keeps_the_stored_kind(tmp_path: Path) -> None:
+    """Re-register after a restart without a fresh scan — renaming the
+    terminal must not drop it back to the default kind."""
+    path = tmp_path / "terminals.json"
+    descriptor = _printec_descriptor()
+    first = TerminalRegistry(path=path)
+    first.remember_descriptors([descriptor])
+    first.register(TerminalRegistrationRequest(id=descriptor.id))
+
+    second = TerminalRegistry(path=path)
+    second.load()
+    reg = second.register(TerminalRegistrationRequest(
+        id=descriptor.id, nickname="Каса 1",
+    ))
+
+    assert (reg.kind, reg.nickname) == (TerminalKind.printec_pos, "Каса 1")
+
+
+def test_a_terminal_entered_by_address_keeps_the_kind_the_scan_identified(
+    tmp_path: Path,
+) -> None:
+    """The operator types the address of a terminal the scan has already
+    identified (the scan reached it, the dashboard's "add by address" form
+    is the one in front of them, and that form may be sent with no
+    protocol). Entered with no protocol named, the registration must still
+    be the identified one, and the descriptor staged for that address must
+    keep it — the id is the address alone, so the very next registration
+    at that id, the till's `id` + `nickname` Add, reads this descriptor."""
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    discovered = _printec_descriptor()
+    registry.remember_descriptors([discovered])
+
+    staged = registry.add_manual_descriptor(host="127.0.0.1", port=5001)
+    manual = registry.register(TerminalRegistrationRequest(
+        id=staged.id, nickname="Бар",
+    ))
+    from_the_till = registry.register(TerminalRegistrationRequest(
+        id=staged.id, nickname="Бар",
+    ))
+
+    assert staged.id == discovered.id
+    assert staged.kind == TerminalKind.printec_pos
+    assert (manual.kind, from_the_till.kind) == (
+        TerminalKind.printec_pos, TerminalKind.printec_pos,
+    )
+    assert isinstance(registry.adapter_for(staged.id), PrintecPosApiAdapter)
+
+
+def test_a_kind_named_by_address_wins_and_holds(tmp_path: Path) -> None:
+    """Registration by address exists for the terminal the scan cannot
+    reach or has read wrong, so a protocol named in that form is the one
+    used — and it stays used: the till's next Add must not take the
+    terminal back off the named protocol."""
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    registry.remember_descriptors([_printec_descriptor()])
+
+    staged = registry.add_manual_descriptor(
+        host="127.0.0.1", port=5001, kind=TerminalKind.generic_ssi,
+    )
+    named = registry.register(TerminalRegistrationRequest(
+        id=staged.id, kind=TerminalKind.generic_ssi,
+    ))
+    from_the_till = registry.register(TerminalRegistrationRequest(
+        id=staged.id, nickname="Бар",
+    ))
+
+    assert (named.kind, from_the_till.kind) == (
+        TerminalKind.generic_ssi, TerminalKind.generic_ssi,
+    )
+    assert isinstance(registry.adapter_for(staged.id), SSITerminalAdapter)
+
+
+def test_a_com_port_entered_again_keeps_the_kind_it_is_registered_under(
+    tmp_path: Path,
+) -> None:
+    """A COM port is never probed, so what is known about it is what its
+    last registration left. Re-entering the port — the operator corrects
+    the baud rate or the nickname — with no protocol named must keep that
+    kind instead of taking the port back to a default."""
+    path = tmp_path / "terminals.json"
+    registry = TerminalRegistry(path=path)
+    first = registry.add_manual_descriptor_serial(
+        port="COM4", kind=TerminalKind.mono_pos,
+    )
+    registry.register(TerminalRegistrationRequest(
+        id=first.id, kind=TerminalKind.mono_pos,
+    ))
+
+    # A fresh manager process: the discovery cache is empty, the file is all.
+    restarted = TerminalRegistry(path=path)
+    restarted.load()
+    staged = restarted.add_manual_descriptor_serial(port="COM4", baudrate=9600)
+    reg = restarted.register(TerminalRegistrationRequest(
+        id=staged.id, nickname="Каса 1",
+    ))
+
+    assert staged.kind == TerminalKind.mono_pos
+    assert reg.kind == TerminalKind.mono_pos
+    assert reg.descriptor.com is not None and reg.descriptor.com.baudrate == 9600
+
+
+def test_the_log_names_the_source_the_kind_really_came_from(
+    tmp_path: Path, caplog,
+) -> None:
+    """Both lines that report a kind being overridden or replaced name the
+    source the chain used. A fixed phrase there sends whoever reads the log
+    after a terminal has gone quiet to the wrong place: the caller is asked
+    to stop naming a kind it never named."""
+    path = tmp_path / "terminals.json"
+    descriptor = _printec_descriptor()
+
+    registry = TerminalRegistry(path=path)
+    registry.remember_descriptors([descriptor])
+    with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
+        registry.register(TerminalRegistrationRequest(
+            id=descriptor.id, kind=TerminalKind.generic_ssi,
+        ))
+    overridden = [
+        r.getMessage() for r in caplog.records
+        if "although its descriptor" in r.getMessage()
+    ]
+    assert len(overridden) == 1, overridden
+    assert "from the caller wins" in overridden[0]
+
+    # Nothing named this time: the kind comes from the descriptor, so the
+    # line about the replaced kind must say that and not "the caller".
+    caplog.clear()
+    restarted = TerminalRegistry(path=path)
+    restarted.load()
+    restarted.remember_descriptors([descriptor])
+    with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
+        reg = restarted.register(TerminalRegistrationRequest(
+            id=descriptor.id, nickname="Бар",
+        ))
+
+    assert reg.kind == TerminalKind.printec_pos
+    replaced = [
+        r.getMessage() for r in caplog.records if "changes kind" in r.getMessage()
+    ]
+    assert len(replaced) == 1, replaced
+    assert "from discovery" in replaced[0]
+    assert "the caller" not in replaced[0]
+
+
+def test_the_log_does_not_call_a_manual_entry_discovery(
+    tmp_path: Path, caplog,
+) -> None:
+    """A manual stager files its descriptor into the same cache a scan
+    fills, so the line that reports the pick must not read that cache as
+    proof of a scan: a COM port is never probed, and "from discovery" on
+    one sends whoever reads the log after the terminal has gone quiet to
+    look for a scan result that cannot exist. Here the kind comes from the
+    registration the port already had."""
+    path = tmp_path / "terminals.json"
+    registry = TerminalRegistry(path=path)
+    first = registry.add_manual_descriptor_serial(
+        port="COM4", kind=TerminalKind.mono_pos,
+    )
+    registry.register(TerminalRegistrationRequest(
+        id=first.id, kind=TerminalKind.mono_pos,
+    ))
+
+    # A fresh manager process: nothing is cached, the file is all there is.
+    restarted = TerminalRegistry(path=path)
+    restarted.load()
+    staged = restarted.add_manual_descriptor_serial(port="COM4", baudrate=9600)
+    with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
+        reg = restarted.register(TerminalRegistrationRequest(
+            id=staged.id, nickname="Каса 1",
+        ))
+
+    assert reg.kind == TerminalKind.mono_pos
+    picked = [
+        r.getMessage() for r in caplog.records
+        if "registered as kind=" in r.getMessage()
+    ]
+    assert len(picked) == 1, picked
+    assert "kind=mono_pos from the previous registration" in picked[0]
+    assert "discovery" not in picked[0]
+
+
+def test_a_com_port_with_nothing_on_file_is_driven_over_its_own_protocol(
+    tmp_path: Path,
+) -> None:
+    """A COM port nothing is known about is a terminal plugged in over USB,
+    and that is a PrivatBank unit: the registry-wide SSI last resort frames
+    every call to it in another bank's protocol, and a COM descriptor
+    carries no network address, so there is no probe to recover it from —
+    the terminal is simply dead. A direct caller sends `port` alone."""
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+
+    staged = registry.add_manual_descriptor_serial(port="COM9")
+    reg = registry.register(TerminalRegistrationRequest(id=staged.id))
+
+    assert staged.kind is None
+    assert reg.kind == TerminalKind.privat_pos
+    assert isinstance(registry.adapter_for(staged.id), PrivatBankTerminalAdapter)
+
+
+def test_a_kind_on_file_for_a_com_port_beats_its_last_resort(
+    tmp_path: Path,
+) -> None:
+    """The last resort is the last step of the chain, not a default that
+    shadows the steps before it: a port registered as SSI and re-entered
+    with no protocol named — the operator corrects the baud rate — stays
+    SSI rather than going to the protocol a kindless port falls back to."""
+    path = tmp_path / "terminals.json"
+    registry = TerminalRegistry(path=path)
+    first = registry.add_manual_descriptor_serial(
+        port="COM9", kind=TerminalKind.generic_ssi,
+    )
+    registry.register(TerminalRegistrationRequest(
+        id=first.id, kind=TerminalKind.generic_ssi,
+    ))
+
+    restarted = TerminalRegistry(path=path)
+    restarted.load()
+    staged = restarted.add_manual_descriptor_serial(port="COM9", baudrate=9600)
+    reg = restarted.register(TerminalRegistrationRequest(id=staged.id))
+
+    assert reg.kind == TerminalKind.generic_ssi
+    assert isinstance(restarted.adapter_for(staged.id), SSITerminalAdapter)
+
+
+def test_a_manual_entry_keeps_what_only_a_probe_could_read(
+    tmp_path: Path,
+) -> None:
+    """The operator types an address and nothing else. The model and the
+    plain-JSON-over-HTTP detail of that address are read by a probe, never
+    typed, and the label on file was written from the model, so a typed
+    descriptor that replaced them would lose all three at the one id the
+    till's later Add reads back."""
+    host, port = "127.0.0.1", 5001
+    probed = TerminalDescriptor(
+        id=make_network_terminal_id(host, port, None),
+        transport=TerminalTransport.network,
+        label="Printec PosAPI (P400) @ 127.0.0.1",
+        kind=TerminalKind.printec_pos,
+        model="P400",
+        network=TerminalNetworkAddress(host=host, port=port, use_http=True),
+    )
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    registry.remember_descriptors([probed])
+
+    staged = registry.add_manual_descriptor(host=host, port=port)
+    reg = registry.register(TerminalRegistrationRequest(id=staged.id))
+
+    assert staged.model == "P400"
+    assert staged.label == "Printec PosAPI (P400) @ 127.0.0.1"
+    assert staged.network is not None and staged.network.use_http is True
+    assert reg.descriptor.model == "P400"
+    assert reg.descriptor.network is not None
+    assert reg.descriptor.network.use_http is True

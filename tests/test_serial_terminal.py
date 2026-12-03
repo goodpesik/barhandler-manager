@@ -128,6 +128,45 @@ def test_register_serial_route(client, auth_headers):
                for t in listed)
 
 
+def test_register_serial_without_a_kind_keeps_the_registered_one(client, auth_headers):
+    """A COM port is never probed, so the only thing known about it is what
+    its last registration left. Re-entering the port with no protocol named
+    — the operator corrects the baud rate — must keep that protocol: driven
+    by another bank's framing the terminal answers nothing."""
+    first = client.post("/terminal/register-serial", headers=auth_headers, json={
+        "port": "COM4", "baudrate": 115200, "kind": "mono_pos",
+    })
+    assert first.status_code == 200, first.text
+
+    again = client.post("/terminal/register-serial", headers=auth_headers, json={
+        "port": "COM4", "baudrate": 9600, "nickname": "Каса USB",
+    })
+
+    assert again.status_code == 200, again.text
+    term = again.json()["terminal"]
+    assert term["kind"] == "mono_pos"
+    assert term["descriptor"]["com"]["baudrate"] == 9600
+
+
+def test_register_serial_without_a_kind_on_a_new_port_uses_privat_pos(
+    client, auth_headers,
+):
+    """The dashboard always names a protocol, but the route is public API and
+    a script may send the port alone. A COM port nothing is known about must
+    be driven over the protocol a terminal plugged in over USB speaks: the
+    registry-wide SSI fallback frames every call in another bank's protocol,
+    and a COM descriptor carries no network address, so nothing can probe the
+    terminal back to life."""
+    response = client.post("/terminal/register-serial", headers=auth_headers, json={
+        "port": "COM9",
+    })
+
+    assert response.status_code == 200, response.text
+    term = response.json()["terminal"]
+    assert term["kind"] == "privat_pos"
+    assert term["descriptor"]["com"]["port"] == "COM9"
+
+
 def test_serial_scan_route_ok_without_pyserial(client, auth_headers, monkeypatch):
     # No pyserial in the dev venv → clean empty list, never 500.
     monkeypatch.setitem(sys.modules, "serial", None)
