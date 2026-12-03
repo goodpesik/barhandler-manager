@@ -13,6 +13,9 @@ block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
 
+### Fixed
+- A terminal registered from the list of found terminals is driven by the protocol the scan identified. Registering without naming a protocol no longer files the terminal as SSI, so a Printec terminal added this way answers «Перевірити» and takes card payments instead of reporting that it does not respond. A protocol named explicitly — the dashboard's picker, registration by address or by COM port — is kept as named. A terminal whose saved protocol differs from the one the scan reports takes the scanned protocol when it is registered again; the replacement is written to the log.
+
 ## [2.2.1]
 
 ### Security

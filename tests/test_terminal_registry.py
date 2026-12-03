@@ -8,6 +8,7 @@ JSON file, unregister, and the UnknownTerminal error path.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from src.models.terminal import (
     legacy_network_terminal_id,
     make_network_terminal_id,
 )
+from src.services.terminals.printec import PrintecPosApiAdapter
 from src.services.terminals.ssi import SSITerminalAdapter
 
 
@@ -762,3 +764,104 @@ def test_a_printec_terminal_saved_on_the_old_bridge_port_moves_to_5001(tmp_path:
             assert (reg.descriptor.id, reg.descriptor.network.port) == (current, 5001), held
         # Not a PosAPI kind: an SSI unit on 8080 is left where it is.
         assert registry.get_registration(ssi_id).descriptor.network.port == 8080
+
+
+def _printec_descriptor(host: str = "127.0.0.1", port: int = 5001) -> TerminalDescriptor:
+    """What discovery files for a Printec terminal: the probe spoke PosAPI
+    to it, so the descriptor carries `printec_pos`. No serial is read over
+    that protocol, so the id is the address alone."""
+    return TerminalDescriptor(
+        id=make_network_terminal_id(host, port, None),
+        transport=TerminalTransport.network,
+        label=f"Printec PosAPI @ {host}",
+        kind=TerminalKind.printec_pos,
+        network=TerminalNetworkAddress(host=host, port=port),
+    )
+
+
+def test_a_discovered_printec_terminal_is_registered_as_printec(
+    tmp_path: Path, caplog,
+) -> None:
+    """The caller may know nothing but the id — the POS "Add" button sends
+    `id` and `nickname`. The kind then comes from the descriptor the probe
+    identified, not from a default: registered as SSI, a Printec terminal
+    is driven by the SSI adapter and every call to it ends as unreachable.
+    """
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    descriptor = _printec_descriptor()
+    registry.remember_descriptors([descriptor])
+
+    with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
+        reg = registry.register(TerminalRegistrationRequest(id=descriptor.id))
+
+    assert reg.kind == TerminalKind.printec_pos
+    assert isinstance(registry.adapter_for(descriptor.id), PrintecPosApiAdapter)
+    # The pick is in the log, with the kind and where it came from, at a
+    # level production keeps.
+    picked = [r for r in caplog.records if "registered as kind=" in r.getMessage()]
+    assert len(picked) == 1 and picked[0].levelno >= logging.INFO
+    assert "kind=printec_pos" in picked[0].getMessage()
+    assert "discovery" in picked[0].getMessage()
+
+
+def test_a_kind_named_by_the_caller_wins_over_the_probed_one(tmp_path: Path) -> None:
+    """A bank whose terminals are normally Printec can have an SSI-firmware
+    unit; the operator picks that kind in the dashboard and it must hold."""
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    descriptor = _printec_descriptor()
+    registry.remember_descriptors([descriptor])
+
+    reg = registry.register(TerminalRegistrationRequest(
+        id=descriptor.id, kind=TerminalKind.generic_ssi,
+    ))
+
+    assert reg.kind == TerminalKind.generic_ssi
+    assert isinstance(registry.adapter_for(descriptor.id), SSITerminalAdapter)
+
+
+def test_a_stored_kind_that_disagrees_with_the_descriptor_is_refreshed(
+    tmp_path: Path, caplog,
+) -> None:
+    """Without a serial the id is the address alone, so a terminal
+    registered under one kind and a terminal discovered at that address
+    now share an id. Re-registering takes the kind discovery reports and
+    says in the log that the stored one was replaced — left in place, the
+    disagreement is invisible and the terminal answers nothing."""
+    path = tmp_path / "terminals.json"
+    descriptor = _printec_descriptor()
+    stale = TerminalRegistry(path=path)
+    stale.remember_descriptors([descriptor])
+    stale.register(TerminalRegistrationRequest(
+        id=descriptor.id, kind=TerminalKind.generic_ssi, nickname="Бар",
+    ))
+
+    registry = TerminalRegistry(path=path)
+    registry.load()
+    registry.remember_descriptors([descriptor])
+    with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
+        reg = registry.register(TerminalRegistrationRequest(id=descriptor.id))
+
+    assert reg.kind == TerminalKind.printec_pos
+    assert isinstance(registry.adapter_for(descriptor.id), PrintecPosApiAdapter)
+    replaced = [r for r in caplog.records if "changes kind" in r.getMessage()]
+    assert len(replaced) == 1 and replaced[0].levelno >= logging.WARNING
+    assert "generic_ssi" in replaced[0].getMessage()
+    assert "printec_pos" in replaced[0].getMessage()
+
+
+def test_re_registering_with_no_descriptor_keeps_the_stored_kind(tmp_path: Path) -> None:
+    """Re-register after a restart without a fresh scan — renaming the
+    terminal must not drop it back to the default kind."""
+    path = tmp_path / "terminals.json"
+    descriptor = _printec_descriptor()
+    first = TerminalRegistry(path=path)
+    first.remember_descriptors([descriptor])
+    first.register(TerminalRegistrationRequest(id=descriptor.id))
+
+    second = TerminalRegistry(path=path)
+    second.load()
+    reg = second.register(TerminalRegistrationRequest(
+        id=descriptor.id, nickname="Каса 1",
+    ))
+
+    assert (reg.kind, reg.nickname) == (TerminalKind.printec_pos, "Каса 1")

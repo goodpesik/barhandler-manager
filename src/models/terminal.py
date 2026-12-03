@@ -144,10 +144,19 @@ class TerminalRegistration(BaseModel):
 
 
 class TerminalRegistrationRequest(BaseModel):
-    """Body for POST /terminal/register."""
+    """Body for POST /terminal/register.
+
+    `kind` is optional and means "the caller names the protocol family".
+    Omitted, the registry takes the kind from the descriptor the probe
+    identified, so a caller that only knows the id (the POS "Add"
+    button sends `id` + `nickname` and nothing else) cannot pin a
+    Printec terminal to an SSI adapter. A caller that does name a kind
+    overrides the probe — an SSI-firmware unit of a bank whose terminals
+    are normally Printec is registered that way on purpose.
+    """
 
     id: str = Field(min_length=1)
-    kind: TerminalKind = TerminalKind.generic_ssi
+    kind: Optional[TerminalKind] = None
     nickname: Optional[str] = None
     default_merchant_id: Optional[str] = None
     default_terminal_id: Optional[str] = None

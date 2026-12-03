@@ -93,6 +93,21 @@ _KINDS_MOVED_OFF_THE_BRIDGE = frozenset({
 })
 
 
+def _kind_enum(value: object) -> TerminalKind:
+    """A stored `kind` as the enum. `TerminalRegistration` keeps the enum,
+    but a model read back with `use_enum_values` hands over the plain
+    string, and both reach this module."""
+    return TerminalKind(getattr(value, "value", value))
+
+
+def _descriptor_address(descriptor: TerminalDescriptor) -> str:
+    net = descriptor.network
+    if net is not None:
+        return f"{net.host}:{net.port}"
+    com = descriptor.com
+    return com.port if com is not None else "no address"
+
+
 def _address_of(reg: TerminalRegistration) -> str:
     net = reg.descriptor.network
     return f"{net.host}:{net.port}" if net else "no address"
@@ -789,6 +804,63 @@ class TerminalRegistry:
         self._last_discovery[terminal_id] = descriptor
         return descriptor
 
+    def _kind_for_registration(
+        self,
+        req: TerminalRegistrationRequest,
+        descriptor: TerminalDescriptor,
+        existing: Optional[TerminalRegistration],
+        from_discovery: bool,
+    ) -> TerminalKind:
+        """Pick the protocol family this registration is driven by.
+
+        `kind` is what `adapter_for` turns into a wire adapter, so a
+        wrong one frames every call to the terminal in another bank's
+        protocol and the terminal answers nothing: the operator sees
+        "unreachable" on a terminal that is on the network and talking.
+
+        Order: the kind the caller named, else the kind the probe wrote
+        into the descriptor, else the one this terminal was registered
+        under before, else SSI. A caller that names nothing — the POS
+        "Add" button sends `id` and `nickname` — therefore gets the
+        probed protocol rather than a default.
+
+        A stored kind that disagrees with the descriptor is replaced,
+        and the replacement is logged. Both the chosen kind and where it
+        came from go to the log at a level production keeps, because
+        this is the one decision that makes a live terminal look dead.
+        """
+        probed = TerminalKind(descriptor.kind) if descriptor.kind is not None else None
+        stored = _kind_enum(existing.kind) if existing is not None else None
+        if req.kind is not None:
+            kind, source = req.kind, "the caller"
+        elif probed is not None:
+            kind = probed
+            source = "discovery" if from_discovery else "the stored descriptor"
+        elif stored is not None:
+            kind, source = stored, "the previous registration"
+        else:
+            kind, source = TerminalKind.generic_ssi, "the default"
+        if probed is not None and kind is not probed:
+            logger.warning(
+                "terminal %s (%s) is registered as %s although its descriptor "
+                "says %s: the caller named the kind, so the named one wins",
+                descriptor.id, _descriptor_address(descriptor),
+                kind.value, probed.value,
+            )
+        if stored is not None and kind is not stored:
+            logger.warning(
+                "terminal %s (%s) changes kind: stored as %s, registered now "
+                "as %s from %s — the stored kind is replaced",
+                descriptor.id, _descriptor_address(descriptor),
+                stored.value, kind.value, source,
+            )
+        logger.info(
+            "terminal %s (%s) registered as kind=%s from %s, driven by %s",
+            descriptor.id, _descriptor_address(descriptor), kind.value, source,
+            _ADAPTER_FOR_KIND.get(kind, SSITerminalAdapter).__name__,
+        )
+        return kind
+
     def register(self, req: TerminalRegistrationRequest) -> TerminalRegistration:
         resolved = self._resolve(req.id)
         existing = self._registrations[resolved] if resolved else None
@@ -800,6 +872,7 @@ class TerminalRegistry:
             # address just discovered — the whole point of the scan — is
             # thrown away, leaving the adapter aimed at the old one.
             descriptor = self._last_discovery.get(resolved)
+        from_discovery = descriptor is not None
         if descriptor is None:
             # Allow re-register after a manager restart — operator can
             # then update nickname / default merchant without redoing
@@ -835,7 +908,7 @@ class TerminalRegistry:
         known_ids = [i for i in known_ids if i != descriptor.id]
         reg = TerminalRegistration(
             descriptor=descriptor,
-            kind=req.kind,
+            kind=self._kind_for_registration(req, descriptor, existing, from_discovery),
             nickname=req.nickname,
             default_merchant_id=req.default_merchant_id,
             default_terminal_id=req.default_terminal_id,

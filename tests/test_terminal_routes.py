@@ -141,6 +141,39 @@ def test_register_manual_skips_discovery(
     )
 
 
+def test_register_of_a_discovered_printec_terminal_needs_no_kind(
+    config: dict, auth_headers: dict,
+) -> None:
+    """The POS sends the id and a nickname and nothing else — it has no
+    protocol picker. The registration must still be driven by the Printec
+    adapter, otherwise "Перевірити" and every charge report the terminal
+    as not answering while it is on the network and talking PosAPI."""
+    printec = TerminalDescriptor(
+        id="b97ebecfae73",
+        transport=TerminalTransport.network,
+        label="Printec PosAPI @ 127.0.0.1",
+        kind=TerminalKind.printec_pos,
+        network=TerminalNetworkAddress(host="127.0.0.1", port=5001),
+    )
+    with patch("src.devices.scan.discover_usb", return_value=[]), \
+         patch("src.devices.scan.discover_network", return_value=[]), \
+         patch("src.devices.scan.discover_bluetooth", return_value=[]), \
+         patch(
+             "src.devices.scan.discover_network_terminals",
+             return_value=[printec],
+         ):
+        with TestClient(create_app(config)) as client:
+            client.post("/terminal/discover", headers=auth_headers)
+            response = client.post(
+                "/terminal/register",
+                headers=auth_headers,
+                json={"id": printec.id, "nickname": "Бар"},
+            )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["terminal"]["kind"] == "printec_pos"
+
+
 def test_register_manual_rejects_bad_port(
     client_with_terminal: TestClient, auth_headers: dict,
 ) -> None:
