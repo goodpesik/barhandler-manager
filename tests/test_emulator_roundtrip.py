@@ -456,3 +456,121 @@ def test_an_answer_without_an_outcome_is_unknown_never_declined(mapper, response
     with pytest.raises(TerminalUnavailable) as caught:
         mapper(response)
     assert caught.value.code == "result_unknown"
+
+
+# ---------- Printec PosAPI: a whole session per connection ----------
+
+from emulator.printec_terminal import PrintecTerminalEmulator  # noqa: E402
+from src.services.terminals.printec import PrintecPosApiAdapter  # noqa: E402
+
+
+def _printec_reg(port: int, profile: Optional[str] = None) -> TerminalRegistration:
+    return TerminalRegistration(
+        descriptor=TerminalDescriptor(
+            id="emu", transport=TerminalTransport.network, label="emu",
+            kind=TerminalKind.pumb_pos,
+            network=TerminalNetworkAddress(host="127.0.0.1", port=port),
+        ),
+        kind=TerminalKind.pumb_pos, default_merchant_id=profile,
+    )
+
+
+def _recording_operator(decisions, decision, seen: list) -> threading.Event:
+    """`_auto_operator` that also keeps every Pending it answered."""
+    stop = threading.Event()
+
+    def run() -> None:
+        while not stop.is_set():
+            try:
+                pending = decisions.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            seen.append(pending)
+            pending.decision = decision
+            pending.event.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    return stop
+
+
+def _printec_run(body, decision="a"):
+    decisions: "queue.Queue[Pending]" = queue.Queue()
+    server = EmulatorServer("127.0.0.1", 0, PrintecTerminalEmulator(decisions=decisions))
+    server.start()
+    seen: list = []
+    stop = _recording_operator(decisions, decision, seen) if decision else None
+    try:
+        return asyncio.run(asyncio.wait_for(body(server.port), timeout=15)), seen
+    finally:
+        if stop:
+            stop.set()
+        server.stop()
+
+
+@pytest.mark.parametrize("decision,expected", DECISIONS, ids=[d[0] for d in DECISIONS])
+def test_printec_emulator_charge(decision, expected):
+    async def body(port):
+        adapter = PrintecPosApiAdapter(_printec_reg(port))
+        return await adapter.charge(ChargeRequest(amount_kopecks=12300, transaction_uid="p1"))
+
+    result, seen = _printec_run(body, decision)
+    assert result.status == expected
+    assert [p.amount_kopecks for p in seen] == [12300]
+    if expected == "ok":
+        assert result.rrn and result.auth_code
+    if expected == "declined":
+        assert result.error_code == "05"
+
+
+@pytest.mark.parametrize("profile", [None, "P0006366"])
+def test_printec_emulator_sees_the_profile_the_charge_names(profile):
+    """No merchant: no profile reaches the terminal; a picked one does and
+    comes back as the terminal id."""
+    async def body(port):
+        adapter = PrintecPosApiAdapter(_printec_reg(port))
+        return await adapter.charge(ChargeRequest(
+            amount_kopecks=500, transaction_uid="p2", merchant_id=profile,
+        ))
+
+    result, seen = _printec_run(body)
+    assert result.status == "ok"
+    if profile:
+        assert profile in seen[0].reference
+        assert result.terminal_id == profile
+    else:
+        assert "профіль" not in seen[0].reference.split("(")[0]
+        assert result.terminal_id == DEFAULT_TERMINAL_ID
+
+
+def test_printec_emulator_status_finds_an_approved_charge():
+    async def body(port):
+        adapter = PrintecPosApiAdapter(_printec_reg(port))
+        charged = await adapter.charge(ChargeRequest(amount_kopecks=700, transaction_uid="p3"))
+        return charged, await adapter.get_last_result("p3")
+
+    (charged, status), _ = _printec_run(body)
+    assert status.status == "ok"
+    assert status.rrn == charged.rrn
+
+
+def test_printec_emulator_cancel_breaks_the_waiting_operation():
+    """A BREAK from the host while the operator has not decided cancels it."""
+    async def body(port):
+        adapter = PrintecPosApiAdapter(_printec_reg(port))
+        charge = asyncio.ensure_future(
+            adapter.charge(ChargeRequest(amount_kopecks=900, transaction_uid="p4")))
+        await asyncio.sleep(0.5)
+        await adapter.cancel()
+        return await charge
+
+    result, _ = _printec_run(body, decision=None)
+    assert result.status == "cancelled"
+
+
+def test_printec_ping_and_probe_through_the_emulator():
+    async def body(port):
+        desc = await PrintecPosApiAdapter.probe("127.0.0.1", port)
+        return desc, await PrintecPosApiAdapter(_printec_reg(port)).ping()
+
+    (desc, alive), _ = _printec_run(body, decision=None)
+    assert desc is not None and alive is True

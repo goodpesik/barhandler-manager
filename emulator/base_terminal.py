@@ -180,6 +180,10 @@ class BankEmulator(ABC):
 
     # -- protocol surface (implemented per bank) ---------------------------
 
+    #: Set by a protocol that runs a whole session per connection instead of
+    #: one request frame and one response frame: `async (reader, writer)`.
+    serve_connection: Optional[Callable] = None
+
     @abstractmethod
     async def read_request(self, reader: asyncio.StreamReader) -> Optional[dict]:
         """Read exactly one wire frame; return the decoded dict, or None to
@@ -201,6 +205,10 @@ class BankEmulator(ABC):
 
 async def _serve_client(reader, writer, emulator: BankEmulator) -> None:
     try:
+        if emulator.serve_connection is not None:
+            # A protocol with a whole session per connection (Printec PosAPI).
+            await emulator.serve_connection(reader, writer)
+            return
         request = await emulator.read_request(reader)
         if request is None:
             return

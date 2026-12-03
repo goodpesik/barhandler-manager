@@ -5,7 +5,7 @@ manager flow with no hardware:
 
 | Run | Emulates | What you do |
 |---|---|---|
-| `python3 -m emulator` | **POS terminal** — any supported bank (SSI / Privat / BPOS / Oschad) | pick a bank, approve / decline / cancel charges **and refunds** from a console menu |
+| `python3 -m emulator` | **POS terminal** — any supported bank (SSI / Privat / BPOS / Oschad / Printec PosAPI) | pick a bank, approve / decline / cancel charges **and refunds** from a console menu |
 | `python3 -m emulator.printer` | **ESC/POS thermal printer** (RAW/9100) | watch receipts render live in your browser |
 | `python3 -m emulator.label_printer` | **TSPL label printer** (RAW/9100) | watch labels render live in your browser |
 | `python3 -m emulator.zebra_label_printer` | **Zebra LP 2824 Plus** (ZPL II + EPL2, RAW/9100) | watch labels render live in your browser; a TSPL job pauses it like the real printer |
@@ -309,12 +309,11 @@ merchant id. Operations run for the first merchant.
 | PrivatBank | PrivatBank JSON (`\x00`-terminated) | 2000 | `privat_pos` |
 | Bank Pivdenny / Sense (Alfa) | BPOS1 / Light (len-prefixed JSON) | 8888 | `pivdenny_pos` / `sense_pos` |
 | Oschadbank | Oschad ECR (STX/ETX JSON) | 7777 | `oschad_pos` |
+| PUMB / Raiffeisen / any Printec | Printec PosAPI (framed session) | 5001 | `pumb_pos` / `raif_pos` / `printec_pos` |
 
 Each emulator is byte-consistent with its manager adapter
 (`src/services/terminals/*.py`); `tests/test_emulator_roundtrip.py` drives the
-real adapters against every emulator to keep them in lock-step. Printec PosAPI
-terminals (`raif_pos` / `pumb_pos` / `printec_pos`) have no emulator here; the
-adapter is tested against a scripted fake terminal in `tests/test_printec.py`.
+real adapters against every emulator to keep them in lock-step.
 The bridge protocols (BPOS/Oschad) reproduce our best-effort model of those wire
 formats — see the `# SPEC:` notes in the adapters.
 
@@ -331,9 +330,12 @@ python -m emulator --kind privat_pos  # or start straight on one bank
 ```
 
 Options: `--kind {mono_pos,generic_ssi,privat_pos,pivdenny_pos,sense_pos,
-oschad_pos}`, `--host`, `--port` (override the bank's
+oschad_pos,pumb_pos,raif_pos,printec_pos}`, `--host`, `--port` (override the bank's
 default port), `--manager-port` (default 9999), `--merchant-id`,
-`--merchant-name`, `--terminal-id` (all three name the **first** merchant).
+`--merchant-name`, `--terminal-id` (all three name the **first** merchant),
+`--answer {approve,decline,cancel}` (answer every operation that way with no
+console menu; together with `--kind` the emulator starts waiting at once and
+Ctrl-C quits), `--profile` (Printec only, see below).
 
 **Switching banks:** at the idle menu choose **🔀 Змінити термінал** — the old
 listener is torn down and the new protocol comes up on its own port. To leave
@@ -369,3 +371,43 @@ a real one.
 4. The app receives the matching outcome (approved / declined / cancelled).
 
 Wire traffic is logged to `emulator.log` (`tail -f emulator.log`).
+
+## Printec PosAPI (PUMB / Raiffeisen / any Printec)
+
+One PosAPI operation is a whole session on one connection: link open (ENQ →
+ACK), request (DATA → ACK), then the terminal sends IDENTIFIER (its id of the
+operation), waits for the console decision and sends CONFIRM / DECLINE /
+BREAK. A cancel from the manager (BREAK) while the console is still deciding
+cancels the operation. Approved operations are journalled, so the manager's
+`last-result` (STATUS) finds them. The console shows, for every operation, the
+`profile` the request carried or «без мерчанта» when it carried none.
+
+**Merchants on Printec.** The protocol has no merchant list, so the emulator is
+never asked for one. Device Handler answers `GET /terminal/{id}/merchants` for a
+Printec terminal from its registration: an empty list when the terminal was
+registered without `default_merchant_id`, one merchant (that profile) when it
+was registered with it. `--profile P0006366` puts that field into the register
+command the banner prints. Device Handler cannot report two merchants for a
+Printec terminal.
+
+Scenarios (start the emulator on the computer that runs Device Handler; it
+listens on `127.0.0.1:5001`):
+
+| Scenario | Start | Register (once per scenario, see the banner) |
+|---|---|---|
+| no merchant, approved | `python -m emulator --kind pumb_pos --answer approve` | without `default_merchant_id` |
+| one profile, approved | `python -m emulator --kind pumb_pos --answer approve --profile P0006366` | with `"default_merchant_id":"P0006366"` |
+| declined by the terminal | `python -m emulator --kind pumb_pos --answer decline` | either |
+| cancelled on the terminal | `python -m emulator --kind pumb_pos --answer cancel` | either |
+| decide by hand | `python -m emulator --kind pumb_pos` → «Чекати на транзакції» | either |
+
+Switching between «no merchant» and «one profile» means registering the
+terminal again: remove the old registration first
+(`curl -X DELETE http://127.0.0.1:9999/terminal/<id> -H "X-Api-Key: ..."`, the
+id is in `GET /terminal`), then run the register command the banner prints.
+
+A merchant list that cannot be fetched is a Device Handler answer, not a
+terminal one: for a Printec terminal Device Handler never asks the terminal.
+To try it from the browser, block the request URL pattern
+`*/terminal/*/merchants` in DevTools (Network → right click → Block request
+URL) before opening the card payment.
