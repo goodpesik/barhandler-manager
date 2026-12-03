@@ -25,6 +25,7 @@ from src.models.terminal import (
     TerminalKind,
     TerminalNetworkAddress,
     TerminalTransport,
+    make_network_terminal_id,
 )
 from src.server import create_app
 from src.services.terminals.base import MerchantInfo, TerminalUnavailable
@@ -139,6 +140,116 @@ def test_register_manual_skips_discovery(
         t["descriptor"]["network"]["host"] == "10.245.122.201"
         for t in listing["terminals"]
     )
+
+
+def test_register_of_a_discovered_printec_terminal_needs_no_kind(
+    config: dict, auth_headers: dict,
+) -> None:
+    """The POS sends the id and a nickname and nothing else — it has no
+    protocol picker. The registration must still be driven by the Printec
+    adapter, otherwise "Перевірити" and every charge report the terminal
+    as not answering while it is on the network and talking PosAPI."""
+    printec = TerminalDescriptor(
+        id="b97ebecfae73",
+        transport=TerminalTransport.network,
+        label="Printec PosAPI @ 127.0.0.1",
+        kind=TerminalKind.printec_pos,
+        network=TerminalNetworkAddress(host="127.0.0.1", port=5001),
+    )
+    with patch("src.devices.scan.discover_usb", return_value=[]), \
+         patch("src.devices.scan.discover_network", return_value=[]), \
+         patch("src.devices.scan.discover_bluetooth", return_value=[]), \
+         patch(
+             "src.devices.scan.discover_network_terminals",
+             return_value=[printec],
+         ):
+        with TestClient(create_app(config)) as client:
+            client.post("/terminal/discover", headers=auth_headers)
+            response = client.post(
+                "/terminal/register",
+                headers=auth_headers,
+                json={"id": printec.id, "nickname": "Бар"},
+            )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["terminal"]["kind"] == "printec_pos"
+
+
+def _printec_at(host: str, port: int) -> TerminalDescriptor:
+    """What the scan files for a Printec terminal: the probe spoke PosAPI to
+    it, so the descriptor carries the kind. No serial is read over that
+    protocol, so the id is the address alone — the same id registration by
+    address produces for that address."""
+    return TerminalDescriptor(
+        id=make_network_terminal_id(host, port, None),
+        transport=TerminalTransport.network,
+        label=f"Printec PosAPI @ {host}",
+        kind=TerminalKind.printec_pos,
+        network=TerminalNetworkAddress(host=host, port=port),
+    )
+
+
+def test_register_manual_of_an_identified_terminal_needs_no_kind(
+    config: dict, auth_headers: dict,
+) -> None:
+    """Registering by address with no protocol named must not file an
+    identified Printec terminal as SSI, and must not leave the till's next
+    `id` + `nickname` Add as SSI either — both read the descriptor kept for
+    that address, which the typed one is merged onto."""
+    host, port = "10.245.122.201", 5001
+    printec = _printec_at(host, port)
+    with patch("src.devices.scan.discover_usb", return_value=[]), \
+         patch("src.devices.scan.discover_network", return_value=[]), \
+         patch("src.devices.scan.discover_bluetooth", return_value=[]), \
+         patch(
+             "src.devices.scan.discover_network_terminals",
+             return_value=[printec],
+         ):
+        with TestClient(create_app(config)) as client:
+            client.post("/terminal/discover", headers=auth_headers)
+            manual = client.post(
+                "/terminal/register-manual",
+                headers=auth_headers,
+                json={"host": host, "port": port, "nickname": "Бар"},
+            )
+            from_the_till = client.post(
+                "/terminal/register",
+                headers=auth_headers,
+                json={"id": printec.id, "nickname": "Бар"},
+            )
+
+    assert manual.status_code == 200, manual.text
+    assert manual.json()["terminal"]["kind"] == "printec_pos"
+    assert from_the_till.status_code == 200, from_the_till.text
+    assert from_the_till.json()["terminal"]["kind"] == "printec_pos"
+
+
+def test_register_manual_keeps_a_kind_named_against_the_scan(
+    config: dict, auth_headers: dict,
+) -> None:
+    """A bank whose terminals are normally Printec can have an SSI-firmware
+    unit. A protocol named in the form is used as named, over the scan's."""
+    host, port = "10.245.122.201", 5001
+    with patch("src.devices.scan.discover_usb", return_value=[]), \
+         patch("src.devices.scan.discover_network", return_value=[]), \
+         patch("src.devices.scan.discover_bluetooth", return_value=[]), \
+         patch(
+             "src.devices.scan.discover_network_terminals",
+             return_value=[_printec_at(host, port)],
+         ):
+        with TestClient(create_app(config)) as client:
+            client.post("/terminal/discover", headers=auth_headers)
+            response = client.post(
+                "/terminal/register-manual",
+                headers=auth_headers,
+                json={
+                    "host": host, "port": port,
+                    "kind": "generic_ssi", "nickname": "Бар",
+                },
+            )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["terminal"]["kind"] == "generic_ssi"
 
 
 def test_register_manual_rejects_bad_port(

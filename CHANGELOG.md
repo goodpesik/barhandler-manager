@@ -13,6 +13,11 @@ block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
 
+## [2.2.2]
+
+### Fixed
+- A terminal is registered under the protocol known for it. `POST /terminal/register`, `POST /terminal/register-manual` and `POST /terminal/register-serial` take the protocol as an optional field. A protocol named in the request is the protocol the terminal is registered under. With no protocol named, the protocol is the one the scan identified for that terminal, then the one of its previous registration, then SSI for a terminal reached over the network and PrivatBank for one reached over a COM port. Registration by address and registration by COM port keep the protocol, the model and the connection parameters already known for that terminal; the address or port entered replaces the stored one, and a protocol named there replaces the known one. A saved protocol that differs from the one the scan reports for that terminal is replaced by the reported one at the next registration.
+
 ## [2.2.1]
 
 ### Security
