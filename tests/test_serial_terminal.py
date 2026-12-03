@@ -148,6 +148,25 @@ def test_register_serial_without_a_kind_keeps_the_registered_one(client, auth_he
     assert term["descriptor"]["com"]["baudrate"] == 9600
 
 
+def test_register_serial_without_a_kind_on_a_new_port_uses_privat_pos(
+    client, auth_headers,
+):
+    """The dashboard always names a protocol, but the route is public API and
+    a script may send the port alone. A COM port nothing is known about must
+    be driven over the protocol a terminal plugged in over USB speaks: the
+    registry-wide SSI fallback frames every call in another bank's protocol,
+    and a COM descriptor carries no network address, so nothing can probe the
+    terminal back to life."""
+    response = client.post("/terminal/register-serial", headers=auth_headers, json={
+        "port": "COM9",
+    })
+
+    assert response.status_code == 200, response.text
+    term = response.json()["terminal"]
+    assert term["kind"] == "privat_pos"
+    assert term["descriptor"]["com"]["port"] == "COM9"
+
+
 def test_serial_scan_route_ok_without_pyserial(client, auth_headers, monkeypatch):
     # No pyserial in the dev venv → clean empty list, never 500.
     monkeypatch.setitem(sys.modules, "serial", None)

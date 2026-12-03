@@ -84,6 +84,31 @@ _ADAPTER_FOR_KIND: Dict[TerminalKind, Type[TerminalAdapter]] = {
 }
 
 
+#: The protocol a registration falls back to when none was named, none was
+#: probed and none is on file. It is the last step of one chain — see
+#: `_kind_for_registration` — and the transport chooses which value that step
+#: takes, because what reaches us over each transport differs: a network
+#: terminal is probed, so a fallback there is rare and SSI is the broadest
+#: wire format; a COM port is never probed (writing to an arbitrary port could
+#: disturb another serial device), and a terminal on one is a PrivatBank unit
+#: over USB. A transport absent here falls back to `_DEFAULT_LAST_RESORT_KIND`.
+_LAST_RESORT_KIND_FOR_TRANSPORT: Dict[TerminalTransport, TerminalKind] = {
+    TerminalTransport.serial: TerminalKind.privat_pos,
+}
+_DEFAULT_LAST_RESORT_KIND = TerminalKind.generic_ssi
+
+
+#: How the log names where a kind came from. A registration that goes quiet is
+#: read back from these lines, so each one names the step of the chain that
+#: actually decided — a manual entry and a COM port are not discovery.
+_SOURCE_CALLER = "the caller"
+_SOURCE_DISCOVERY = "discovery"
+_SOURCE_MANUAL_ENTRY = "the manual entry"
+_SOURCE_PREVIOUS_REGISTRATION = "the previous registration"
+_SOURCE_STORED_DESCRIPTOR = "the stored descriptor"
+_SOURCE_LAST_RESORT = "the default for its transport"
+
+
 #: Before the direct Printec adapter these kinds dialled a local JSON bridge on
 #: this port. Nothing speaks that model; the terminal itself listens on
 #: `PRINTEC_TCP_PORT`, so a stored registration is moved there on load.
@@ -108,6 +133,17 @@ def _descriptor_kind(descriptor: Optional[TerminalDescriptor]) -> Optional[Termi
     if descriptor is None or descriptor.kind is None:
         return None
     return _kind_enum(descriptor.kind)
+
+
+def _last_resort_kind(descriptor: TerminalDescriptor) -> TerminalKind:
+    """The protocol to drive this terminal with when nothing is known about
+    it at all. Reached only after the named kind, the descriptor and the
+    previous registration have all come up empty."""
+    transport = descriptor.transport
+    return _LAST_RESORT_KIND_FOR_TRANSPORT.get(
+        TerminalTransport(getattr(transport, "value", transport)),
+        _DEFAULT_LAST_RESORT_KIND,
+    )
 
 
 def _descriptor_address(descriptor: TerminalDescriptor) -> str:
@@ -268,6 +304,13 @@ class TerminalRegistry:
         self.path = path
         self._registrations: Dict[str, TerminalRegistration] = {}
         self._last_discovery: Dict[str, TerminalDescriptor] = {}
+        # Where the kind in each cached descriptor came from, as the phrase
+        # the log names. A scan fills it with "discovery"; a manual entry
+        # carries over whatever the descriptor it merged onto was filed
+        # under, because a manual stager files into the same cache and the
+        # log would otherwise report a COM port nobody ever scanned as
+        # having come from discovery.
+        self._descriptor_source: Dict[str, str] = {}
         # Old id the POS may still be holding -> the id we use now.
         # Filled by `load()` when a stored registration predates
         # PET-1304. Lookups accept both so nobody has to re-add a
@@ -737,6 +780,7 @@ class TerminalRegistry:
 
     def remember_descriptors(self, descriptors: list[TerminalDescriptor]) -> None:
         self._last_discovery = {d.id: d for d in descriptors}
+        self._descriptor_source = {d.id: _SOURCE_DISCOVERY for d in descriptors}
 
     # ---------- lookups ----------
 
@@ -758,22 +802,30 @@ class TerminalRegistry:
 
     # ---------- mutations ----------
 
-    def _descriptor_on_file(self, terminal_id: str) -> Optional[TerminalDescriptor]:
-        """What is already known about this id: the descriptor the last
-        scan filed for it, else the one kept with its registration.
+    def _descriptor_on_file(
+        self, terminal_id: str,
+    ) -> tuple[Optional[TerminalDescriptor], Optional[str]]:
+        """What is already known about this id — the descriptor the last
+        scan filed for it, else the one kept with its registration — and
+        the phrase naming where that descriptor's kind came from.
 
         Both are richer than anything an operator can type — they come
         from a probe that has spoken a protocol to the device — so a
         manually entered terminal is merged onto them instead of over
-        them.
+        them. The source travels with the descriptor because the merge
+        inherits its kind, and a line that reports the wrong source is
+        read as "the scan saw this" on a terminal nobody ever scanned.
         """
         known = self._last_discovery.get(terminal_id)
         if known is not None:
-            return known
+            return known, self._descriptor_source.get(terminal_id, _SOURCE_DISCOVERY)
         resolved = self._resolve(terminal_id)
         if resolved is None:
-            return None
-        return self._registrations[resolved].descriptor
+            return None, None
+        return (
+            self._registrations[resolved].descriptor,
+            _SOURCE_PREVIOUS_REGISTRATION,
+        )
 
     def add_manual_descriptor(
         self,
@@ -809,7 +861,7 @@ class TerminalRegistry:
         paths cannot drift apart. It also means a descriptor on file
         under this id carries no serial of its own to keep."""
         terminal_id = make_network_terminal_id(host, port, None)
-        known = self._descriptor_on_file(terminal_id)
+        known, known_source = self._descriptor_on_file(terminal_id)
         descriptor = TerminalDescriptor(
             id=terminal_id,
             transport=TerminalTransport.network,
@@ -826,7 +878,7 @@ class TerminalRegistry:
                 ),
             ),
         )
-        self._last_discovery[terminal_id] = descriptor
+        self._stage(descriptor, kind, known_source)
         return descriptor
 
     def add_manual_descriptor_serial(
@@ -845,7 +897,7 @@ class TerminalRegistry:
         from src.models.terminal import TerminalSerialAddress
 
         terminal_id = make_terminal_id(TerminalTransport.serial, port, "")
-        known = self._descriptor_on_file(terminal_id)
+        known, known_source = self._descriptor_on_file(terminal_id)
         descriptor = TerminalDescriptor(
             id=terminal_id,
             transport=TerminalTransport.serial,
@@ -854,8 +906,24 @@ class TerminalRegistry:
             model=known.model if known is not None else None,
             com=TerminalSerialAddress(port=port, baudrate=baudrate),
         )
-        self._last_discovery[terminal_id] = descriptor
+        self._stage(descriptor, kind, known_source)
         return descriptor
+
+    def _stage(
+        self,
+        descriptor: TerminalDescriptor,
+        named_kind: Optional[TerminalKind],
+        known_source: Optional[str],
+    ) -> None:
+        """Put a manually entered descriptor into the same cache a scan
+        fills, so `register()` binds it, and record where its kind came
+        from: the operator when they named one, otherwise whatever the
+        descriptor it was merged onto was filed under."""
+        self._last_discovery[descriptor.id] = descriptor
+        self._descriptor_source[descriptor.id] = (
+            _SOURCE_MANUAL_ENTRY if named_kind is not None
+            else (known_source or _SOURCE_MANUAL_ENTRY)
+        )
 
     @staticmethod
     def _manual_label(
@@ -878,7 +946,7 @@ class TerminalRegistry:
         req: TerminalRegistrationRequest,
         descriptor: TerminalDescriptor,
         existing: Optional[TerminalRegistration],
-        from_discovery: bool,
+        descriptor_source: str,
     ) -> TerminalKind:
         """Pick the protocol family this registration is driven by.
 
@@ -889,11 +957,18 @@ class TerminalRegistry:
 
         Order: the kind the caller named, else the kind the probe wrote
         into the descriptor, else the one this terminal was registered
-        under before, else SSI. A caller that names nothing — the POS
-        "Add" button sends `id` and `nickname` — therefore gets the
-        probed protocol rather than a default. This is the only place
-        the order is decided; registration by address and by COM port
-        reach it through the descriptor they stage.
+        under before, else the last resort for the descriptor's
+        transport. A caller that names nothing — the POS "Add" button
+        sends `id` and `nickname` — therefore gets the probed protocol
+        rather than a default. This is the only place the order is
+        decided; registration by address and by COM port reach it
+        through the descriptor they stage, and the last resort is the
+        one step of it the transport answers for, so a kindless
+        registration on a COM port lands on the protocol a terminal
+        arrives over USB speaking instead of on the network one.
+
+        `descriptor_source` is where the descriptor's own kind came
+        from, named in the log as the step that decided.
 
         A stored kind that disagrees with the descriptor is replaced,
         and the replacement is logged. Both the chosen kind and where it
@@ -903,14 +978,13 @@ class TerminalRegistry:
         probed = _descriptor_kind(descriptor)
         stored = _kind_enum(existing.kind) if existing is not None else None
         if req.kind is not None:
-            kind, source = req.kind, "the caller"
+            kind, source = req.kind, _SOURCE_CALLER
         elif probed is not None:
-            kind = probed
-            source = "discovery" if from_discovery else "the stored descriptor"
+            kind, source = probed, descriptor_source
         elif stored is not None:
-            kind, source = stored, "the previous registration"
+            kind, source = stored, _SOURCE_PREVIOUS_REGISTRATION
         else:
-            kind, source = TerminalKind.generic_ssi, "the default"
+            kind, source = _last_resort_kind(descriptor), _SOURCE_LAST_RESORT
         if probed is not None and kind is not probed:
             # The source is the one the chain above actually used, never a
             # fixed phrase: named in the line, a source that did not decide
@@ -940,6 +1014,7 @@ class TerminalRegistry:
         resolved = self._resolve(req.id)
         existing = self._registrations[resolved] if resolved else None
         descriptor = self._last_discovery.get(req.id)
+        descriptor_source = self._descriptor_source.get(req.id, _SOURCE_DISCOVERY)
         if descriptor is None and resolved is not None and resolved != req.id:
             # The caller asked with an id this terminal used to have, so
             # the scan filed its fresh descriptor under the id we use
@@ -947,7 +1022,9 @@ class TerminalRegistry:
             # address just discovered — the whole point of the scan — is
             # thrown away, leaving the adapter aimed at the old one.
             descriptor = self._last_discovery.get(resolved)
-        from_discovery = descriptor is not None
+            descriptor_source = self._descriptor_source.get(
+                resolved, _SOURCE_DISCOVERY,
+            )
         if descriptor is None:
             # Allow re-register after a manager restart — operator can
             # then update nickname / default merchant without redoing
@@ -957,6 +1034,7 @@ class TerminalRegistry:
                     f"{req.id}: run /terminal/discover first or provide a known id",
                 )
             descriptor = existing.descriptor
+            descriptor_source = _SOURCE_STORED_DESCRIPTOR
         # Preserve operator-set nicknames across re-registration: if
         # the caller didn't supply a fresh merchants list, keep the
         # one we already had so nicknames don't get wiped.
@@ -983,7 +1061,9 @@ class TerminalRegistry:
         known_ids = [i for i in known_ids if i != descriptor.id]
         reg = TerminalRegistration(
             descriptor=descriptor,
-            kind=self._kind_for_registration(req, descriptor, existing, from_discovery),
+            kind=self._kind_for_registration(
+                req, descriptor, existing, descriptor_source,
+            ),
             nickname=req.nickname,
             default_merchant_id=req.default_merchant_id,
             default_terminal_id=req.default_terminal_id,

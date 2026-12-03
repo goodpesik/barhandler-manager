@@ -78,11 +78,14 @@ class SerialTerminalRequest(BaseModel):
 
     `kind` is optional on the same terms as on the other two registration
     endpoints: named, it is used as named; omitted, the kind is the one
-    already known for that port (the descriptor on file, then the previous
-    registration), and SSI only when nothing is known. A COM port is never
-    probed — writing to an arbitrary port could disturb another serial
-    device — so what is known for it is what an earlier registration left,
-    and a default here replaced exactly that."""
+    already known for that port — the descriptor on file, then the previous
+    registration — and `privat_pos` only when nothing at all is known. A COM
+    port is never probed — writing to an arbitrary port could disturb another
+    serial device — so what is known for it is what an earlier registration
+    left, and a model-level default here replaced exactly that: it cannot be
+    told apart from a caller that named `privat_pos`. The last resort belongs
+    at the end of the registry's resolution chain, where the steps that do
+    know something come first."""
 
     port: str = Field(min_length=1)      # "COM4" / "/dev/ttyACM0"
     baudrate: int = Field(default=115200)
