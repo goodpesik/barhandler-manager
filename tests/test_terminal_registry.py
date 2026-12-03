@@ -1016,6 +1016,10 @@ def test_the_log_does_not_call_a_manual_entry_discovery(
     restarted = TerminalRegistry(path=path)
     restarted.load()
     staged = restarted.add_manual_descriptor_serial(port="COM4", baudrate=9600)
+    # `at_level` only lowers the level, it does not drop what was captured
+    # before it: the first registration above already said "registered as
+    # kind=", and counted in, it makes the line below read as two picks.
+    caplog.clear()
     with caplog.at_level("INFO", logger="src.devices.terminal_registry"):
         reg = restarted.register(TerminalRegistrationRequest(
             id=staged.id, nickname="Каса 1",
