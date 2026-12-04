@@ -727,6 +727,7 @@ def discover_network_terminals(
     slow_timeout: float = SLOW_SWEEP_TIMEOUT_S,
     budget_s: Optional[float] = None,
     coverage: Optional[dict] = None,
+    port_adapters: Optional[dict[int, list]] = None,
 ) -> list:
     """LAN scan for every supported POS-terminal protocol.
 
@@ -756,6 +757,12 @@ def discover_network_terminals(
     was actually done so the caller can say so out loud instead of
     reporting a clean empty result for a scan that was cut short.
 
+    `port_adapters` names the ports to sweep and the adapters to probe
+    each with, in place of every terminal port. Looking for one known
+    terminal at a new address (PET-1759) needs only the port it is
+    registered on and its own protocol — a fifth of the work of the full
+    sweep, and it also reaches a terminal set up on a port of its own.
+
     Covered: SSI ECR JSON (Mono, 3000), PrivatBank JSON (2000),
     Printec PosAPI direct to the terminal (Raiffeisen/PUMB, 5001), BPOS1/Light (Pivdenny/Sense
     bridge, 8888), Oschad ECR (bridge, 7777).
@@ -781,7 +788,8 @@ def discover_network_terminals(
             "cut_short": False,
         })
 
-    port_adapters = _terminal_port_adapters()
+    if port_adapters is None:
+        port_adapters = _terminal_port_adapters()
     scan_ports = list(port_adapters.keys())
 
     subnets = _local_subnets()

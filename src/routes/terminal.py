@@ -13,7 +13,9 @@ old `/charge` stub functional during migration.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -37,6 +39,16 @@ from src.services.charge_claim import (
     kept_result,
     says_what_happened,
     usable_key,
+)
+from src.services.terminal_relocation import (
+    OUTCOME_FAILED,
+    OUTCOME_MOVED,
+    OUTCOME_TERMINAL_BUSY,
+    SWEEP_BUDGET_S,
+    SWEEP_GRACE_S,
+    Relocation,
+    TerminalRelocator,
+    payment_sweep_budget,
 )
 from src.services.terminals.base import NOTHING_WAS_SENT_CODES, TerminalUnavailable
 
@@ -107,6 +119,145 @@ def _registry(request: Request) -> TerminalRegistry:
     return registry
 
 
+def _relocator(request: Request) -> TerminalRelocator:
+    """The station's lookup of moved terminals, built on demand like the
+    registry, so the interval between automatic sweeps holds across calls."""
+    relocator = getattr(request.app.state, "terminal_relocator", None)
+    if relocator is None:
+        relocator = TerminalRelocator()
+        request.app.state.terminal_relocator = relocator
+    return relocator
+
+
+def _runs_card_operation(request: Request, terminal_id: str) -> bool:
+    """True while a charge, refund or day close holds this terminal's slot."""
+    try:
+        terminal_id = _registry(request).get_registration(terminal_id).descriptor.id
+    except Exception:  # noqa: BLE001 — an unknown id holds no slot under another name
+        pass
+    return terminal_id in _busy_terminals
+
+
+async def _relocate(
+    request: Request, terminal_id: str, *, asked: bool,
+    deadline_s: Optional[float] = None, holds_slot: bool = False,
+) -> Relocation:
+    """Look the terminal up by its serial number (PET-1759). Never raises
+    into the operation that asked: a lookup that breaks leaves the stored
+    address as it was, and the operation's own failure is what the caller
+    is answered with.
+
+    A caller that does not hold the terminal's card slot does not sweep a
+    terminal running a card operation: the sweep would probe it mid-payment.
+
+    `deadline_s` is a hard bound on the whole lookup, the wait for another
+    lookup of the same terminal and the sweep's grace included: the sweep
+    gets what is left after the grace. A caller holding the slot without a
+    deadline is still bounded, so the slot is never held for good."""
+    if not holds_slot and _runs_card_operation(request, terminal_id):
+        _log.info(
+            "terminal %s: not looked up by serial number while it runs a "
+            "card operation", terminal_id,
+        )
+        return Relocation(OUTCOME_TERMINAL_BUSY, terminal_id)
+    sweep_s = None if deadline_s is None else max(deadline_s - SWEEP_GRACE_S, 0.0)
+    if deadline_s is None and holds_slot:
+        deadline_s = SWEEP_BUDGET_S + SWEEP_GRACE_S
+    try:
+        lookup = _relocator(request).relocate(
+            _registry(request), terminal_id, asked=asked, budget_s=sweep_s,
+        )
+        if deadline_s is None:
+            return await lookup
+        return await asyncio.wait_for(lookup, timeout=deadline_s)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning(
+            "terminal %s: the lookup by serial number broke, the stored "
+            "address stays: %s", terminal_id, exc,
+        )
+        return Relocation(OUTCOME_FAILED, terminal_id)
+
+
+#: Lookups started after a payment had no time left for one; held so the
+#: event loop does not drop them before they finish.
+_background_lookups: set = set()
+
+#: Terminals whose card slot the payment hands to a background lookup
+#: instead of freeing it.
+_slots_handed_over: set[str] = set()
+
+
+def _look_up_in_background(request: Request, terminal_id: str) -> None:
+    """Run the lookup after the payment's answer, holding the terminal's card
+    slot for its whole run.
+
+    The payment hands its slot over rather than freeing it: a new card
+    operation on this terminal is refused as busy until the lookup ends,
+    so the sweep never probes the terminal mid-payment and never moves the
+    registration under a charge in flight. The slot is freed when the task
+    ends however it ends, cancelled before it started included."""
+    _slots_handed_over.add(terminal_id)
+    task = asyncio.get_running_loop().create_task(
+        _relocate(request, terminal_id, asked=False, holds_slot=True),
+    )
+    _background_lookups.add(task)
+
+    def finished(done: asyncio.Task) -> None:
+        _background_lookups.discard(done)
+        _slots_handed_over.discard(terminal_id)
+        _busy_terminals.discard(terminal_id)
+
+    task.add_done_callback(finished)
+
+
+async def _with_one_relocation(request: Request, terminal_id: str, adapter, call):
+    """Run `call(adapter)`; when it failed before a byte of the request left
+    and the terminal answers at a new address, run it once more there.
+
+    PET-1759. The second attempt is made only on the transport's word that
+    nothing was written (`nothing_sent`), the same fact the idempotency key
+    is freed on: a request that may have reached the card is never sent a
+    second time, whatever the address does.
+
+    The till is waiting on the payment, so the failed attempt plus the
+    lookup end within `PAYMENT_LOOKUP_DEADLINE_S`. When the failed attempt
+    left too little of that, no lookup runs inside the payment: the caller
+    is told to refresh the address, and the lookup runs after the answer.
+    """
+    started = time.monotonic()
+    try:
+        return await call(adapter)
+    except TerminalUnavailable as exc:
+        if exc.nothing_sent is not True:
+            raise
+        budget = payment_sweep_budget(time.monotonic() - started)
+        if budget is None:
+            _log.warning(
+                "terminal %s: not answering at its address and no time left "
+                "in this payment to look it up; looked up after the answer",
+                terminal_id,
+            )
+            _look_up_in_background(request, terminal_id)
+            raise TerminalUnavailable(
+                f"{exc}; the terminal is not answering at its address and is "
+                "being looked up by its serial number: refresh its address in "
+                "the manager dashboard or try again in a minute",
+                code=exc.code,
+                nothing_sent=True,
+            ) from exc
+        relocation = await _relocate(
+            request, terminal_id, asked=False, deadline_s=budget, holds_slot=True,
+        )
+        if relocation.outcome != OUTCOME_MOVED:
+            raise
+    _log.info(
+        "terminal %s: the request goes once more, to %s",
+        terminal_id, relocation.address,
+    )
+    moved_adapter, _ = _resolve(request, terminal_id)
+    return await call(moved_adapter)
+
+
 def _resolve(request: Request, terminal_id: Optional[str]):
     """Pick the requested terminal (or the only registered one if the
     caller didn't specify) and instantiate its adapter."""
@@ -136,6 +287,7 @@ def _surface_terminal_error(
     *,
     operation: str = "terminal",
     terminal_id: Optional[str] = None,
+    request_sent: Optional[bool] = None,
 ) -> HTTPException:
     """Map a TerminalUnavailable onto the same `{detail: {code, message}}`
     shape the printer routes use, so the frontend's existing 503
@@ -147,15 +299,19 @@ def _surface_terminal_error(
     `/merchants`, `/ping` and `/refund` and left nothing in the manager's
     own log — the failures had to be reconstructed from the uplink
     service on the server side.
+
+    Card operations add `request_sent`: false only when nothing could have
+    reached the card (`_nothing_was_sent`), so the till tells «check the
+    terminal first» from «the terminal is unavailable» on any code.
     """
     _log.warning(
         "[%s] terminal=%s TerminalUnavailable code=%s msg=%s",
         operation, terminal_id, getattr(exc, "code", None), exc,
     )
-    return HTTPException(
-        status_code=503,
-        detail={"code": getattr(exc, "code", "unavailable"), "message": str(exc)},
-    )
+    detail = {"code": getattr(exc, "code", "unavailable"), "message": str(exc)}
+    if request_sent is not None:
+        detail["request_sent"] = request_sent
+    return HTTPException(status_code=503, detail=detail)
 
 
 # One card operation per terminal at a time.
@@ -208,7 +364,13 @@ def _claim_terminal(terminal_id: str, operation: str) -> None:
 
 def _release_terminal(terminal_id: str) -> None:
     """Hand the slot back. Runs in a `finally`, so it also runs when the
-    cashier's browser closes mid-payment."""
+    cashier's browser closes mid-payment.
+
+    A slot handed to a background lookup stays taken: the lookup frees it
+    when it ends."""
+    if terminal_id in _slots_handed_over:
+        _slots_handed_over.discard(terminal_id)
+        return
     _busy_terminals.discard(terminal_id)
 
 
@@ -323,6 +485,15 @@ def _settle_claim(
     return STATE_DONE
 
 
+def _nothing_was_sent(exc: TerminalUnavailable) -> bool:
+    """True only when the failure provably happened before the card could be
+    touched — the two ways described in `_free_claim_if_nothing_was_sent`."""
+    return (
+        getattr(exc, "code", None) in NOTHING_WAS_SENT_CODES
+        or getattr(exc, "nothing_sent", False) is True
+    )
+
+
 def _free_claim_if_nothing_was_sent(
     request: Request, key: Optional[str], exc: TerminalUnavailable, *, operation: str,
 ) -> None:
@@ -353,8 +524,7 @@ def _free_claim_if_nothing_was_sent(
         return
     code = getattr(exc, "code", None)
     code_says_so = code in NOTHING_WAS_SENT_CODES
-    adapter_says_so = getattr(exc, "nothing_sent", False) is True
-    if not code_says_so and not adapter_says_so:
+    if not _nothing_was_sent(exc):
         _log.warning(
             "[%s] key=...%s stays claimed: the terminal failed with %s and "
             "nothing says the request never left, so the money may have "
@@ -549,8 +719,15 @@ async def discover(request: Request) -> dict:
 
 @router.get("")
 async def list_registered(request: Request) -> dict:
+    """Registered terminals. `duplicate_of` names the registration with a
+    serial number that a serial-less one duplicates (PET-1759), else null."""
+    registry = _registry(request)
+    duplicates = registry.serialless_duplicates()
     return {
-        "terminals": [r.model_dump() for r in _registry(request).all_registrations()],
+        "terminals": [
+            {**r.model_dump(), "duplicate_of": duplicates.get(r.descriptor.id)}
+            for r in registry.all_registrations()
+        ],
     }
 
 
@@ -641,12 +818,66 @@ async def unregister(terminal_id: str, request: Request) -> dict:
 
 @router.post("/{terminal_id}/ping")
 async def ping(terminal_id: str, request: Request) -> dict:
+    """Liveness check. A terminal that does not answer at its stored address
+    is looked up by its serial number and checked again at the address it
+    is found at (PET-1759); `address_updated` then names both addresses."""
     adapter, _ = _resolve(request, terminal_id)
     try:
         ok = await adapter.ping()
+        if ok:
+            return {"ok": ok, "terminal_id": terminal_id}
+        relocation = await _relocate(request, terminal_id, asked=False)
+        if relocation.outcome != OUTCOME_MOVED:
+            return {"ok": ok, "terminal_id": terminal_id}
+        moved_adapter, _ = _resolve(request, terminal_id)
+        ok = await moved_adapter.ping()
     except TerminalUnavailable as exc:
         raise _surface_terminal_error(exc, operation="ping", terminal_id=terminal_id)
-    return {"ok": ok, "terminal_id": terminal_id}
+    return {
+        "ok": ok,
+        "terminal_id": terminal_id,
+        "address_updated": {
+            "from": relocation.previous_address, "to": relocation.address,
+        },
+    }
+
+
+@router.post("/{terminal_id}/refresh-address")
+async def refresh_address(terminal_id: str, request: Request) -> dict:
+    """«Оновити адресу» (PET-1759): look the terminal up by its serial number
+    in the local subnets now and move its registration to where it answers,
+    without deleting it.
+
+    `outcome`: `moved` (the address changed), `unchanged` (it answers where
+    it was), `not_found`, `no_serial` (added by address; the lookup needs a
+    serial number), `not_network` (USB / COM terminal), `busy` (it runs a
+    card operation right now; not swept mid-payment), `failed`. An answer
+    with the serial number from a public, carrier-grade NAT or foreign
+    address, or with another model, is not trusted: `not_found`.
+    """
+    registry = _registry(request)
+    try:
+        registry.get_registration(terminal_id)
+    except UnknownTerminal as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "unknown_terminal", "message": str(exc)},
+        )
+    relocation = await _relocate(request, terminal_id, asked=True)
+    try:
+        reg = registry.get_registration(terminal_id)
+    except UnknownTerminal as exc:  # removed while the sweep ran
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "unknown_terminal", "message": str(exc)},
+        )
+    return {
+        "terminal_id": terminal_id,
+        "outcome": relocation.outcome,
+        "previous_address": relocation.previous_address,
+        "address": relocation.address,
+        "terminal": reg.model_dump(),
+    }
 
 
 @router.get("/{terminal_id}/info")
@@ -743,11 +974,16 @@ async def charge(
     operation = _Operation(used_id, work_journal.ACTION_SALE, payload.amount_kopecks)
     try:
         try:
-            result = await adapter.charge(payload)
+            result = await _with_one_relocation(
+                request, used_id, adapter, lambda a: a.charge(payload),
+            )
         except TerminalUnavailable as exc:
             operation.failed(str(exc) or getattr(exc, "code", None))
             _free_claim_if_nothing_was_sent(request, key, exc, operation="charge")
-            raise _surface_terminal_error(exc, operation="charge", terminal_id=used_id)
+            raise _surface_terminal_error(
+                exc, operation="charge", terminal_id=used_id,
+                request_sent=not _nothing_was_sent(exc),
+            )
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 — surface root cause instead of bare 500
@@ -822,11 +1058,16 @@ async def refund(
     operation = _Operation(used_id, work_journal.ACTION_REFUND, payload.amount_kopecks)
     try:
         try:
-            result = await adapter.refund(payload)
+            result = await _with_one_relocation(
+                request, used_id, adapter, lambda a: a.refund(payload),
+            )
         except TerminalUnavailable as exc:
             operation.failed(str(exc) or getattr(exc, "code", None))
             _free_claim_if_nothing_was_sent(request, key, exc, operation="refund")
-            raise _surface_terminal_error(exc, operation="refund", terminal_id=used_id)
+            raise _surface_terminal_error(
+                exc, operation="refund", terminal_id=used_id,
+                request_sent=not _nothing_was_sent(exc),
+            )
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 — surface root cause instead of bare 500

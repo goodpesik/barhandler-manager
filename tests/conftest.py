@@ -39,6 +39,17 @@ def testclient_host_is_local():
         yield
 
 
+@pytest.fixture(autouse=True)
+def no_lan_sweep_for_moved_terminals():
+    """A terminal that fails with nothing sent is looked up in the local
+    subnets (PET-1759). The suite opens no sockets on the LAN, so that
+    sweep finds nothing unless a test supplies its own."""
+    with patch(
+        "src.services.terminal_relocation.sweep_for_terminal", return_value=[],
+    ) as sweep:
+        yield sweep
+
+
 @pytest.fixture
 def auth_headers() -> dict:
     """Send the real product handshake on every authenticated call —

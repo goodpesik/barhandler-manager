@@ -142,6 +142,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .badge.ok  { background: rgba(63,185,80,.15); color: var(--green); }
   .badge.err { background: rgba(248,81,73,.15);  color: var(--red); }
   .badge.muted { background: var(--border); color: var(--muted); }
+  .badge.warn { background: rgba(191,135,0,.15); color: var(--amber); }
   .empty { color: var(--muted); font-style: italic; padding: 16px 12px; text-align: center; }
   .toast {
     position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
@@ -649,6 +650,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
       footer: "Polling /health, /devices, /terminal — кожні 2 секунди.",
       btn_remove: "🗑 Видалити",
       not_registered: "— не зареєстровано —",
+      btn_refresh_address: "📡 Оновити адресу",
+      btn_refresh_address_busy: "Пошук термінала…",
+      duplicate_of: "Дублікат термінала {id}, доданого з серійним номером. Цей запис можна видалити.",
+      toast_address_moved: "Адресу термінала оновлено: {from} → {to}",
+      toast_address_unchanged: "Термінал відповідає за збереженою адресою {address}",
+      toast_address_not_found: "Термінал із цим серійним номером не знайдено в мережі цього компʼютера. Перевірте, чи увімкнено термінал і чи підключено його до тієї самої мережі.",
+      toast_address_no_serial: "Термінал додано за IP-адресою без серійного номера, тому його не можна знайти за серійним номером. Додайте термінал через сканування.",
+      toast_address_failed: "Не вдалося оновити адресу термінала: {err}",
+      toast_address_busy: "Термінал зараз виконує операцію з карткою. Оновіть адресу після її завершення.",
       confirm_remove_printer: "Видалити цей принтер із зареєстрованих?",
       confirm_remove_terminal: "Видалити цей термінал із зареєстрованих?",
       toast_printer_removed: "Принтер видалено",
@@ -819,6 +829,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
       footer: "Polling /health, /devices, /terminal — every 2 seconds.",
       btn_remove: "🗑 Remove",
       not_registered: "— none registered —",
+      btn_refresh_address: "📡 Refresh address",
+      btn_refresh_address_busy: "Looking for the terminal…",
+      duplicate_of: "Duplicate of terminal {id}, added with its serial number. This entry can be removed.",
+      toast_address_moved: "Terminal address updated: {from} → {to}",
+      toast_address_unchanged: "The terminal answers at its stored address {address}",
+      toast_address_not_found: "No terminal with this serial number was found on this computer's network. Check that the terminal is on and connected to the same network.",
+      toast_address_no_serial: "The terminal was added by IP address without a serial number, so it cannot be found by serial number. Add the terminal from a scan.",
+      toast_address_failed: "Could not refresh the terminal address: {err}",
+      toast_address_busy: "The terminal is running a card operation. Refresh its address once it has finished.",
       confirm_remove_printer: "Remove this printer from the registered ones?",
       confirm_remove_terminal: "Remove this terminal from the registered ones?",
       toast_printer_removed: "Printer removed",
@@ -1006,13 +1025,24 @@ _HTML_TEMPLATE = r"""<!doctype html>
       const addr = net.host
         ? escHtml(net.host) + ":" + escHtml(net.port ?? "?")
         : (d.com && d.com.port ? escHtml(d.com.port) + " (USB)" : escHtml(d.transport || ""));
+      // PET-1759 — a serial-less copy of a terminal registered with its
+      // serial: said on its own line under the name, never in the button cell.
+      const duplicate = reg.duplicate_of
+        ? "<div>" + badge(t("duplicate_of", { id: reg.duplicate_of }), "warn") + "</div>"
+        : "";
+      const busy = refreshingAddress.has(d.id);
+      const refreshBtn = net.host && d.serial
+        ? "<button class='btn btn-default'" + (busy ? " disabled" : "")
+          + " onclick=\"refreshTerminalAddress('" + escHtml(d.id) + "')\">"
+          + escHtml(t(busy ? "btn_refresh_address_busy" : "btn_refresh_address")) + "</button> "
+        : "";
       return "<tr>"
         + "<td class='id'>" + escHtml((d.id || "").slice(0, 12)) + "</td>"
-        + "<td>" + escHtml(reg.nickname || d.label || "") + "</td>"
+        + "<td>" + escHtml(reg.nickname || d.label || "") + duplicate + "</td>"
         + "<td>" + escHtml(reg.kind || "") + "</td>"
         + "<td class='id'>" + addr + "</td>"
         + "<td>" + escHtml(reg.default_merchant_id || "—") + "</td>"
-        + "<td><button class='btn btn-danger' onclick=\"removeTerminal('" + escHtml(d.id) + "')\">" + escHtml(t("btn_remove")) + "</button></td>"
+        + "<td>" + refreshBtn + "<button class='btn btn-danger' onclick=\"removeTerminal('" + escHtml(d.id) + "')\">" + escHtml(t("btn_remove")) + "</button></td>"
         + "</tr>";
     });
     $("terminals").innerHTML = rows.length
@@ -1030,6 +1060,39 @@ _HTML_TEMPLATE = r"""<!doctype html>
       refresh();
     } catch (e) {
       showToast(t("toast_remove_failed", { err: e.message }), "err");
+    }
+  }
+
+  // PET-1759 — «Оновити адресу»: the manager looks the terminal up by its
+  // serial number and moves the registration, nothing is deleted. The table
+  // is redrawn every 2 s, so the in-flight state lives here, not on the button.
+  const refreshingAddress = new Set();
+
+  async function refreshTerminalAddress(id) {
+    if (!id || refreshingAddress.has(id)) return;
+    refreshingAddress.add(id);
+    refresh();
+    try {
+      const res = await api("POST", "/terminal/" + encodeURIComponent(id) + "/refresh-address", true);
+      const outcome = res.outcome;
+      if (outcome === "moved") {
+        showToast(t("toast_address_moved", { from: res.previous_address, to: res.address }), "ok", 6000);
+      } else if (outcome === "unchanged") {
+        showToast(t("toast_address_unchanged", { address: res.address }), "ok");
+      } else if (outcome === "no_serial") {
+        showToast(t("toast_address_no_serial"), "err", 8000);
+      } else if (outcome === "not_found") {
+        showToast(t("toast_address_not_found"), "err", 8000);
+      } else if (outcome === "busy") {
+        showToast(t("toast_address_busy"), "err", 8000);
+      } else {
+        showToast(t("toast_address_failed", { err: outcome }), "err");
+      }
+    } catch (e) {
+      showToast(t("toast_address_failed", { err: e.message }), "err");
+    } finally {
+      refreshingAddress.delete(id);
+      refresh();
     }
   }
 

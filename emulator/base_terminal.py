@@ -262,6 +262,22 @@ class EmulatorServer:
         # Reflect the actually-bound port (matters when port=0 for tests).
         self.port = self._server.sockets[0].getsockname()[1]
 
+    def move(self, host: str, port: Optional[int] = None) -> int:
+        """Answer at another address from now on, as a terminal does after
+        its DHCP lease moves (PET-1759): the old listener is closed and a new
+        one opened at `host` (and `port`, default the current one) with the
+        same emulator, so the serial number and the state stay. Answers the
+        port actually bound."""
+        self.stop()
+        self.host = host
+        if port is not None:
+            self.port = port
+        self._loop = None
+        self._server = None
+        self._ready = threading.Event()
+        self.start()
+        return self.port
+
     def stop(self) -> None:
         if self._loop is None:
             return

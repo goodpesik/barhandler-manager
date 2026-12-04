@@ -441,16 +441,24 @@ def test_charge_endpoint_returns_acquirer_result(
     assert body["result"]["rrn"] == "9999999999"
 
 
+@pytest.mark.parametrize("failure, request_sent", [
+    (TerminalUnavailable("offline", code="unreachable"), True),
+    (TerminalUnavailable("offline", code="unreachable", nothing_sent=True), False),
+    (TerminalUnavailable("offline", code="missing_merchant"), False),
+], ids=["may-have-reached-the-card", "transport-never-connected", "refused-before-building"])
 def test_charge_endpoint_surfaces_terminal_unavailable_as_503(
     client_with_terminal: TestClient, auth_headers: dict, fake_terminal,
+    failure, request_sent,
 ) -> None:
     """Adapter raised TerminalUnavailable(code=...) → route returns 503
     with that code in detail.code so the frontend's existing 503
-    handler picks it up (same shape as printer routes)."""
+    handler picks it up (same shape as printer routes), and whether the
+    request may have reached the card, so the till knows to send the
+    cashier to the terminal first."""
     _register_default(client_with_terminal, auth_headers, fake_terminal.id)
     with patch(
         "src.services.terminals.ssi.SSITerminalAdapter.charge",
-        new=AsyncMock(side_effect=TerminalUnavailable("offline", code="unreachable")),
+        new=AsyncMock(side_effect=failure),
     ):
         response = client_with_terminal.post(
             "/terminal/charge",
@@ -459,8 +467,9 @@ def test_charge_endpoint_surfaces_terminal_unavailable_as_503(
         )
     assert response.status_code == 503
     assert response.json()["detail"] == {
-        "code": "unreachable",
+        "code": failure.code,
         "message": "offline",
+        "request_sent": request_sent,
     }
 
 
@@ -603,6 +612,7 @@ def test_refund_endpoint_surfaces_terminal_unavailable_as_503(
         )
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "refund_unsupported"
+    assert response.json()["detail"]["request_sent"] is False
 
 
 def test_refund_without_registered_terminal_returns_no_terminal(
@@ -1474,3 +1484,216 @@ def test_a_device_change_the_disk_refuses_answers_what_to_do(
 
     assert response.status_code == 500
     assert response.json()["detail"]["code"] == "device_list_not_saved"
+
+
+# ---------- a terminal found at a new address (PET-1759) ----------
+
+
+def test_a_failure_that_may_have_reached_the_card_is_never_sent_again_elsewhere(
+    config: dict, fake_terminal: TerminalDescriptor, auth_headers: dict,
+    no_lan_sweep_for_moved_terminals,
+) -> None:
+    """Only a request that provably never left is retried at a new address.
+    A socket that died mid-Purchase must not lead to a lookup, let alone a
+    second Purchase, even when the terminal would be found elsewhere."""
+    moved = fake_terminal.model_copy(update={
+        "network": TerminalNetworkAddress(host="10.0.0.99", port=3000),
+    })
+    no_lan_sweep_for_moved_terminals.return_value = [moved]
+    calls: list[str] = []
+
+    async def dies_mid_purchase(self, request):
+        calls.append(self.descriptor.network.host)
+        raise TerminalUnavailable("transport error", code="unreachable")
+
+    client = _charging_client(config, fake_terminal, auth_headers)
+    try:
+        with patch(
+            "src.services.terminals.ssi.SSITerminalAdapter.charge",
+            new=dies_mid_purchase,
+        ):
+            response = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 24500, "transaction_uid": "pet-card:mid"},
+            )
+    finally:
+        client.__exit__(None, None, None)
+
+    assert response.status_code == 503
+    assert calls == ["10.0.0.42"]
+    no_lan_sweep_for_moved_terminals.assert_not_called()
+
+
+def test_the_device_list_names_a_serialless_copy_of_a_registered_terminal(
+    client_with_terminal: TestClient, auth_headers: dict, fake_terminal,
+) -> None:
+    _register_default(client_with_terminal, auth_headers, fake_terminal.id)
+    copy = client_with_terminal.post(
+        "/terminal/register-manual", headers=auth_headers,
+        json={"host": "10.0.0.42", "port": 2000, "kind": "privat_pos"},
+    ).json()["terminal"]
+
+    listed = {
+        t["descriptor"]["id"]: t["duplicate_of"]
+        for t in client_with_terminal.get("/terminal", headers=auth_headers).json()["terminals"]
+    }
+
+    assert listed == {
+        fake_terminal.id: None,
+        copy["descriptor"]["id"]: fake_terminal.id,
+    }
+
+
+def test_a_terminal_running_a_card_operation_is_not_swept_for(
+    client_with_terminal: TestClient, auth_headers: dict, fake_terminal,
+    no_lan_sweep_for_moved_terminals,
+) -> None:
+    """The sweep probes every host on the terminal's port, the terminal
+    itself included: never while it is in the middle of a payment."""
+    from src.routes import terminal as terminal_routes
+
+    _register_default(client_with_terminal, auth_headers, fake_terminal.id)
+    terminal_routes._busy_terminals.add(fake_terminal.id)
+    try:
+        refreshed = client_with_terminal.post(
+            f"/terminal/{fake_terminal.id}/refresh-address", headers=auth_headers,
+        )
+    finally:
+        terminal_routes._busy_terminals.discard(fake_terminal.id)
+
+    assert refreshed.json()["outcome"] == "busy"
+    no_lan_sweep_for_moved_terminals.assert_not_called()
+
+
+@pytest.mark.parametrize("budget", [5.0, None], ids=["time-left", "no-time-left"])
+def test_a_lookup_inside_a_payment_is_held_to_the_time_left(
+    config: dict, fake_terminal: TerminalDescriptor, auth_headers: dict,
+    no_lan_sweep_for_moved_terminals, budget,
+) -> None:
+    """The till is waiting: the sweep gets only what is left of the payment's
+    deadline, and with nothing left the cashier is told to refresh the
+    address at once while the lookup runs after the answer."""
+    budgets: list[float] = []
+
+    def sweep(port, adapter_cls, budget_s):
+        budgets.append(budget_s)
+        return []
+
+    no_lan_sweep_for_moved_terminals.side_effect = sweep
+
+    async def never_connects(self, request):
+        raise TerminalUnavailable("cannot connect", code="unreachable", nothing_sent=True)
+
+    client = _charging_client(config, fake_terminal, auth_headers)
+    try:
+        with patch(
+            "src.services.terminals.ssi.SSITerminalAdapter.charge", new=never_connects,
+        ), patch("src.routes.terminal.payment_sweep_budget", return_value=budget):
+            response = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 24500, "transaction_uid": "pet-card:late"},
+            )
+            # The background lookup runs on the app's loop after the answer.
+            client.portal.call(asyncio.sleep, 0.2)
+    finally:
+        client.__exit__(None, None, None)
+
+    assert response.status_code == 503
+    # Inside the payment the sweep gets the time left minus its grace, so the
+    # whole lookup ends inside the deadline.
+    assert budgets == [3.0 if budget is not None else 15.0]
+    told_to_refresh = "refresh its address" in response.json()["detail"]["message"]
+    assert told_to_refresh is (budget is None)
+
+
+def test_a_new_payment_is_refused_while_the_lookup_after_the_answer_runs(
+    config: dict, fake_terminal: TerminalDescriptor, auth_headers: dict,
+    no_lan_sweep_for_moved_terminals,
+) -> None:
+    """The lookup that runs after a payment's answer holds the terminal's
+    card slot: a new payment on that terminal is refused as busy instead of
+    being probed by the sweep mid-payment, and the slot is free again once
+    the lookup ends."""
+    import threading
+
+    from src.routes import terminal as terminal_routes
+
+    sweeping = threading.Event()
+    let_go = threading.Event()
+
+    def sweep(port, adapter_cls, budget_s):
+        sweeping.set()
+        let_go.wait(5)
+        return []
+
+    no_lan_sweep_for_moved_terminals.side_effect = sweep
+    charges: list[str] = []
+
+    async def never_connects(self, request):
+        charges.append(request.transaction_uid)
+        raise TerminalUnavailable("cannot connect", code="unreachable", nothing_sent=True)
+
+    client = _charging_client(config, fake_terminal, auth_headers)
+    try:
+        with patch(
+            "src.services.terminals.ssi.SSITerminalAdapter.charge", new=never_connects,
+        ), patch("src.routes.terminal.payment_sweep_budget", return_value=None):
+            first = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 24500, "transaction_uid": "pet-card:one"},
+            )
+            assert sweeping.wait(5)
+            second = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 9900, "transaction_uid": "pet-card:two"},
+            )
+            let_go.set()
+            client.portal.call(asyncio.sleep, 0.2)
+            held_after = fake_terminal.id in terminal_routes._busy_terminals
+    finally:
+        let_go.set()
+        client.__exit__(None, None, None)
+
+    assert first.status_code == 503
+    assert second.status_code == 409
+    assert second.json()["detail"]["code"] == "terminal_busy"
+    assert charges == ["pet-card:one"]
+    assert held_after is False
+
+
+def test_a_lookup_inside_a_payment_ends_by_the_deadline_grace_included(
+    config: dict, fake_terminal: TerminalDescriptor, auth_headers: dict,
+    no_lan_sweep_for_moved_terminals,
+) -> None:
+    """The time left in the payment is a hard bound on the whole lookup, the
+    wait behind another lookup of the same terminal included: the sweep's
+    grace is taken out of it, not added on top."""
+    import time as real_time
+
+    async def stuck_behind_another_lookup(self, registry, terminal_id, **kwargs):
+        await asyncio.sleep(5)
+
+    async def never_connects(self, request):
+        raise TerminalUnavailable("cannot connect", code="unreachable", nothing_sent=True)
+
+    client = _charging_client(config, fake_terminal, auth_headers)
+    try:
+        with patch(
+            "src.services.terminals.ssi.SSITerminalAdapter.charge", new=never_connects,
+        ), patch("src.routes.terminal.payment_sweep_budget", return_value=0.6), \
+             patch("src.routes.terminal.SWEEP_GRACE_S", 0.4), \
+             patch(
+                 "src.services.terminal_relocation.TerminalRelocator.relocate",
+                 new=stuck_behind_another_lookup,
+             ):
+            started = real_time.monotonic()
+            response = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 24500, "transaction_uid": "pet-card:bound"},
+            )
+            waited = real_time.monotonic() - started
+    finally:
+        client.__exit__(None, None, None)
+
+    assert response.status_code == 503
+    assert waited < 0.9
