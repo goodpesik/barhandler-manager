@@ -90,7 +90,8 @@ CARD_ANSWER_TIMEOUT_S = 120.0
 KEEPALIVE_EXTENSION_S = 30.0
 #: ...but never more than this past the original deadline.
 MAX_KEEPALIVE_EXTRA_S = 120.0
-#: Time given to the best-effort BREAK sent when we stop waiting.
+#: Time given to the best-effort BREAK sent when a session fails after the
+#: request was written.
 BREAK_ON_GIVE_UP_S = 1.0
 #: Close day talks to every bank host the terminal is set up for.
 CLOSE_DAY_TIMEOUT_S = 180.0
@@ -364,9 +365,19 @@ class _Link:
         self._check_session(frame)
         return frame
 
-    async def _await_ack(self, seq: int, what: str) -> None:
+    async def _await_ack(self, seq: int, what: str, *, seq_must_match: bool = True) -> None:
         frame = await self._read_frame(ACK_TIMEOUT_S)
         if frame.kind == FRAME_ACK and frame.seq == seq:
+            return
+        if frame.kind == FRAME_ACK and not seq_must_match:
+            # A PUMB Saturn1000 ACKs the request (our seq 2) with seq 1, and
+            # Printec's own client library takes any ACK of this session as
+            # the request's: its sender checks only the frame type. CRC and
+            # session are already checked by `_read_frame`.
+            logger.info(
+                "[printec] %s ACK of the %s frame carries seq %s (sent %s), taken",
+                self.label, what, frame.seq, seq,
+            )
             return
         if frame.kind == FRAME_NAK:
             raise _LinkFailure(f"terminal refused the {what} frame (NAK)", "link_refused")
@@ -387,21 +398,23 @@ class _Link:
         await self._write(FRAME_DATA, seq, encode_payload(action, params))
         # From here a cancel can interrupt the operation, even before its ACK.
         on_written()
-        await self._await_ack(seq, "request")
+        await self._await_ack(seq, "request", seq_must_match=False)
 
     async def send_break(self) -> None:
         """ACTION_BREAK inside this session; its ACK is skipped by `collect`."""
         await self._write(FRAME_DATA, self._take_seq(), encode_payload(Action.BREAK, {}))
 
     async def break_on_give_up(self) -> bool:
-        """Best-effort BREAK when we stop waiting for the final answer, so the
-        terminal does not finish an operation nobody is listening to any
-        more. Whether it took effect is unknown; never raises."""
+        """Best-effort BREAK when the session fails after the request was
+        written, so the terminal does not take a card for an operation the
+        register already treats as failed. Whether it took effect is
+        unknown; never raises."""
         try:
             await asyncio.wait_for(self.send_break(), timeout=BREAK_ON_GIVE_UP_S)
-        except (OSError, asyncio.TimeoutError) as exc:
-            logger.warning("[printec] %s BREAK after the timeout not sent (%r)", self.label, exc)
+        except (OSError, RuntimeError, asyncio.TimeoutError) as exc:
+            logger.warning("[printec] %s BREAK after the failure not sent (%r)", self.label, exc)
             return False
+        logger.info("[printec] %s BREAK sent after the failure", self.label)
         return True
 
     async def _ack(self, frame: Frame) -> None:
@@ -554,7 +567,9 @@ async def run_session(
         )
     except _SESSION_ERRORS as exc:
         code, message = _failure(exc)
-        if request_written and isinstance(exc, asyncio.TimeoutError):
+        if request_written:
+            # Whatever went wrong, the terminal may still be waiting for the
+            # card: interrupt the operation before reporting the failure.
             sent = await link.break_on_give_up()
             message = (
                 f"{message}; BREAK {'sent' if sent else 'not sent'} — the "

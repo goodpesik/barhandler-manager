@@ -441,16 +441,24 @@ def test_charge_endpoint_returns_acquirer_result(
     assert body["result"]["rrn"] == "9999999999"
 
 
+@pytest.mark.parametrize("failure, request_sent", [
+    (TerminalUnavailable("offline", code="unreachable"), True),
+    (TerminalUnavailable("offline", code="unreachable", nothing_sent=True), False),
+    (TerminalUnavailable("offline", code="missing_merchant"), False),
+], ids=["may-have-reached-the-card", "transport-never-connected", "refused-before-building"])
 def test_charge_endpoint_surfaces_terminal_unavailable_as_503(
     client_with_terminal: TestClient, auth_headers: dict, fake_terminal,
+    failure, request_sent,
 ) -> None:
     """Adapter raised TerminalUnavailable(code=...) → route returns 503
     with that code in detail.code so the frontend's existing 503
-    handler picks it up (same shape as printer routes)."""
+    handler picks it up (same shape as printer routes), and whether the
+    request may have reached the card, so the till knows to send the
+    cashier to the terminal first."""
     _register_default(client_with_terminal, auth_headers, fake_terminal.id)
     with patch(
         "src.services.terminals.ssi.SSITerminalAdapter.charge",
-        new=AsyncMock(side_effect=TerminalUnavailable("offline", code="unreachable")),
+        new=AsyncMock(side_effect=failure),
     ):
         response = client_with_terminal.post(
             "/terminal/charge",
@@ -459,8 +467,9 @@ def test_charge_endpoint_surfaces_terminal_unavailable_as_503(
         )
     assert response.status_code == 503
     assert response.json()["detail"] == {
-        "code": "unreachable",
+        "code": failure.code,
         "message": "offline",
+        "request_sent": request_sent,
     }
 
 
@@ -603,6 +612,7 @@ def test_refund_endpoint_surfaces_terminal_unavailable_as_503(
         )
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "refund_unsupported"
+    assert response.json()["detail"]["request_sent"] is False
 
 
 def test_refund_without_registered_terminal_returns_no_terminal(
