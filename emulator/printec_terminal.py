@@ -5,7 +5,9 @@ Byte-compatible with ``src/services/terminals/printec.py`` (wire format in
 session on one connection, not one frame each way:
 
 1. the host opens the link (ENQ), the terminal ACKs it;
-2. the host sends the request (DATA), the terminal ACKs it;
+2. the host sends the request (DATA), the terminal ACKs it — numbered as
+   a live PUMB Saturn1000 does it: the ACK of the request carries seq 1,
+   not the host's seq 2 (the link-open ACK echoes the host's seq);
 3. for a card operation the terminal sends IDENTIFIER (its own id of the
    operation, kept by the host for recovery), then waits for the console
    operator, then sends CONFIRM / DECLINE / BREAK; the host ACKs every frame.
@@ -182,6 +184,9 @@ class _Session:
         self.writer = writer
         self.session = 0
         self.seq = 0
+        #: Host data frames ACKed so far; their ACKs carry this count, not
+        #: the host's seq — what the live terminal was seen to send.
+        self.host_data_frames = 0
         self.frames: "asyncio.Queue[Optional[Frame]]" = asyncio.Queue()
 
     async def _pump(self) -> None:
@@ -207,7 +212,11 @@ class _Session:
         await self.writer.drain()
 
     async def _ack(self, frame: Frame) -> None:
-        await self._write(FRAME_ACK, frame.seq, LINK_PAYLOAD)
+        seq = frame.seq
+        if frame.kind == FRAME_DATA:
+            self.host_data_frames = next_seq(self.host_data_frames)
+            seq = self.host_data_frames
+        await self._write(FRAME_ACK, seq, LINK_PAYLOAD)
 
     async def _send(self, code: int, params: dict[str, str]) -> None:
         """A data frame, then the host's ACK of it (best effort)."""

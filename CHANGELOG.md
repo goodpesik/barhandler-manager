@@ -13,6 +13,11 @@ block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
 
+### Fixed
+- Printec: a card payment on a PUMB Printec terminal no longer fails as «terminal unavailable» while the terminal waits for the card. The terminal's confirmation of the payment request is accepted with the numbering the terminal uses.
+- Printec: any failure after the payment request reached the terminal now interrupts the operation on the terminal (BREAK), so the terminal does not take a card for a sale the register treats as failed.
+- A failed charge or refund (HTTP 503) carries `detail.request_sent`: `false` only when nothing could have reached the card.
+
 ## [2.2.3]
 
 ### Fixed

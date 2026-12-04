@@ -136,6 +136,7 @@ def _surface_terminal_error(
     *,
     operation: str = "terminal",
     terminal_id: Optional[str] = None,
+    request_sent: Optional[bool] = None,
 ) -> HTTPException:
     """Map a TerminalUnavailable onto the same `{detail: {code, message}}`
     shape the printer routes use, so the frontend's existing 503
@@ -147,15 +148,19 @@ def _surface_terminal_error(
     `/merchants`, `/ping` and `/refund` and left nothing in the manager's
     own log — the failures had to be reconstructed from the uplink
     service on the server side.
+
+    Card operations add `request_sent`: false only when nothing could have
+    reached the card (`_nothing_was_sent`), so the till tells «check the
+    terminal first» from «the terminal is unavailable» on any code.
     """
     _log.warning(
         "[%s] terminal=%s TerminalUnavailable code=%s msg=%s",
         operation, terminal_id, getattr(exc, "code", None), exc,
     )
-    return HTTPException(
-        status_code=503,
-        detail={"code": getattr(exc, "code", "unavailable"), "message": str(exc)},
-    )
+    detail = {"code": getattr(exc, "code", "unavailable"), "message": str(exc)}
+    if request_sent is not None:
+        detail["request_sent"] = request_sent
+    return HTTPException(status_code=503, detail=detail)
 
 
 # One card operation per terminal at a time.
@@ -323,6 +328,15 @@ def _settle_claim(
     return STATE_DONE
 
 
+def _nothing_was_sent(exc: TerminalUnavailable) -> bool:
+    """True only when the failure provably happened before the card could be
+    touched — the two ways described in `_free_claim_if_nothing_was_sent`."""
+    return (
+        getattr(exc, "code", None) in NOTHING_WAS_SENT_CODES
+        or getattr(exc, "nothing_sent", False) is True
+    )
+
+
 def _free_claim_if_nothing_was_sent(
     request: Request, key: Optional[str], exc: TerminalUnavailable, *, operation: str,
 ) -> None:
@@ -353,8 +367,7 @@ def _free_claim_if_nothing_was_sent(
         return
     code = getattr(exc, "code", None)
     code_says_so = code in NOTHING_WAS_SENT_CODES
-    adapter_says_so = getattr(exc, "nothing_sent", False) is True
-    if not code_says_so and not adapter_says_so:
+    if not _nothing_was_sent(exc):
         _log.warning(
             "[%s] key=...%s stays claimed: the terminal failed with %s and "
             "nothing says the request never left, so the money may have "
@@ -747,7 +760,10 @@ async def charge(
         except TerminalUnavailable as exc:
             operation.failed(str(exc) or getattr(exc, "code", None))
             _free_claim_if_nothing_was_sent(request, key, exc, operation="charge")
-            raise _surface_terminal_error(exc, operation="charge", terminal_id=used_id)
+            raise _surface_terminal_error(
+                exc, operation="charge", terminal_id=used_id,
+                request_sent=not _nothing_was_sent(exc),
+            )
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 — surface root cause instead of bare 500
@@ -826,7 +842,10 @@ async def refund(
         except TerminalUnavailable as exc:
             operation.failed(str(exc) or getattr(exc, "code", None))
             _free_claim_if_nothing_was_sent(request, key, exc, operation="refund")
-            raise _surface_terminal_error(exc, operation="refund", terminal_id=used_id)
+            raise _surface_terminal_error(
+                exc, operation="refund", terminal_id=used_id,
+                request_sent=not _nothing_was_sent(exc),
+            )
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 — surface root cause instead of bare 500
