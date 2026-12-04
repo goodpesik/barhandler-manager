@@ -658,6 +658,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       toast_address_not_found: "Термінал із цим серійним номером не знайдено в мережі цього компʼютера. Перевірте, чи увімкнено термінал і чи підключено його до тієї самої мережі.",
       toast_address_no_serial: "Термінал додано за IP-адресою без серійного номера, тому його не можна знайти за серійним номером. Додайте термінал через сканування.",
       toast_address_failed: "Не вдалося оновити адресу термінала: {err}",
+      toast_address_busy: "Термінал зараз виконує операцію з карткою. Оновіть адресу після її завершення.",
       confirm_remove_printer: "Видалити цей принтер із зареєстрованих?",
       confirm_remove_terminal: "Видалити цей термінал із зареєстрованих?",
       toast_printer_removed: "Принтер видалено",
@@ -836,6 +837,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       toast_address_not_found: "No terminal with this serial number was found on this computer's network. Check that the terminal is on and connected to the same network.",
       toast_address_no_serial: "The terminal was added by IP address without a serial number, so it cannot be found by serial number. Add the terminal from a scan.",
       toast_address_failed: "Could not refresh the terminal address: {err}",
+      toast_address_busy: "The terminal is running a card operation. Refresh its address once it has finished.",
       confirm_remove_printer: "Remove this printer from the registered ones?",
       confirm_remove_terminal: "Remove this terminal from the registered ones?",
       toast_printer_removed: "Printer removed",
@@ -1081,6 +1083,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
         showToast(t("toast_address_no_serial"), "err", 8000);
       } else if (outcome === "not_found") {
         showToast(t("toast_address_not_found"), "err", 8000);
+      } else if (outcome === "busy") {
+        showToast(t("toast_address_busy"), "err", 8000);
       } else {
         showToast(t("toast_address_failed", { err: outcome }), "err");
       }

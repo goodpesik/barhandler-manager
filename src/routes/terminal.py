@@ -13,7 +13,9 @@ old `/charge` stub functional during migration.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -41,8 +43,11 @@ from src.services.charge_claim import (
 from src.services.terminal_relocation import (
     OUTCOME_FAILED,
     OUTCOME_MOVED,
+    OUTCOME_TERMINAL_BUSY,
+    SWEEP_GRACE_S,
     Relocation,
     TerminalRelocator,
+    payment_sweep_budget,
 )
 from src.services.terminals.base import NOTHING_WAS_SENT_CODES, TerminalUnavailable
 
@@ -123,21 +128,59 @@ def _relocator(request: Request) -> TerminalRelocator:
     return relocator
 
 
-async def _relocate(request: Request, terminal_id: str, *, asked: bool) -> Relocation:
+def _runs_card_operation(request: Request, terminal_id: str) -> bool:
+    """True while a charge, refund or day close holds this terminal's slot."""
+    try:
+        terminal_id = _registry(request).get_registration(terminal_id).descriptor.id
+    except Exception:  # noqa: BLE001 — an unknown id holds no slot under another name
+        pass
+    return terminal_id in _busy_terminals
+
+
+async def _relocate(
+    request: Request, terminal_id: str, *, asked: bool,
+    budget_s: Optional[float] = None, in_payment: bool = False,
+) -> Relocation:
     """Look the terminal up by its serial number (PET-1759). Never raises
     into the operation that asked: a lookup that breaks leaves the stored
     address as it was, and the operation's own failure is what the caller
-    is answered with."""
-    try:
-        return await _relocator(request).relocate(
-            _registry(request), terminal_id, asked=asked,
+    is answered with.
+
+    Outside the payment itself, a terminal running a card operation is not
+    swept: the sweep would probe it mid-payment. `budget_s` bounds the whole
+    lookup, the wait for another lookup of the same terminal included."""
+    if not in_payment and _runs_card_operation(request, terminal_id):
+        _log.info(
+            "terminal %s: not looked up by serial number while it runs a "
+            "card operation", terminal_id,
         )
+        return Relocation(OUTCOME_TERMINAL_BUSY, terminal_id)
+    try:
+        lookup = _relocator(request).relocate(
+            _registry(request), terminal_id, asked=asked, budget_s=budget_s,
+        )
+        if budget_s is None:
+            return await lookup
+        return await asyncio.wait_for(lookup, timeout=budget_s + SWEEP_GRACE_S)
     except Exception as exc:  # noqa: BLE001
         _log.warning(
             "terminal %s: the lookup by serial number broke, the stored "
             "address stays: %s", terminal_id, exc,
         )
         return Relocation(OUTCOME_FAILED, terminal_id)
+
+
+#: Lookups started after a payment had no time left for one; held so the
+#: event loop does not drop them before they finish.
+_background_lookups: set = set()
+
+
+def _look_up_in_background(request: Request, terminal_id: str) -> None:
+    task = asyncio.get_running_loop().create_task(
+        _relocate(request, terminal_id, asked=False),
+    )
+    _background_lookups.add(task)
+    task.add_done_callback(_background_lookups.discard)
 
 
 async def _with_one_relocation(request: Request, terminal_id: str, adapter, call):
@@ -148,13 +191,36 @@ async def _with_one_relocation(request: Request, terminal_id: str, adapter, call
     nothing was written (`nothing_sent`), the same fact the idempotency key
     is freed on: a request that may have reached the card is never sent a
     second time, whatever the address does.
+
+    The till is waiting on the payment, so the failed attempt plus the
+    lookup end within `PAYMENT_LOOKUP_DEADLINE_S`. When the failed attempt
+    left too little of that, no lookup runs inside the payment: the caller
+    is told to refresh the address, and the lookup runs after the answer.
     """
+    started = time.monotonic()
     try:
         return await call(adapter)
     except TerminalUnavailable as exc:
         if exc.nothing_sent is not True:
             raise
-        relocation = await _relocate(request, terminal_id, asked=False)
+        budget = payment_sweep_budget(time.monotonic() - started)
+        if budget is None:
+            _log.warning(
+                "terminal %s: not answering at its address and no time left "
+                "in this payment to look it up; looked up after the answer",
+                terminal_id,
+            )
+            _look_up_in_background(request, terminal_id)
+            raise TerminalUnavailable(
+                f"{exc}; the terminal is not answering at its address and is "
+                "being looked up by its serial number: refresh its address in "
+                "the manager dashboard or try again in a minute",
+                code=exc.code,
+                nothing_sent=True,
+            ) from exc
+        relocation = await _relocate(
+            request, terminal_id, asked=False, budget_s=budget, in_payment=True,
+        )
         if relocation.outcome != OUTCOME_MOVED:
             raise
     _log.info(
@@ -738,7 +804,10 @@ async def refresh_address(terminal_id: str, request: Request) -> dict:
 
     `outcome`: `moved` (the address changed), `unchanged` (it answers where
     it was), `not_found`, `no_serial` (added by address; the lookup needs a
-    serial number), `not_network` (USB / COM terminal), `failed`.
+    serial number), `not_network` (USB / COM terminal), `busy` (it runs a
+    card operation right now; not swept mid-payment), `failed`. An answer
+    with the serial number from a public, carrier-grade NAT or foreign
+    address, or with another model, is not trusted: `not_found`.
     """
     registry = _registry(request)
     try:

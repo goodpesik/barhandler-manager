@@ -1532,3 +1532,63 @@ def test_the_device_list_names_a_serialless_copy_of_a_registered_terminal(
         fake_terminal.id: None,
         copy["descriptor"]["id"]: fake_terminal.id,
     }
+
+
+def test_a_terminal_running_a_card_operation_is_not_swept_for(
+    client_with_terminal: TestClient, auth_headers: dict, fake_terminal,
+    no_lan_sweep_for_moved_terminals,
+) -> None:
+    """The sweep probes every host on the terminal's port, the terminal
+    itself included: never while it is in the middle of a payment."""
+    from src.routes import terminal as terminal_routes
+
+    _register_default(client_with_terminal, auth_headers, fake_terminal.id)
+    terminal_routes._busy_terminals.add(fake_terminal.id)
+    try:
+        refreshed = client_with_terminal.post(
+            f"/terminal/{fake_terminal.id}/refresh-address", headers=auth_headers,
+        )
+    finally:
+        terminal_routes._busy_terminals.discard(fake_terminal.id)
+
+    assert refreshed.json()["outcome"] == "busy"
+    no_lan_sweep_for_moved_terminals.assert_not_called()
+
+
+@pytest.mark.parametrize("budget", [5.0, None], ids=["time-left", "no-time-left"])
+def test_a_lookup_inside_a_payment_is_held_to_the_time_left(
+    config: dict, fake_terminal: TerminalDescriptor, auth_headers: dict,
+    no_lan_sweep_for_moved_terminals, budget,
+) -> None:
+    """The till is waiting: the sweep gets only what is left of the payment's
+    deadline, and with nothing left the cashier is told to refresh the
+    address at once while the lookup runs after the answer."""
+    budgets: list[float] = []
+
+    def sweep(port, adapter_cls, budget_s):
+        budgets.append(budget_s)
+        return []
+
+    no_lan_sweep_for_moved_terminals.side_effect = sweep
+
+    async def never_connects(self, request):
+        raise TerminalUnavailable("cannot connect", code="unreachable", nothing_sent=True)
+
+    client = _charging_client(config, fake_terminal, auth_headers)
+    try:
+        with patch(
+            "src.services.terminals.ssi.SSITerminalAdapter.charge", new=never_connects,
+        ), patch("src.routes.terminal.payment_sweep_budget", return_value=budget):
+            response = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 24500, "transaction_uid": "pet-card:late"},
+            )
+            # The background lookup runs on the app's loop after the answer.
+            client.portal.call(asyncio.sleep, 0.2)
+    finally:
+        client.__exit__(None, None, None)
+
+    assert response.status_code == 503
+    assert budgets == [5.0 if budget is not None else 15.0]
+    told_to_refresh = "refresh its address" in response.json()["detail"]["message"]
+    assert told_to_refresh is (budget is None)
