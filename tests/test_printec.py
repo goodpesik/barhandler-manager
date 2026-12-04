@@ -335,6 +335,31 @@ def test_an_unexpected_driver_error_after_the_request_breaks_the_operation(monke
     assert (wire.Action.BREAK, {}) in terminal.requests
 
 
+def test_a_failing_break_does_not_replace_the_original_failure(monkeypatch):
+    real_encode = printec.encode_payload
+
+    def encode_with_broken_break(action, params):
+        if action == wire.Action.BREAK:
+            raise LookupError("break encoder bug")
+        return real_encode(action, params)
+
+    monkeypatch.setattr(printec, "encode_payload", encode_with_broken_break)
+    terminal = FakeTerminal(APPROVED, request_ack_session_offset=1, linger=True)
+    caught = _charge_expecting_failure(terminal)
+    assert caught.code == "protocol_error"
+    assert "BREAK not sent" in str(caught)
+
+
+def test_a_break_cancelled_on_its_own_still_propagates_the_cancellation(monkeypatch):
+    async def cancelled_break(self):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(printec._Link, "send_break", cancelled_break)
+    link = printec._Link(None, None, 1, "test", ("127.0.0.1", 1))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(link.break_on_give_up())
+
+
 def test_an_ack_of_another_session_is_not_taken_as_the_request_ack():
     terminal = FakeTerminal(APPROVED, request_ack_session_offset=1, linger=True)
     caught = _charge_expecting_failure(terminal)

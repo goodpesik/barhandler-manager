@@ -408,10 +408,11 @@ class _Link:
         """Best-effort BREAK when the session fails after the request was
         written, so the terminal does not take a card for an operation the
         register already treats as failed. Whether it took effect is
-        unknown; never raises."""
+        unknown. Never raises an ordinary error, so the original failure
+        reaches the caller; a cancellation still propagates."""
         try:
             await asyncio.wait_for(self.send_break(), timeout=BREAK_ON_GIVE_UP_S)
-        except (OSError, RuntimeError, asyncio.TimeoutError) as exc:
+        except Exception as exc:  # noqa: BLE001 - must not replace the original failure
             logger.warning("[printec] %s BREAK after the failure not sent (%r)", self.label, exc)
             return False
         logger.info("[printec] %s BREAK sent after the failure", self.label)
