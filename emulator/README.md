@@ -45,6 +45,17 @@ up. Options: `--host`/`--port` (RAW sink, default `0.0.0.0:9100`),
 `--paper {58,80}` (fallback width when a job has no raster),
 `--manager-port`, `--register`.
 
+**Address change (DHCP):** at the idle menu choose **📡 Змінити адресу (новий
+DHCP)** and type `host` or `host:port` — the listener moves there with the same
+serial number (`--serial`, default `EMU-0001`), the way a terminal on a mobile
+hotspot comes back with a new address. Two emulators started with the same
+`--serial` on two addresses are the same terminal too. The manager looks a
+terminal with a known serial number up by it when the stored address stops
+answering, and **Оновити адресу** in its dashboard does the same on demand.
+The lookup sweeps this machine's /24 and `127.0.0.1` on the registered port,
+so on one machine register the emulator at `127.0.0.1`, then move it to the
+machine's own LAN address with the same port.
+
 ## Point the manager at it
 
 The manager finds network printers by scanning its **LAN /24** (loopback

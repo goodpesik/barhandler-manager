@@ -118,6 +118,10 @@ class MerchantBinding(BaseModel):
     merchant_name: Optional[str] = None  # the bank-side name (from SSI)
 
 
+#: How many addresses a terminal has left are remembered with it.
+PREVIOUS_HOSTS_KEPT = 8
+
+
 class TerminalRegistration(BaseModel):
     """Operator-saved binding: descriptor + per-merchant defaults."""
 
@@ -136,6 +140,11 @@ class TerminalRegistration(BaseModel):
     # recomputed later. An older manager ignores the field (the model
     # does not forbid extra keys) but drops it when it rewrites the
     # file; nothing can be done about that from here.
+    previous_hosts: list[str] = Field(default_factory=list)
+    # ^ Addresses this terminal was found to have left, newest last
+    # (PET-1759). A registration added by hand at one of them, without a
+    # serial number, is the same device registered twice, and the device
+    # list says so. Bounded by `PREVIOUS_HOSTS_KEPT`.
     merchants: list[MerchantBinding] = Field(default_factory=list)
     # ^ Snapshot of what's on the terminal at registration time, with
     # operator-set nicknames preserved across reboots. The route layer

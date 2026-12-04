@@ -275,6 +275,10 @@ def main() -> None:
     parser.add_argument("--answer", choices=list(AUTO_ANSWERS), default=None,
                         help="answer every operation this way, no console menu "
                              "(with --kind the emulator starts waiting at once)")
+    parser.add_argument("--serial", default="EMU-0001",
+                        help="serial number the terminal reports; two emulators "
+                             "with the same serial are one terminal at two "
+                             "addresses")
     parser.add_argument("--profile", default=None,
                         help="Printec only: the bank profile put into the printed "
                              "register command; the manager then reports it as "
@@ -320,6 +324,7 @@ def main() -> None:
                     merchant_name=args.merchant_name,
                     terminal_id=args.terminal_id,
                     merchant_count=merchant_count,
+                    serial=args.serial,
                     on_traffic=on_traffic,
                 )
                 port = args.port or selected.port
@@ -345,6 +350,7 @@ def main() -> None:
                               f"({MERCHANT_COUNT_LABELS[merchant_count]})",
                         value="merchants",
                     ),
+                    Choice(title="📡  Змінити адресу (новий DHCP)", value="move"),
                     Choice(title="⏻   Вихід", value="quit"),
                 ],
                 style=MENU_STYLE, qmark="›", instruction="(↑/↓, Enter)",
@@ -356,6 +362,21 @@ def main() -> None:
                 picked = _select_bank(current=running_bank)
                 if picked is not None:
                     selected = picked
+            elif action == "move":
+                answer = questionary.text(
+                    "Нова адреса (host або host:port):",
+                    default=f"{server.host}:{server.port}",
+                ).ask()
+                if answer:
+                    new_host, _, new_port = answer.strip().partition(":")
+                    port = server.move(
+                        new_host or server.host,
+                        int(new_port) if new_port else None,
+                    )
+                    console.print(
+                        f"[green]Термінал відповідає на {server.host}:{port}; "
+                        f"серійний номер {args.serial} без змін.[/]",
+                    )
             elif action == "merchants":
                 picked_count = _select_merchant_count(current=merchant_count)
                 if picked_count is not None:
