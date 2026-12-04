@@ -1589,6 +1589,101 @@ def test_a_lookup_inside_a_payment_is_held_to_the_time_left(
         client.__exit__(None, None, None)
 
     assert response.status_code == 503
-    assert budgets == [5.0 if budget is not None else 15.0]
+    # Inside the payment the sweep gets the time left minus its grace, so the
+    # whole lookup ends inside the deadline.
+    assert budgets == [3.0 if budget is not None else 15.0]
     told_to_refresh = "refresh its address" in response.json()["detail"]["message"]
     assert told_to_refresh is (budget is None)
+
+
+def test_a_new_payment_is_refused_while_the_lookup_after_the_answer_runs(
+    config: dict, fake_terminal: TerminalDescriptor, auth_headers: dict,
+    no_lan_sweep_for_moved_terminals,
+) -> None:
+    """The lookup that runs after a payment's answer holds the terminal's
+    card slot: a new payment on that terminal is refused as busy instead of
+    being probed by the sweep mid-payment, and the slot is free again once
+    the lookup ends."""
+    import threading
+
+    from src.routes import terminal as terminal_routes
+
+    sweeping = threading.Event()
+    let_go = threading.Event()
+
+    def sweep(port, adapter_cls, budget_s):
+        sweeping.set()
+        let_go.wait(5)
+        return []
+
+    no_lan_sweep_for_moved_terminals.side_effect = sweep
+    charges: list[str] = []
+
+    async def never_connects(self, request):
+        charges.append(request.transaction_uid)
+        raise TerminalUnavailable("cannot connect", code="unreachable", nothing_sent=True)
+
+    client = _charging_client(config, fake_terminal, auth_headers)
+    try:
+        with patch(
+            "src.services.terminals.ssi.SSITerminalAdapter.charge", new=never_connects,
+        ), patch("src.routes.terminal.payment_sweep_budget", return_value=None):
+            first = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 24500, "transaction_uid": "pet-card:one"},
+            )
+            assert sweeping.wait(5)
+            second = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 9900, "transaction_uid": "pet-card:two"},
+            )
+            let_go.set()
+            client.portal.call(asyncio.sleep, 0.2)
+            held_after = fake_terminal.id in terminal_routes._busy_terminals
+    finally:
+        let_go.set()
+        client.__exit__(None, None, None)
+
+    assert first.status_code == 503
+    assert second.status_code == 409
+    assert second.json()["detail"]["code"] == "terminal_busy"
+    assert charges == ["pet-card:one"]
+    assert held_after is False
+
+
+def test_a_lookup_inside_a_payment_ends_by_the_deadline_grace_included(
+    config: dict, fake_terminal: TerminalDescriptor, auth_headers: dict,
+    no_lan_sweep_for_moved_terminals,
+) -> None:
+    """The time left in the payment is a hard bound on the whole lookup, the
+    wait behind another lookup of the same terminal included: the sweep's
+    grace is taken out of it, not added on top."""
+    import time as real_time
+
+    async def stuck_behind_another_lookup(self, registry, terminal_id, **kwargs):
+        await asyncio.sleep(5)
+
+    async def never_connects(self, request):
+        raise TerminalUnavailable("cannot connect", code="unreachable", nothing_sent=True)
+
+    client = _charging_client(config, fake_terminal, auth_headers)
+    try:
+        with patch(
+            "src.services.terminals.ssi.SSITerminalAdapter.charge", new=never_connects,
+        ), patch("src.routes.terminal.payment_sweep_budget", return_value=0.6), \
+             patch("src.routes.terminal.SWEEP_GRACE_S", 0.4), \
+             patch(
+                 "src.services.terminal_relocation.TerminalRelocator.relocate",
+                 new=stuck_behind_another_lookup,
+             ):
+            started = real_time.monotonic()
+            response = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 24500, "transaction_uid": "pet-card:bound"},
+            )
+            waited = real_time.monotonic() - started
+    finally:
+        client.__exit__(None, None, None)
+
+    assert response.status_code == 503
+    assert waited < 0.9
