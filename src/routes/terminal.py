@@ -38,6 +38,12 @@ from src.services.charge_claim import (
     says_what_happened,
     usable_key,
 )
+from src.services.terminal_relocation import (
+    OUTCOME_FAILED,
+    OUTCOME_MOVED,
+    Relocation,
+    TerminalRelocator,
+)
 from src.services.terminals.base import NOTHING_WAS_SENT_CODES, TerminalUnavailable
 
 # Same channel the charge route already logs on, so the line shape the
@@ -105,6 +111,58 @@ def _registry(request: Request) -> TerminalRegistry:
         registry.load()
         request.app.state.terminal_registry = registry
     return registry
+
+
+def _relocator(request: Request) -> TerminalRelocator:
+    """The station's lookup of moved terminals, built on demand like the
+    registry, so the interval between automatic sweeps holds across calls."""
+    relocator = getattr(request.app.state, "terminal_relocator", None)
+    if relocator is None:
+        relocator = TerminalRelocator()
+        request.app.state.terminal_relocator = relocator
+    return relocator
+
+
+async def _relocate(request: Request, terminal_id: str, *, asked: bool) -> Relocation:
+    """Look the terminal up by its serial number (PET-1759). Never raises
+    into the operation that asked: a lookup that breaks leaves the stored
+    address as it was, and the operation's own failure is what the caller
+    is answered with."""
+    try:
+        return await _relocator(request).relocate(
+            _registry(request), terminal_id, asked=asked,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _log.warning(
+            "terminal %s: the lookup by serial number broke, the stored "
+            "address stays: %s", terminal_id, exc,
+        )
+        return Relocation(OUTCOME_FAILED, terminal_id)
+
+
+async def _with_one_relocation(request: Request, terminal_id: str, adapter, call):
+    """Run `call(adapter)`; when it failed before a byte of the request left
+    and the terminal answers at a new address, run it once more there.
+
+    PET-1759. The second attempt is made only on the transport's word that
+    nothing was written (`nothing_sent`), the same fact the idempotency key
+    is freed on: a request that may have reached the card is never sent a
+    second time, whatever the address does.
+    """
+    try:
+        return await call(adapter)
+    except TerminalUnavailable as exc:
+        if exc.nothing_sent is not True:
+            raise
+        relocation = await _relocate(request, terminal_id, asked=False)
+        if relocation.outcome != OUTCOME_MOVED:
+            raise
+    _log.info(
+        "terminal %s: the request goes once more, to %s",
+        terminal_id, relocation.address,
+    )
+    moved_adapter, _ = _resolve(request, terminal_id)
+    return await call(moved_adapter)
 
 
 def _resolve(request: Request, terminal_id: Optional[str]):
@@ -549,8 +607,15 @@ async def discover(request: Request) -> dict:
 
 @router.get("")
 async def list_registered(request: Request) -> dict:
+    """Registered terminals. `duplicate_of` names the registration with a
+    serial number that a serial-less one duplicates (PET-1759), else null."""
+    registry = _registry(request)
+    duplicates = registry.serialless_duplicates()
     return {
-        "terminals": [r.model_dump() for r in _registry(request).all_registrations()],
+        "terminals": [
+            {**r.model_dump(), "duplicate_of": duplicates.get(r.descriptor.id)}
+            for r in registry.all_registrations()
+        ],
     }
 
 
@@ -641,12 +706,63 @@ async def unregister(terminal_id: str, request: Request) -> dict:
 
 @router.post("/{terminal_id}/ping")
 async def ping(terminal_id: str, request: Request) -> dict:
+    """Liveness check. A terminal that does not answer at its stored address
+    is looked up by its serial number and checked again at the address it
+    is found at (PET-1759); `address_updated` then names both addresses."""
     adapter, _ = _resolve(request, terminal_id)
     try:
         ok = await adapter.ping()
+        if ok:
+            return {"ok": ok, "terminal_id": terminal_id}
+        relocation = await _relocate(request, terminal_id, asked=False)
+        if relocation.outcome != OUTCOME_MOVED:
+            return {"ok": ok, "terminal_id": terminal_id}
+        moved_adapter, _ = _resolve(request, terminal_id)
+        ok = await moved_adapter.ping()
     except TerminalUnavailable as exc:
         raise _surface_terminal_error(exc, operation="ping", terminal_id=terminal_id)
-    return {"ok": ok, "terminal_id": terminal_id}
+    return {
+        "ok": ok,
+        "terminal_id": terminal_id,
+        "address_updated": {
+            "from": relocation.previous_address, "to": relocation.address,
+        },
+    }
+
+
+@router.post("/{terminal_id}/refresh-address")
+async def refresh_address(terminal_id: str, request: Request) -> dict:
+    """«Оновити адресу» (PET-1759): look the terminal up by its serial number
+    in the local subnets now and move its registration to where it answers,
+    without deleting it.
+
+    `outcome`: `moved` (the address changed), `unchanged` (it answers where
+    it was), `not_found`, `no_serial` (added by address; the lookup needs a
+    serial number), `not_network` (USB / COM terminal), `failed`.
+    """
+    registry = _registry(request)
+    try:
+        registry.get_registration(terminal_id)
+    except UnknownTerminal as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "unknown_terminal", "message": str(exc)},
+        )
+    relocation = await _relocate(request, terminal_id, asked=True)
+    try:
+        reg = registry.get_registration(terminal_id)
+    except UnknownTerminal as exc:  # removed while the sweep ran
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "unknown_terminal", "message": str(exc)},
+        )
+    return {
+        "terminal_id": terminal_id,
+        "outcome": relocation.outcome,
+        "previous_address": relocation.previous_address,
+        "address": relocation.address,
+        "terminal": reg.model_dump(),
+    }
 
 
 @router.get("/{terminal_id}/info")
@@ -743,7 +859,9 @@ async def charge(
     operation = _Operation(used_id, work_journal.ACTION_SALE, payload.amount_kopecks)
     try:
         try:
-            result = await adapter.charge(payload)
+            result = await _with_one_relocation(
+                request, used_id, adapter, lambda a: a.charge(payload),
+            )
         except TerminalUnavailable as exc:
             operation.failed(str(exc) or getattr(exc, "code", None))
             _free_claim_if_nothing_was_sent(request, key, exc, operation="charge")
@@ -822,7 +940,9 @@ async def refund(
     operation = _Operation(used_id, work_journal.ACTION_REFUND, payload.amount_kopecks)
     try:
         try:
-            result = await adapter.refund(payload)
+            result = await _with_one_relocation(
+                request, used_id, adapter, lambda a: a.refund(payload),
+            )
         except TerminalUnavailable as exc:
             operation.failed(str(exc) or getattr(exc, "code", None))
             _free_claim_if_nothing_was_sent(request, key, exc, operation="refund")

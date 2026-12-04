@@ -1474,3 +1474,61 @@ def test_a_device_change_the_disk_refuses_answers_what_to_do(
 
     assert response.status_code == 500
     assert response.json()["detail"]["code"] == "device_list_not_saved"
+
+
+# ---------- a terminal found at a new address (PET-1759) ----------
+
+
+def test_a_failure_that_may_have_reached_the_card_is_never_sent_again_elsewhere(
+    config: dict, fake_terminal: TerminalDescriptor, auth_headers: dict,
+    no_lan_sweep_for_moved_terminals,
+) -> None:
+    """Only a request that provably never left is retried at a new address.
+    A socket that died mid-Purchase must not lead to a lookup, let alone a
+    second Purchase, even when the terminal would be found elsewhere."""
+    moved = fake_terminal.model_copy(update={
+        "network": TerminalNetworkAddress(host="10.0.0.99", port=3000),
+    })
+    no_lan_sweep_for_moved_terminals.return_value = [moved]
+    calls: list[str] = []
+
+    async def dies_mid_purchase(self, request):
+        calls.append(self.descriptor.network.host)
+        raise TerminalUnavailable("transport error", code="unreachable")
+
+    client = _charging_client(config, fake_terminal, auth_headers)
+    try:
+        with patch(
+            "src.services.terminals.ssi.SSITerminalAdapter.charge",
+            new=dies_mid_purchase,
+        ):
+            response = client.post(
+                "/terminal/charge", headers=auth_headers,
+                json={"amount_kopecks": 24500, "transaction_uid": "pet-card:mid"},
+            )
+    finally:
+        client.__exit__(None, None, None)
+
+    assert response.status_code == 503
+    assert calls == ["10.0.0.42"]
+    no_lan_sweep_for_moved_terminals.assert_not_called()
+
+
+def test_the_device_list_names_a_serialless_copy_of_a_registered_terminal(
+    client_with_terminal: TestClient, auth_headers: dict, fake_terminal,
+) -> None:
+    _register_default(client_with_terminal, auth_headers, fake_terminal.id)
+    copy = client_with_terminal.post(
+        "/terminal/register-manual", headers=auth_headers,
+        json={"host": "10.0.0.42", "port": 2000, "kind": "privat_pos"},
+    ).json()["terminal"]
+
+    listed = {
+        t["descriptor"]["id"]: t["duplicate_of"]
+        for t in client_with_terminal.get("/terminal", headers=auth_headers).json()["terminals"]
+    }
+
+    assert listed == {
+        fake_terminal.id: None,
+        copy["descriptor"]["id"]: fake_terminal.id,
+    }

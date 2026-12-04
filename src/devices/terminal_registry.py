@@ -21,6 +21,7 @@ from src.devices.station_text import (
     store_registry,
 )
 from src.models.terminal import (
+    PREVIOUS_HOSTS_KEPT,
     MerchantBinding,
     TerminalDescriptor,
     TerminalKind,
@@ -291,6 +292,42 @@ def _absorb_losing_registration(
     return carried, dropped
 
 
+def serialless_duplicates(
+    registrations: list[TerminalRegistration],
+    serials_seen_at: Dict[str, str],
+) -> Dict[str, str]:
+    """Registrations without a serial number that are a device already
+    registered with one: id of the serial-less copy -> id of the other.
+
+    PET-1759. A terminal added by hand by its address has no serial, so its
+    id is the address, and it goes stale with every DHCP move while the
+    registration found by the scan follows the device. The two are the same
+    device when the serial-less one is at the address the other one has
+    now, at an address the other one has had, or at an address where its
+    serial number was seen by a scan.
+    """
+    serial_owner: Dict[str, str] = {}
+    host_owner: Dict[str, str] = {}
+    for reg in registrations:
+        d = reg.descriptor
+        if d.serial and d.network is not None:
+            serial_owner.setdefault(d.serial, d.id)
+            for host in [*reg.previous_hosts, d.network.host]:
+                host_owner[host] = d.id
+    duplicates: Dict[str, str] = {}
+    for reg in registrations:
+        d = reg.descriptor
+        serialless_on_network = not d.serial and d.network is not None
+        if serialless_on_network:
+            host = d.network.host
+            twin = host_owner.get(host) or serial_owner.get(
+                serials_seen_at.get(host, ""),
+            )
+            if twin is not None and twin != d.id:
+                duplicates[d.id] = twin
+    return duplicates
+
+
 class TerminalRegistry:
     """In-memory map of registered terminals, backed by a JSON file.
 
@@ -327,6 +364,10 @@ class TerminalRegistry:
         # so every save puts them back, as the printer registry does: an
         # unrelated change must not delete a terminal we could not read.
         self._unreadable: list = []
+        # Address -> serial number a scan read there (PET-1759), so a
+        # serial-less registration at that address is recognised as a
+        # device registered a second time.
+        self._serials_seen_at: Dict[str, str] = {}
 
     # ---------- persistence ----------
 
@@ -781,6 +822,19 @@ class TerminalRegistry:
     def remember_descriptors(self, descriptors: list[TerminalDescriptor]) -> None:
         self._last_discovery = {d.id: d for d in descriptors}
         self._descriptor_source = {d.id: _SOURCE_DISCOVERY for d in descriptors}
+        self.note_serials_seen(descriptors)
+
+    def note_serials_seen(self, descriptors: list[TerminalDescriptor]) -> None:
+        """Remember which serial number answered at which address."""
+        for d in descriptors:
+            if d.serial and d.network is not None:
+                self._serials_seen_at[d.network.host] = d.serial
+
+    def serialless_duplicates(self) -> Dict[str, str]:
+        """See `serialless_duplicates`."""
+        return serialless_duplicates(
+            self.all_registrations(), self._serials_seen_at,
+        )
 
     # ---------- lookups ----------
 
@@ -1137,6 +1191,37 @@ class TerminalRegistry:
             )
         return merged
 
+    def move_to_address(
+        self, terminal_id: str, found: TerminalDescriptor,
+    ) -> TerminalRegistration:
+        """Point a registration at the address its terminal answers on now.
+
+        PET-1759. `found` is what a sweep read from the same serial number
+        on the same port, so the id does not change: only the address, the
+        label that names it, and the list of addresses the terminal has
+        left. The kind, nickname and merchants stay as the operator left
+        them. Written to disk before it is used, like every other change.
+        """
+        resolved = self._resolve(terminal_id)
+        if resolved is None:
+            raise UnknownTerminal(terminal_id)
+        reg = self._registrations[resolved]
+        old_host = reg.descriptor.network.host if reg.descriptor.network else None
+        previous = [h for h in reg.previous_hosts if h != found.network.host]
+        if old_host is not None and old_host != found.network.host:
+            previous = [h for h in previous if h != old_host] + [old_host]
+        descriptor = reg.descriptor.model_copy(update={
+            "network": found.network,
+            "label": found.label or reg.descriptor.label,
+        })
+        moved = reg.model_copy(update={
+            "descriptor": descriptor,
+            "previous_hosts": previous[-PREVIOUS_HOSTS_KEPT:],
+        })
+        self._commit({**self._registrations, resolved: moved}, self._legacy_ids)
+        self.note_serials_seen([found])
+        return moved
+
     def unregister(self, terminal_id: str) -> None:
         resolved = self._resolve(terminal_id)
         if resolved is None:
@@ -1156,10 +1241,14 @@ class TerminalRegistry:
         any held-socket invalidation when terminals reboot / DHCP-shift.
         """
         registration = self.get_registration(terminal_id)
+        return self.adapter_class(terminal_id)(registration)
+
+    def adapter_class(self, terminal_id: str) -> Type[TerminalAdapter]:
+        """The adapter class a registered terminal is driven by."""
+        registration = self.get_registration(terminal_id)
         kind_enum = (
             registration.kind
             if isinstance(registration.kind, TerminalKind)
             else TerminalKind(registration.kind)
         )
-        adapter_cls = _ADAPTER_FOR_KIND.get(kind_enum, SSITerminalAdapter)
-        return adapter_cls(registration)
+        return _ADAPTER_FOR_KIND.get(kind_enum, SSITerminalAdapter)

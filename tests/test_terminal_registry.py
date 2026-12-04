@@ -1107,3 +1107,86 @@ def test_a_manual_entry_keeps_what_only_a_probe_could_read(
     assert reg.descriptor.model == "P400"
     assert reg.descriptor.network is not None
     assert reg.descriptor.network.use_http is True
+
+
+# ---------- a terminal found at a new address (PET-1759) ----------
+
+
+def _registered_with_serial(registry: TerminalRegistry, host: str) -> str:
+    serial = "VG20014861"
+    descriptor = _descriptor(host=host).model_copy(update={
+        "id": make_network_terminal_id(host, 3000, serial), "serial": serial,
+    })
+    registry.remember_descriptors([descriptor])
+    registry.register(TerminalRegistrationRequest(
+        id=descriptor.id, nickname="Каса 1", default_merchant_id="M1",
+        merchants=[MerchantBinding(merchant_id="M1", nickname="Бар")],
+    ))
+    return descriptor.id
+
+
+def test_a_moved_terminal_keeps_its_id_and_operator_work_and_remembers_the_old_address(
+    tmp_path: Path,
+) -> None:
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    terminal_id = _registered_with_serial(registry, "10.198.140.214")
+    found = _descriptor(host="10.144.171.214").model_copy(update={
+        "id": terminal_id, "serial": "VG20014861",
+    })
+
+    registry.move_to_address(terminal_id, found)
+
+    reloaded = TerminalRegistry(path=tmp_path / "terminals.json")
+    reloaded.load()
+    reg = reloaded.get_registration(terminal_id)
+    assert reg.descriptor.id == terminal_id
+    assert reg.descriptor.network.host == "10.144.171.214"
+    assert reg.previous_hosts == ["10.198.140.214"]
+    assert (reg.nickname, reg.default_merchant_id) == ("Каса 1", "M1")
+    assert reg.merchants[0].nickname == "Бар"
+    assert reg.kind == TerminalKind.mono_pos
+
+
+def test_a_serialless_registration_of_a_device_registered_with_its_serial_is_named(
+    tmp_path: Path,
+) -> None:
+    """Three ways the same device shows: at the address the serial
+    registration has now, at one it has left (kept across a restart), at
+    one where a scan read its serial. A serial-less registration anywhere
+    else is its own device, and a terminal registered with a serial of its
+    own is never a copy, even at an address it shares with another one."""
+    first_run = TerminalRegistry(path=tmp_path / "terminals.json")
+    terminal_id = _registered_with_serial(first_run, "10.117.38.214")
+    first_run.move_to_address(terminal_id, _descriptor(host="10.198.140.214").model_copy(
+        update={"id": terminal_id, "serial": "VG20014861"},
+    ))
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    registry.load()
+    # Two terminals behind one bridge: one address, a serial each.
+    bridged = [
+        _descriptor(host="10.0.0.8", port=port).model_copy(update={
+            "id": make_network_terminal_id("10.0.0.8", port, serial),
+            "serial": serial,
+        })
+        for port, serial in ((8888, "BRIDGED-1"), (7777, "BRIDGED-2"))
+    ]
+    registry.remember_descriptors(bridged)
+    for descriptor in bridged:
+        registry.register(TerminalRegistrationRequest(id=descriptor.id))
+    registry.note_serials_seen([_descriptor(host="10.0.0.9").model_copy(
+        update={"serial": "VG20014861"},
+    )])
+    manual = {
+        host: registry.add_manual_descriptor(host, 2000, TerminalKind.privat_pos).id
+        for host in ("10.198.140.214", "10.117.38.214", "10.0.0.9", "10.0.0.50")
+    }
+    for staged in manual.values():
+        registry.register(TerminalRegistrationRequest(id=staged))
+
+    duplicates = registry.serialless_duplicates()
+
+    assert duplicates == {
+        manual["10.198.140.214"]: terminal_id,
+        manual["10.117.38.214"]: terminal_id,
+        manual["10.0.0.9"]: terminal_id,
+    }

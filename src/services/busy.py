@@ -73,6 +73,8 @@ SAFE_OPERATIONS: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/terminal/serial-scan"),
     ("POST", "/terminal/register-serial"),
     ("POST", "/terminal/{terminal_id}/ping"),
+    # PET-1759 — a lookup by serial number; it only rewrites an address.
+    ("POST", "/terminal/{terminal_id}/refresh-address"),
     ("GET", "/terminal/{terminal_id}/info"),
     ("GET", "/terminal/{terminal_id}/merchants"),
     ("PUT", "/terminal/{terminal_id}/merchants"),
