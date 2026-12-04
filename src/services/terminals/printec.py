@@ -583,6 +583,17 @@ async def run_session(
         raise TerminalUnavailable(
             message, code=code, nothing_sent=not request_written,
         ) from exc
+    except (asyncio.CancelledError, Exception) as exc:
+        # The caller went away (the till's request was cancelled) or the
+        # driver itself failed: the terminal may still be waiting for the
+        # card, so interrupt it too, then let the original error go on.
+        if request_written:
+            sent = await link.break_on_give_up()
+            logger.warning(
+                "[printec] %s %s stopped after the request (%r); BREAK %s",
+                label, action.name, exc, "sent" if sent else "not sent",
+            )
+        raise
     finally:
         if _ACTIVE_LINKS.get(address) is link:
             del _ACTIVE_LINKS[address]

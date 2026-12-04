@@ -88,7 +88,8 @@ class FakeTerminal:
 
     def __init__(self, script=(), *, enq_reply="ack", session_offset=0,
                  drop_after_request=False, damage_first=False, resend_first=False,
-                 linger=False, request_ack_seq=None, reply_session_offset=0):
+                 linger=False, request_ack_seq=None, reply_session_offset=0,
+                 request_ack_session_offset=0):
         self.script = list(script)
         self.enq_reply = enq_reply
         self.session_offset = session_offset
@@ -102,6 +103,8 @@ class FakeTerminal:
         self.request_ack_seq = request_ack_seq
         #: Session offset of the scripted replies only (after the request's ACK).
         self.reply_session_offset = reply_session_offset
+        #: Session offset of the request's ACK only (an ACK of another session).
+        self.request_ack_session_offset = request_ack_session_offset
         self.requests: list[tuple[int, dict]] = []
         self.host_frames: list[wire.Frame] = []
         self.connections = 0
@@ -136,6 +139,8 @@ class FakeTerminal:
             kind = wire.FRAME_NAK if self.enq_reply == "nak" else wire.FRAME_ACK
             seq = enq.seq + 4 if self.enq_reply == "stale_ack" else enq.seq
             self._send(writer, kind, enq.session, seq)
+            if self.enq_reply == "ack_twice":  # the link-open ACK repeated
+                self._send(writer, kind, enq.session, seq)
             await writer.drain()
             request = await self._read(reader)
             self.requests.append(wire.decode_payload(request.payload))
@@ -146,7 +151,8 @@ class FakeTerminal:
                 await writer.drain()
                 return
             ack_seq = request.seq if self.request_ack_seq is None else self.request_ack_seq
-            self._send(writer, wire.FRAME_ACK, request.session, ack_seq)
+            self._send(writer, wire.FRAME_ACK,
+                       request.session + self.request_ack_session_offset, ack_seq)
             seq = 0
             for payload in self.script:
                 if isinstance(payload, float):  # a pause before the next reply
@@ -281,6 +287,69 @@ def test_a_failure_after_the_request_breaks_the_operation_on_the_terminal():
 
     caught = _run(terminal, body)
     assert caught.code == "protocol_error"
+    assert caught.nothing_sent is False
+    assert (wire.Action.BREAK, {}) in terminal.requests
+
+
+def _charge_expecting_failure(terminal, error=TerminalUnavailable, before=None):
+    """Run a charge that must fail; give the fake terminal time to read
+    what the host sent after the failure (the BREAK)."""
+    async def body(port):
+        task = asyncio.create_task(
+            PrintecPosApiAdapter(_reg(port)).charge(ChargeRequest(amount_kopecks=100)))
+        if before is not None:
+            await before(task)
+        try:
+            await task
+        except error as exc:
+            await asyncio.sleep(0.2)
+            return exc
+        raise AssertionError("the charge must fail")
+
+    return _run(terminal, body)
+
+
+def test_a_cancelled_charge_breaks_the_operation_and_stays_cancelled():
+    """The till's request went away while the terminal waits for the card:
+    BREAK goes out and the cancellation still reaches the caller."""
+    terminal = FakeTerminal(linger=True)
+
+    async def cancel_once_the_request_is_out(task):
+        while not terminal.requests:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    _charge_expecting_failure(terminal, asyncio.CancelledError, cancel_once_the_request_is_out)
+    assert (wire.Action.BREAK, {}) in terminal.requests
+
+
+def test_an_unexpected_driver_error_after_the_request_breaks_the_operation(monkeypatch):
+    def broken_decode(payload):
+        raise ValueError("decoder bug")
+
+    monkeypatch.setattr(printec, "decode_payload", broken_decode)
+    terminal = FakeTerminal(APPROVED, linger=True)
+    caught = _charge_expecting_failure(terminal, ValueError)
+    assert str(caught) == "decoder bug"
+    assert (wire.Action.BREAK, {}) in terminal.requests
+
+
+def test_an_ack_of_another_session_is_not_taken_as_the_request_ack():
+    terminal = FakeTerminal(APPROVED, request_ack_session_offset=1, linger=True)
+    caught = _charge_expecting_failure(terminal)
+    assert caught.code == "protocol_error"
+    assert caught.nothing_sent is False
+
+
+def test_a_repeated_link_open_ack_is_not_a_payment(monkeypatch):
+    """The repeated link-open ACK is taken for the request's ACK; the real
+    one must then be skipped, never read as an answer: with no answer from
+    the terminal the charge times out and the operation is interrupted."""
+    monkeypatch.setattr(printec, "CARD_ANSWER_TIMEOUT_S", 0.3)
+    terminal = FakeTerminal(enq_reply="ack_twice", linger=True)
+    caught = _charge_expecting_failure(terminal)
+    assert caught.code == "timeout"
     assert caught.nothing_sent is False
     assert (wire.Action.BREAK, {}) in terminal.requests
 
