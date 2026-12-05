@@ -207,8 +207,9 @@ def _merge_registered_again(
     Each field keeps the value from before the earlier change and the
     value after the later one, so A -> B then B -> C reads A -> C and the
     first move is not hidden. A field that came back to where it started
-    is left out; when every field did, nothing is kept. `at` is the
-    later of the two."""
+    stays listed (from == to): payments went elsewhere meanwhile, and
+    only an acknowledgement clears the note. `at` is the later of the
+    two."""
     if first is None or second is None:
         return first or second
     earlier, later = sorted((first, second), key=lambda note: note.at)
@@ -220,10 +221,7 @@ def _merge_registered_again(
         merged[c.field] = (
             kept.model_copy(update={"to": c.to}) if kept else c.model_copy()
         )
-    changes = [c for c in merged.values() if c.from_ != c.to]
-    if not changes:
-        return None
-    return RegisteredAgain(at=later.at, changes=changes)
+    return RegisteredAgain(at=later.at, changes=list(merged.values()))
 
 
 def _hosts_left_behind(
