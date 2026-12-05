@@ -1,7 +1,9 @@
+import json
+
 import pytest
 
 from src.services.update_check import (
-    read_capped,
+    load_sequence, read_capped, save_sequence,
     UpdateChecker, is_newer, _parse_version, _strip_v,
 )
 
@@ -121,3 +123,27 @@ def test_corrupt_state_file_does_not_lower_the_floor(tmp_path):
     (tmp_path / "update_state.json.bak").write_text('{"sequence": 7}', encoding="utf-8")
     state.write_text('{"sequence": 500}', encoding="utf-8")
     assert _checker(key, state, None).last_sequence == 500  # a stale mirror never wins
+
+
+@pytest.mark.parametrize("mirror_text", [None, "{broken", '{"sequence": 7}'])
+def test_missing_corrupt_or_stale_copy_is_repaired_on_load(tmp_path, mirror_text):
+    state, mirror = tmp_path / "update_state.json", tmp_path / "update_state.json.bak"
+    state.write_text('{"sequence": 500}', encoding="utf-8")
+    if mirror_text is not None:
+        mirror.write_text(mirror_text, encoding="utf-8")
+    assert load_sequence(state) == 500
+    assert json.loads(mirror.read_text(encoding="utf-8")) == {"sequence": 500}
+    state.write_text("{broken", encoding="utf-8")
+    assert load_sequence(state) == 500
+    assert json.loads(state.read_text(encoding="utf-8")) == {"sequence": 500}
+
+
+def test_save_fsyncs_the_temp_file_before_the_rename(tmp_path, monkeypatch):
+    import os
+
+    events, real_fsync, real_replace = [], os.fsync, os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: (events.append("fsync"), real_fsync(fd))[1])
+    monkeypatch.setattr(os, "replace", lambda a, b: (events.append("replace"), real_replace(a, b))[1])
+    assert save_sequence(tmp_path / "update_state.json", 5)
+    # Per copy: the temp file, the rename, then the directory (POSIX).
+    assert events == ["fsync", "replace", "fsync"] * 2

@@ -93,10 +93,36 @@ def load_sequence(path: Optional[Path]) -> int:
     refuse any version not newer than the installed one."""
     if path is None:
         return 0
-    stored = [v for v in (_read_sequence_file(path), _read_sequence_file(_mirror_path(path))) if v is not None]
-    if not stored and (path.exists() or _mirror_path(path).exists()):
-        logger.warning("update check: no usable stored sequence, rollback floor starts from 0")
-    return max(stored, default=0)
+    primary, mirror = _read_sequence_file(path), _read_sequence_file(_mirror_path(path))
+    stored = [v for v in (primary, mirror) if v is not None]
+    if not stored:
+        if path.exists() or _mirror_path(path).exists():
+            logger.warning("update check: no usable stored sequence, rollback floor starts from 0")
+        return 0
+    winner = max(stored)
+    if primary != mirror:
+        # Repair the missing, corrupt or stale copy now instead of waiting
+        # for the next higher sequence.
+        logger.warning("update check: stored sequence copies disagree, rewriting both with %d", winner)
+        save_sequence(path, winner)
+    return winner
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Make a rename in `directory` durable where the OS allows it; Windows
+    cannot open a directory for fsync, so it is skipped there."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def save_sequence(path: Optional[Path], sequence: int) -> bool:
@@ -108,8 +134,12 @@ def save_sequence(path: Optional[Path], sequence: int) -> bool:
     for target in (path, _mirror_path(path)):
         tmp = target.with_name(target.name + ".tmp")
         try:
-            tmp.write_text(json.dumps({"sequence": sequence}), encoding="utf-8")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"sequence": sequence}))
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, target)
+            _fsync_dir(target.parent)
             saved = True
         except OSError as e:
             logger.warning("update check: cannot store manifest sequence in %s (%s)", target.name, type(e).__name__)

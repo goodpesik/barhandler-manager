@@ -194,8 +194,9 @@ def verify_signature(keys: Mapping[str, str], message: bytes, sig_bytes: bytes) 
 # Manifest
 # ---------------------------------------------------------------------------
 
-_STRICT_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
-_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+# re.ASCII: without it \d also matches non-ASCII digits (e.g. Arabic-Indic).
+_STRICT_VERSION_RE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
+_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # A file name in a manifest: letters, digits, dot, dash, underscore; never
 # starts with a dot (no ".", "..", hidden names). No %, ?, #, slash or

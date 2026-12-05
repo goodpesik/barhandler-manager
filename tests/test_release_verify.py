@@ -227,3 +227,9 @@ def test_signer_self_check_fails_when_signatures_do_not_match(tmp_path):
     with pytest.raises(ReleaseRejected):
         rm.sign_release(_dist(tmp_path), tmp_path / "out", "3.0.0", 7,
                         lambda b: sign(other.seed, b), key.public, key.table())
+
+
+def test_version_with_non_ascii_digits_is_rejected():
+    key, m = Key(), manifest_bytes(version="3.١.0")  # Arabic-Indic digit one
+    with pytest.raises(ReleaseRejected, match="not X.Y.Z"):
+        rv.verify_manifest(m, key.sig_doc(m), key.table())
