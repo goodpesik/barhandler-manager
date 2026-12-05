@@ -8,9 +8,12 @@ only on an address of the shop's own network:
 
 * IPv4 private ranges (RFC 1918) and IPv4 link-local (169.254.0.0/16, a
   device cabled straight to the computer without DHCP);
-* the IPv4 shared address space (100.64.0.0/10): a mobile hotspot may hand
-  its clients addresses from it, and the terminal and the computer then
-  share that hotspot's network;
+* the IPv4 shared address space (100.64.0.0/10), only for an address the
+  operator types at registration (`manual=True`): some networks hand out
+  addresses from it to their own devices. Discovery sweeps and the
+  automatic relocation of a moved terminal never cover it, because the same
+  range is carrier-grade NAT space that also holds other customers'
+  devices;
 * IPv6 unique local addresses (fc00::/7);
 * the loopback only when the manager was started for the emulators or the
   tests (see `loopback_allowed`).
@@ -23,8 +26,8 @@ the registration stores the resolved address instead of the name: a name
 resolved again on every connect could be pointed at another address after
 the check (DNS rebinding).
 
-The same rule serves the manual registration routes, terminal discovery
-and the relocation of a moved terminal (`terminal_relocation`).
+The same rule, with `manual=False`, serves terminal discovery, the printer
+LAN scan and the relocation of a moved terminal (`terminal_relocation`).
 """
 
 from __future__ import annotations
@@ -47,10 +50,8 @@ PRIVATE_NETWORKS = tuple(
 )
 #: A device without DHCP, cabled straight to this computer.
 LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
-#: Shared address space (RFC 6598): a mobile hotspot's own network.
+#: Shared address space (RFC 6598): accepted only when the operator typed it.
 SHARED_V4 = ipaddress.ip_network("100.64.0.0/10")
-#: Every IPv4 network a device or a swept subnet may lie in.
-LOCAL_NETWORKS_V4 = PRIVATE_NETWORKS + (SHARED_V4,)
 #: IPv6 unique local addresses.
 UNIQUE_LOCAL_V6 = ipaddress.ip_network("fc00::/7")
 
@@ -77,27 +78,40 @@ def loopback_allowed() -> bool:
     return os.environ.get(LOOPBACK_OPT_IN_ENV) == "1"
 
 
-def is_local_device_ip(address: IPAddress, *, allow_loopback: bool) -> bool:
-    """True when a device may be reached at `address`."""
+def local_networks_v4(*, manual: bool) -> tuple:
+    """The IPv4 ranges a device may lie in: RFC 1918 always, plus the shared
+    address space only for an address the operator typed (`manual`). A sweep
+    or an automatic move (`manual=False`) stays inside RFC 1918."""
+    return PRIVATE_NETWORKS + (SHARED_V4,) if manual else PRIVATE_NETWORKS
+
+
+def is_local_device_ip(
+    address: IPAddress, *, allow_loopback: bool, manual: bool,
+) -> bool:
+    """True when a device may be reached at `address`; `manual` is True only
+    for an address the operator typed at registration."""
     if isinstance(address, ipaddress.IPv6Address):
         if address.is_loopback:
             return allow_loopback
         return address in UNIQUE_LOCAL_V6
     if address.is_loopback:
         return allow_loopback
-    return address in LINK_LOCAL_V4 or any(address in net for net in LOCAL_NETWORKS_V4)
+    return address in LINK_LOCAL_V4 or any(
+        address in net for net in local_networks_v4(manual=manual)
+    )
 
 
 def is_local_device_network(
     network: IPNetwork, *, allow_loopback: Optional[bool] = None,
 ) -> bool:
-    """True when a whole subnet lies inside the local ranges (the loopback
-    only with the opt-in), so a sweep of it stays on the shop's own network."""
+    """True when a whole subnet may be swept: it lies inside RFC 1918 or
+    the IPv6 unique local range (the loopback only with the opt-in). The
+    shared address space is never swept."""
     if network.is_loopback:
         return loopback_allowed() if allow_loopback is None else allow_loopback
     if isinstance(network, ipaddress.IPv6Network):
         return network.subnet_of(UNIQUE_LOCAL_V6)
-    return any(network.subnet_of(net) for net in LOCAL_NETWORKS_V4)
+    return any(network.subnet_of(net) for net in local_networks_v4(manual=False))
 
 
 def _literal(host: str) -> Optional[IPAddress]:
@@ -130,7 +144,7 @@ def local_device_host(
         name = name[1:-1]
     literal = _literal(name)
     if literal is not None:
-        if not is_local_device_ip(literal, allow_loopback=allow_loopback):
+        if not is_local_device_ip(literal, allow_loopback=allow_loopback, manual=True):
             raise AddressNotLocal(f"{literal} is not an address of the local network")
         return str(literal)
     try:
@@ -144,7 +158,10 @@ def local_device_host(
             resolved.append(address)
     if not resolved:
         raise AddressNotLocal(f"{name!r} resolved to no address")
-    outside = [str(a) for a in resolved if not is_local_device_ip(a, allow_loopback=allow_loopback)]
+    outside = [
+        str(a) for a in resolved
+        if not is_local_device_ip(a, allow_loopback=allow_loopback, manual=True)
+    ]
     if outside:
         raise AddressNotLocal(
             f"{name!r} resolves to {', '.join(outside)}, not an address of the local network"

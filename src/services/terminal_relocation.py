@@ -1,6 +1,6 @@
 """Find a registered network terminal again after its address has changed.
 
-PET-1759. A terminal on a mobile hotspot gets a new address from DHCP after
+PET-1759. A terminal on a network with DHCP may get a new address after
 every reconnect. Its id survives the move (it is built from the serial
 number, PET-1304), but the address in the registration does not, so every
 call goes to an address nobody answers on until the terminal is deleted and
@@ -98,8 +98,9 @@ def refusal_reason(
 ) -> Optional[str]:
     """Why the registration may not move to `candidate`, or None if it may.
 
-    A move is allowed into a local address (`device_address`) in the /24 of
-    the stored address or of a local interface, and into the loopback only from
+    A move is allowed into a private (RFC 1918) address, never into the
+    shared address space 100.64.0.0/10 (`device_address`, `manual=False`),
+    in the /24 of the stored address or of a local interface, and into the loopback only from
     a loopback address (a terminal emulator on this machine). A model or
     kind the protocol reports must be the stored one.
     """
@@ -111,16 +112,19 @@ def refusal_reason(
         address_allowed = stored_host.is_loopback
     else:
         # A public address is never a terminal of the shop's own network, and
-        # an answer from there is not trusted with money: the same rule as a
-        # manual registration (a hotspot's 100.64.0.0/10 counts as local).
+        # an answer from there is not trusted with money. An automatic move
+        # stays inside RFC 1918: 100.64.0.0/10 is carrier space that may hold
+        # other customers' devices, so it is accepted only when typed by hand.
         neighbourhoods = [ipaddress.ip_network(f"{stored_host}/24", strict=False)]
         neighbourhoods.extend(local_subnets)
-        address_allowed = is_local_device_ip(host, allow_loopback=False) and any(
+        address_allowed = is_local_device_ip(
+            host, allow_loopback=False, manual=False,
+        ) and any(
             host in net for net in neighbourhoods
         )
     if not address_allowed:
         return (
-            "the address is not a local one in the stored address's /24 or "
+            "the address is not a private one in the stored address's /24 or "
             "a local interface /24 (or a loopback reached from a loopback)"
         )
     if not _same_or_unreported(stored.model, candidate.model):

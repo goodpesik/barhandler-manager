@@ -10,6 +10,7 @@ import pytest
 from src.services import device_address
 from src.services.device_address import (
     AddressNotLocal,
+    is_local_device_ip,
     is_local_device_network,
     local_device_host,
 )
@@ -35,7 +36,7 @@ def _no_resolver(host, port, type=0):  # noqa: A002
     ("[fd12:3456::1]", True),         # IPv6 unique local
     ("172.32.0.1", False),            # just past 172.16.0.0/12
     ("8.8.8.8", False),
-    ("100.64.3.7", True),             # a mobile hotspot's shared space
+    ("100.64.3.7", True),             # shared space, typed by the operator
     ("100.127.255.254", True),        # last address of 100.64.0.0/10
     ("100.128.0.1", False),           # just past 100.64.0.0/10
     ("100.63.255.255", False),        # just before it
@@ -109,10 +110,25 @@ def test_a_name_that_does_not_resolve_is_refused() -> None:
 @pytest.mark.parametrize("network, sweepable", [
     ("192.168.0.0/24", True),
     ("10.20.30.0/24", True),
-    ("100.64.3.0/24", True),          # a mobile hotspot's shared space
+    ("100.64.3.0/24", False),         # shared space: carrier, never swept
+    ("172.16.5.0/24", True),
     ("100.0.0.0/8", False),           # wider than 100.64.0.0/10
     ("203.0.113.0/24", False),
     ("169.254.1.0/24", False),        # discovery never sweeps link-local
 ])
 def test_only_a_private_subnet_may_be_swept(network, sweepable) -> None:
     assert is_local_device_network(ipaddress.ip_network(network)) is sweepable
+
+
+@pytest.mark.parametrize("address, manual, allowed", [
+    ("100.64.3.7", True, True),
+    ("100.64.3.7", False, False),     # an automatic move never goes there
+    ("192.168.1.20", False, True),
+    ("169.254.10.3", False, True),
+])
+def test_the_shared_address_space_is_local_only_when_typed_by_hand(
+    address, manual, allowed,
+) -> None:
+    assert is_local_device_ip(
+        ipaddress.ip_address(address), allow_loopback=False, manual=manual,
+    ) is allowed

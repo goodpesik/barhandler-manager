@@ -292,11 +292,11 @@ def test_a_device_named_by_host_name_is_stored_at_the_resolved_address(
     ("/terminal/register-manual", {"host": "100.64.3.7", "port": 3000, "kind": "mono_pos"}),
     ("/devices/register-manual", {"host": "100.64.3.8", "port": 9100, "kind": "receipt"}),
 ])
-def test_a_device_on_a_mobile_hotspot_address_is_registered(
+def test_a_device_typed_at_a_shared_space_address_is_registered(
     client: TestClient, auth_headers: dict, url: str, body: dict,
 ) -> None:
-    """A tablet's hotspot may hand out 100.64.0.0/10: the terminal and the
-    till then share that hotspot's network."""
+    """An address in 100.64.0.0/10 is accepted when the operator types it;
+    only sweeps and automatic moves stay out of that range."""
     response = client.post(url, headers=auth_headers, json=body)
 
     assert response.status_code == 200, response.text

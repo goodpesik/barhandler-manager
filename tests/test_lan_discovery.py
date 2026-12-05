@@ -671,8 +671,8 @@ def test_a_reachable_port_stays_reachable_when_the_close_throws(monkeypatch) -> 
 
 def test_discovery_never_sweeps_a_subnet_off_the_local_network(monkeypatch) -> None:
     """An interface on a public address: its /24 is other people's devices,
-    and nothing found there may be offered. A mobile hotspot's shared space
-    (100.64.0.0/10) is local and is swept."""
+    and nothing found there may be offered. The shared address space
+    (100.64.0.0/10) is carrier space and is not swept either."""
     import ipaddress
 
     import src.devices.scan as scan
@@ -694,6 +694,6 @@ def test_discovery_never_sweeps_a_subnet_off_the_local_network(monkeypatch) -> N
     discover_network_terminals(timeout=0.01)
     printers = scan._discover_lan_scan(timeout=0.01)
 
-    assert {"192.168.5.1", "192.168.5.2", "100.64.3.1", "100.64.3.2"} <= probed
-    assert not any(h.startswith("203.0.113.") for h in probed), sorted(probed)
+    assert {"192.168.5.1", "192.168.5.2"} <= probed
+    assert not any(h.startswith(("203.0.113.", "100.64.")) for h in probed), sorted(probed)
     assert printers == []
