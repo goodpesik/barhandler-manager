@@ -55,6 +55,7 @@ def test_has_update_false_when_same_or_older():
 
 import asyncio  # noqa: E402
 
+from src.release_verify import ReleaseRejected  # noqa: E402
 from tests._release_signing import Key, manifest_bytes  # noqa: E402
 
 
@@ -96,6 +97,30 @@ def test_signed_rollback_is_offered_and_the_floor_waits_for_the_install(tmp_path
     c = _checker(key, state, (plain, key.sig_doc(plain)))
     asyncio.run(c.check_once())
     assert c.has_update is False
+
+
+def test_started_rollback_install_closes_the_gap_below_its_sequence(tmp_path):
+    """Floor 500, rollback 2.2.0 at sequence 600 offered and its install
+    started. Once 2.2.0 runs, the bad release's own manifest at sequence 550
+    is refused before any network check raised the floor; a failed install
+    (still on 2.3.0) can retry the same rollback."""
+    key, state = Key(), tmp_path / "update_state.json"
+    state.write_text('{"sequence": 500}', encoding="utf-8")
+    rollback = manifest_bytes(version="2.2.0", sequence=600, rollback=True)
+    c = _checker(key, state, (rollback, key.sig_doc(rollback)))
+    asyncio.run(c.check_once())
+    c.note_install_started(c.verified_manifest)
+
+    failed = _checker(key, state, (rollback, key.sig_doc(rollback)))
+    asyncio.run(failed.check_once())
+    assert failed.last_sequence == 500 and failed.has_update is True
+
+    bad = manifest_bytes(version="2.3.0", sequence=550)
+    rolled_back = UpdateChecker(current_version="2.2.0", keys=key.table(), state_path=state)
+    assert rolled_back.last_sequence == 600
+    with pytest.raises(ReleaseRejected):
+        rolled_back.verify(bad, key.sig_doc(bad))
+    assert load_sequence(state) == 600
 
 
 def test_rejected_manifest_leaves_no_update(tmp_path):

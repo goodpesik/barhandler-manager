@@ -48,8 +48,16 @@ update.
   than the client's floor (the last accepted sequence; a floor of 0 means
   unknown and allows no rollback). Without the marker only a newer version
   is accepted. The manager then reports `has_update: true` for the older
-  version, and `POST /system/update` installs it; the floor is raised only
-  after the rollback is installed. The rule lives in one function,
+  version, and `POST /system/update` installs it. When the verified
+  install starts, its sequence and version are recorded in
+  `update_pending.json` next to `update_state.json`; the floor itself is
+  not raised yet, so a failed install can retry the same rollback. When the
+  manager starts on that version, the recorded sequence becomes the stored
+  floor before the first check, without the network, so a stale or
+  replayed manifest below it is refused. A client with no stored floor
+  (floor 0: no `update_state.json`, or both copies unusable) cannot take a
+  rollback: it stores the rollback manifest's sequence and stays on its
+  version until a newer release is published. The rule lives in one function,
   `release_verify.version_rejection`, used by the update check, the update
   route and the `release_verify.py` CLI the installers and
   `update.sh` / `update.ps1` call. A fresh install is unaffected.

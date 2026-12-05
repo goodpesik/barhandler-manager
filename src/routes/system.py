@@ -277,6 +277,16 @@ def _accepted_sequence(request: Any) -> int:
     return sequence if isinstance(sequence, int) else 0
 
 
+def _note_install_started(request: Any, manifest: dict) -> None:
+    """Tell the update checker which verified manifest is about to be
+    installed, so the version it installs raises the rollback floor on its
+    first start (see UpdateChecker.note_install_started)."""
+    state = getattr(getattr(request, "app", None), "state", None)
+    checker = getattr(state, "update_checker", None)
+    if checker is not None:
+        checker.note_install_started(manifest)
+
+
 def _note_update_log(line: str) -> None:
     try:
         with _UPDATE_LOG.open("a") as fh:
@@ -309,6 +319,7 @@ async def _verified_release_file(request: Any, name: str) -> tuple[Path, str, di
     except ReleaseRejected as e:
         raise _not_verified(name, e) from None
     logger.info("update file verified: %s of version %s (installed %s)", name, manifest["version"], current)
+    _note_install_started(request, manifest)
     return path, manifest["version"], manifest["files"][name]
 
 
@@ -466,7 +477,10 @@ async def _start_update(request: Request) -> dict:
             }
 
         # The installer and the update helpers refuse a signed manifest with
-        # a lower sequence than the one this manager accepted last.
+        # a lower sequence than the one this manager accepted last. This is
+        # the current floor, not the target's sequence: a rollback needs a
+        # sequence strictly above it. The target's sequence becomes the floor
+        # when the installed version starts (promote_pending_install).
         popen_kwargs["env"] = {
             **popen_kwargs.get("env", os.environ),
             "BHM_MIN_SEQUENCE": str(_accepted_sequence(request)),

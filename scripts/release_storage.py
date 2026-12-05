@@ -92,6 +92,7 @@ _STRICT_VERSION_RE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 # The AWS CLI's text for a key that does not exist (head-object answers 404
 # without a body; NoSuchKey is the S3 error code). Anything else is a failure.
 _MISSING_KEY_RE = re.compile(r"An error occurred \((?:404|NoSuchKey)\) when calling the HeadObject operation")
+_FORBIDDEN_RE = re.compile(r"An error occurred \((?:403|Forbidden|AccessDenied)\)")
 
 
 class StorageRefused(Exception):
@@ -179,6 +180,13 @@ class AwsCliStorage:
         if head.returncode != 0:
             if _MISSING_KEY_RE.search(head.stderr or ""):
                 return False
+            if _FORBIDDEN_RE.search(head.stderr or ""):
+                # Without list permission S3 answers 403 for a missing key
+                # too, so it cannot count as "missing": stop with the cause.
+                raise StorageRefused(
+                    f"reading {key} was refused (403): the storage key lacks read/list "
+                    "permission on the bucket (s3:GetObject and s3:ListBucket)",
+                )
             raise StorageRefused(f"reading {key} failed: {(head.stderr or '').strip()}")
         self._aws("s3", "cp", self._url(key), str(local), "--only-show-errors")
         return True
@@ -384,8 +392,8 @@ def main(argv: Optional[list] = None) -> int:
     from src.release_keys import TRUSTED_KEYS
 
     base = os.environ.get("DOWNLOADS_BASE") or release_verify.DOWNLOADS_BASE
-    if not base.rstrip("/").endswith("/" + PREFIX.rstrip("/")):
-        logger.error("release storage step refused: DOWNLOADS_BASE does not end with /%s", PREFIX.rstrip("/"))
+    if base.rstrip("/") != release_verify.DOWNLOADS_BASE:
+        logger.error("release storage step refused: DOWNLOADS_BASE must be %s", release_verify.DOWNLOADS_BASE)
         return 1
     verify = lambda version: verify_public(base, version, TRUSTED_KEYS)  # noqa: E731
     try:

@@ -177,9 +177,21 @@ def test_resign_refuses_a_sequence_that_does_not_grow():
 
 def test_aws_storage_get_treats_only_a_missing_object_as_absent(tmp_path):
     def run(cmd, **kw):
-        return subprocess.CompletedProcess(cmd, 1, "", "An error occurred (403) Forbidden")
-    with pytest.raises(rs.StorageRefused):
+        return subprocess.CompletedProcess(
+            cmd, 1, "", "An error occurred (403) when calling the HeadObject operation: Forbidden",
+        )
+    with pytest.raises(rs.StorageRefused, match="lacks read/list permission"):
         rs.AwsCliStorage("petshandler", "sfo3", run=run).get("device-handler/stable/manifest.json", tmp_path / "m")
+
+
+@pytest.mark.parametrize("base", [
+    "https://downloads.example.com/device-handler",
+    "http://downloads.barhandler.com/device-handler",
+])
+def test_main_refuses_any_downloads_base_but_ours(monkeypatch, base):
+    monkeypatch.setenv("DOWNLOADS_BASE", base)
+    monkeypatch.setattr(rs, "AwsCliStorage", lambda *a: pytest.fail("storage reached"))
+    assert rs.main(["prune"]) == 1
 
 
 @pytest.mark.parametrize("stderr,expected", [
