@@ -99,6 +99,8 @@ def config(tmp_registry: Path, tmp_terminal_registry: Path, tmp_path: Path) -> d
             # charge that nothing had started.
             "charge_claims_path": str(tmp_path / "charge-claims.json"),
             "printec_recovery_path": str(tmp_path / "printec-recovery.json"),
+            # PET-1728 — the browsers paired for fiscal signing, per test.
+            "fiscal_pairings_path": str(tmp_path / "fiscal-pairings.json"),
         },
     }
 

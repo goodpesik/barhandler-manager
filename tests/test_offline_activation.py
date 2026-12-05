@@ -1453,7 +1453,8 @@ OUR_PAGE = "https://work.petshandler.com"
 
 
 def test_the_forwarded_list_names_every_register_route_and_method():
-    assert len(FORWARDED) == 21
+    assert len(FORWARDED) == 22
+    assert ("DELETE", "/offline/fiscal/registers/r-1/registration/submissions/r-1") in FORWARDED
     assert ("POST", "/offline/fiscal/registers/r-1/registration/submit") in FORWARDED
     assert ("DELETE", "/offline/fiscal/registers/r-1") in FORWARDED
 
@@ -1800,3 +1801,130 @@ def test_a_fit_copy_that_cannot_be_judged_does_not_refuse_the_switch_off_for_goo
     else:
         assert offline_state.active_appid("fitstudiocrm") == "studio-01"
         assert fit.stopped == 0
+
+
+# ---- PET-1728: signing and destructive routes need a paired browser --------
+
+from src.services.fiscal_pairing import verifier_of  # noqa: E402
+
+PAIRED_ROUTES = [
+    (method, "/offline/fiscal" + re.sub(re.escape(offline_routes._REGISTER_ID), "r-1", pattern))
+    for pattern, methods in offline_routes._FISCAL_ROUTES
+    for method, need in sorted(methods.items())
+    if need == offline_routes.PAIRED
+]
+OPEN_ROUTES = [route for route in FORWARDED if route not in PAIRED_ROUTES and route[1] != "/offline/sync"]
+OWN_PAGE = {"Origin": "http://localhost:9999", "Host": "localhost:9999"}
+SECRET = "a" * 43
+
+
+def test_every_register_route_is_classified_and_signing_ones_need_a_pairing():
+    needs = [need for _, methods in offline_routes._FISCAL_ROUTES for need in methods.values()]
+    assert set(needs) == {offline_routes.OPEN, offline_routes.PAIRED}
+    assert len(PAIRED_ROUTES) == 13 and len(OPEN_ROUTES) == 8
+    assert ("POST", "/offline/fiscal/registers/r-1/shift/close") in PAIRED_ROUTES
+    assert ("PUT", "/offline/fiscal/registers/r-1") in OPEN_ROUTES
+
+
+@pytest.fixture
+def strict(config):
+    config["server"]["enforce_strict_checks"] = True
+    return config
+
+
+def _pair(c, origin=OUR_PAGE, product="petshandler"):
+    asked = c.post(
+        f"/offline/pairing?product={product}",
+        json={"label": "Каса 1", "verifier": verifier_of(SECRET)},
+        headers={**KEY, "Origin": origin},
+    )
+    assert asked.status_code == 200, asked.text
+    pending = asked.json()
+    approved = c.post(f"/offline/pairing/{pending['id']}/approve", headers={**KEY, **OWN_PAGE})
+    assert approved.status_code == 200, approved.text
+    return f"{pending['id']}.{SECRET}"
+
+
+@pytest.mark.parametrize("method, path", PAIRED_ROUTES)
+def test_a_signing_route_without_a_pairing_is_refused_before_anything_is_forwarded(strict, client_for, method, path):
+    svc, c = _activated(client_for)
+    r = _call(c, method, path, {**KEY, "Origin": OUR_PAGE})
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "fiscal_pairing_required", r.text
+    assert _forwarded(svc) == 0
+    header = _pair(c)
+    ok = _call(c, method, path, {**KEY, "Origin": OUR_PAGE, "X-Fiscal-Pairing": header})
+    assert ok.status_code == 200, ok.text
+    assert _forwarded(svc) == 1
+
+
+@pytest.mark.parametrize("method, path", OPEN_ROUTES)
+def test_setup_routes_need_no_pairing(strict, client_for, method, path):
+    svc, c = _activated(client_for)
+    assert _call(c, method, path, {**KEY, "Origin": OUR_PAGE}).status_code == 200
+    assert _forwarded(svc) == 1
+
+
+def test_with_the_strict_checks_off_an_unpaired_call_goes_through_and_is_logged_once(
+    client_for, caplog, monkeypatch,
+):
+    monkeypatch.setattr(offline_routes, "_WOULD_REFUSE_LOGGED", set())
+    svc, c = _activated(client_for)
+    caplog.set_level(logging.WARNING, logger="src.routes.offline")
+    for _ in range(2):
+        r = c.post("/offline/fiscal/registers/r-1/shift/close", json={}, headers={**KEY, "Origin": OUR_PAGE})
+        assert r.status_code == 200
+    assert _forwarded(svc) == 2
+    lines = [m for m in caplog.messages if "would refuse" in m]
+    assert len(lines) == 1 and "/shift/close" in lines[0] and "r-1" not in lines[0]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Origin": OUR_PAGE},
+        {"Origin": "http://localhost:4200", "Host": "localhost:9999"},
+        {"Origin": "http://127.0.0.1:9898", "Host": "localhost:9999"},
+        {},
+    ],
+    ids=["product-page", "local-dev-server", "offline-till", "no-origin"],
+)
+def test_only_the_managers_own_page_approves_a_pairing(client_for, headers):
+    _svc, c = _activated(client_for)
+    asked = c.post(
+        "/offline/pairing", json={"verifier": verifier_of(SECRET)}, headers={**KEY, "Origin": OUR_PAGE},
+    ).json()
+    r = c.post(f"/offline/pairing/{asked['id']}/approve", headers={**KEY, **headers})
+    assert r.status_code == 403, r.text
+    waiting = c.post("/offline/pairing-requests", headers={**KEY, **OWN_PAGE}).json()["requests"]
+    assert [w["id"] for w in waiting] == [asked["id"]]
+    state = c.get(f"/offline/pairing/{asked['id']}", headers={**KEY, "Origin": OUR_PAGE}).json()
+    assert state == {"status": "pending"}
+
+
+def test_a_page_on_this_machine_cannot_ask_for_a_pairing(client_for):
+    _svc, c = _activated(client_for)
+    r = c.post(
+        "/offline/pairing", json={"verifier": verifier_of(SECRET)},
+        headers={**KEY, "Origin": "http://localhost:4200"},
+    )
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "fiscal_pairing_origin_not_allowed"
+
+
+def test_switching_offline_mode_off_removes_the_pairings_of_that_till(strict, client_for):
+    svc, c = _activated(client_for)
+    header = _pair(c)
+    assert c.post("/offline/deactivate", headers=KEY).status_code == 200
+    assert c.post("/offline/activate", json=PAYLOAD, headers=KEY).status_code == 200
+    r = c.post(
+        "/offline/fiscal/registers/r-1/grant", json={},
+        headers={**KEY, "Origin": OUR_PAGE, "X-Fiscal-Pairing": header},
+    )
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "fiscal_pairing_unknown"
+    assert _forwarded(svc) == 0
+
+
+def test_the_dashboard_cannot_be_framed(client_for):
+    c = client_for(FakeService(0))
+    r = c.get("/")
+    assert r.headers["x-frame-options"] == "DENY"
+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]

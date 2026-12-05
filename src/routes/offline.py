@@ -19,9 +19,10 @@ from typing import Optional
 
 import re
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from src.services import offline_secrets, offline_state
+from src.services import fiscal_pairing, offline_secrets, offline_state
+from src.services.origin_guard import own_page, pairing_page
 from src.services.offline_service import DEFAULT_PRODUCT, PRODUCTS, OfflineService, safe_fiscal_path
 
 log = logging.getLogger(__name__)
@@ -394,6 +395,9 @@ async def deactivate(request: Request) -> dict:
             status_code=500,
             detail={"code": "deactivation_failed", "message": "Не вдалося вимкнути офлайн-режим. Спробуйте ще раз."},
         )
+    # PET-1728 — the browsers paired to sign for this till go with it: a shop
+    # that switches offline mode on again approves its browsers again.
+    request.app.state.fiscal_pairings.forget_product(product)
     try:
         if svc is not None:
             await svc.stop_service()
@@ -497,8 +501,18 @@ async def load_local_settings(request: Request) -> dict:
 #: the route that removes a register.
 _REGISTER_ID = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 
+#: A submission's id in a path, the same shape as a register's.
+_SUBMISSION_ID = _REGISTER_ID
+
+#: What a register route needs beyond the key and an allowed page.
+#: OPEN: nothing more — reading, and setting a register up before any pairing.
+#: PAIRED (PET-1728): a pairing of this browser approved on the manager's own
+#: page — every route that signs with the shop's key (КЕП) or removes
+#: something that cannot be taken back.
+OPEN, PAIRED = "open", "paired"
+
 #: THE REGISTER ROUTES OF THE OFFLINE SERVICE (below /api/offline-fiscal),
-#: NAMED ONE BY ONE WITH THE METHODS EACH ONE TAKES.
+#: NAMED ONE BY ONE WITH THE METHODS EACH ONE TAKES AND WHAT EACH METHOD NEEDS.
 #:
 #: An allow-list, not «any path that looks harmless»: what is behind these
 #: routes sets up a cash register and hands documents to the tax service, and
@@ -510,45 +524,48 @@ _REGISTER_ID = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 #: The list covers both tills: Petshandler's registration and shift routes and
 #: FitStudioCRM's `PATCH` on a register (FC-844 — the verb its admin's own api
 #: client speaks). A method a till does not have simply never arrives.
-_FISCAL_ROUTES: tuple[tuple[str, frozenset[str]], ...] = (
+_FISCAL_ROUTES: tuple[tuple[str, dict[str, str]], ...] = (
     # The registers of this computer and what state each one is in.
-    ("", frozenset({"GET"})),
+    ("", {"GET": OPEN}),
     # What the tax service has registered for the owner of a key.
-    ("/lookup", frozenset({"POST"})),
+    ("/lookup", {"POST": OPEN}),
     # Add a register; save or remove one by its id.
-    ("/registers", frozenset({"POST"})),
-    (rf"/registers/{_REGISTER_ID}", frozenset({"PUT", "PATCH", "DELETE"})),
+    ("/registers", {"POST": OPEN}),
+    (rf"/registers/{_REGISTER_ID}", {"PUT": OPEN, "PATCH": OPEN, "DELETE": PAIRED}),
     # The cashier's key: opened and kept here, then checked against the
-    # tax service's own list.
-    ("/cashier-key/prepare", frozenset({"POST"})),
-    (rf"/registers/{_REGISTER_ID}/cashier-key/check", frozenset({"POST"})),
+    # tax service's own list (the check signs its request with the key).
+    ("/cashier-key/prepare", {"POST": OPEN}),
+    (rf"/registers/{_REGISTER_ID}/cashier-key/check", {"POST": PAIRED}),
     # The right to work offline, and which machine the РРО is held for.
-    (rf"/registers/{_REGISTER_ID}/grant", frozenset({"POST"})),
-    (rf"/registers/{_REGISTER_ID}/device", frozenset({"POST"})),
+    (rf"/registers/{_REGISTER_ID}/grant", {"POST": PAIRED}),
+    (rf"/registers/{_REGISTER_ID}/device", {"POST": PAIRED}),
     # Closing an offline session: hand its documents over, or drop a test
     # session the tax service refuses for good.
-    (rf"/registers/{_REGISTER_ID}/return-online", frozenset({"POST"})),
-    (rf"/registers/{_REGISTER_ID}/discard-test-session", frozenset({"POST"})),
+    (rf"/registers/{_REGISTER_ID}/return-online", {"POST": PAIRED}),
+    (rf"/registers/{_REGISTER_ID}/discard-test-session", {"POST": PAIRED}),
     # The shift of a register (Petshandler).
-    (rf"/registers/{_REGISTER_ID}/shift", frozenset({"POST"})),
-    (rf"/registers/{_REGISTER_ID}/shift/close", frozenset({"POST"})),
+    (rf"/registers/{_REGISTER_ID}/shift", {"POST": PAIRED}),
+    (rf"/registers/{_REGISTER_ID}/shift/close", {"POST": PAIRED}),
     # Registering a РРО with the tax service (Petshandler).
-    (rf"/registers/{_REGISTER_ID}/registration", frozenset({"GET", "PUT"})),
-    (rf"/registers/{_REGISTER_ID}/registration/payer", frozenset({"POST"})),
-    (rf"/registers/{_REGISTER_ID}/registration/submit", frozenset({"POST"})),
-    (rf"/registers/{_REGISTER_ID}/registration/receipt", frozenset({"POST"})),
-    (rf"/registers/{_REGISTER_ID}/registration/refresh", frozenset({"POST"})),
+    (rf"/registers/{_REGISTER_ID}/registration", {"GET": OPEN, "PUT": OPEN}),
+    (rf"/registers/{_REGISTER_ID}/registration/payer", {"POST": PAIRED}),
+    (rf"/registers/{_REGISTER_ID}/registration/submit", {"POST": PAIRED}),
+    (rf"/registers/{_REGISTER_ID}/registration/receipt", {"POST": PAIRED}),
+    (rf"/registers/{_REGISTER_ID}/registration/refresh", {"POST": PAIRED}),
+    # Forget a submission the cabinet never answered: it is what keeps the
+    # same document from being sent twice (Petshandler).
+    (rf"/registers/{_REGISTER_ID}/registration/submissions/{_SUBMISSION_ID}", {"DELETE": PAIRED}),
 )
 
 #: The same list compiled once; `fullmatch` everywhere, so a path with
 #: anything appended to it is a different path.
-_FISCAL_ALLOWED: tuple[tuple["re.Pattern[str]", frozenset[str]], ...] = tuple(
+_FISCAL_ALLOWED: tuple[tuple["re.Pattern[str]", dict[str, str]], ...] = tuple(
     (re.compile(pattern), methods) for pattern, methods in _FISCAL_ROUTES
 )
 
 
-def _fiscal_route_allowed(method: str, path: str) -> bool:
-    """Whether this method and path are one of the register routes above.
+def _fiscal_route_need(method: str, path: str) -> Optional[str]:
+    """What this register route needs (OPEN or PAIRED); None when it is not one.
 
     The same guard that stands where the path is pasted into the service's URL
     runs here first, so a path that would have to be normalised is refused
@@ -557,11 +574,57 @@ def _fiscal_route_allowed(method: str, path: str) -> bool:
     try:
         safe_fiscal_path(path)
     except ValueError:
-        return False
-    return any(
-        method in methods and pattern.fullmatch(path)
-        for pattern, methods in _FISCAL_ALLOWED
+        return None
+    for pattern, methods in _FISCAL_ALLOWED:
+        if method in methods and pattern.fullmatch(path):
+            return methods[method]
+    return None
+
+
+#: Calls the log-only mode let through without a pairing, already logged once
+#: (route template, origin, reason); capped like the origin refusals.
+_WOULD_REFUSE_LOGGED: set[tuple[str, str, str]] = set()
+_WOULD_REFUSE_LIMIT = 256
+
+
+def _route_template(method: str, path: str) -> str:
+    """The route as the list names it, with no ids: what the log may show."""
+    for pattern, methods in _FISCAL_ROUTES:
+        if method in methods and re.fullmatch(pattern, path):
+            return f"{method} /fiscal{pattern.replace(_REGISTER_ID, '{id}')}"
+    return f"{method} /fiscal"
+
+
+def _require_pairing(request: Request, product: str, path: str) -> None:
+    """Refuse a signing or destructive call from a browser that is not paired.
+
+    Runs before the body is read and before anything is forwarded. With the
+    strict checks off (until release 3.0.0) it logs once what it would refuse
+    and lets the call through: app builds released before pairing send no
+    pairing at all.
+    """
+    origin = request.headers.get("origin")
+    verdict = request.app.state.fiscal_pairings.check(
+        request.headers.get(fiscal_pairing.HEADER), product, origin,
     )
+    if verdict.refusal is None:
+        return
+    route = _route_template(request.method, path)
+    shown_origin = (origin or "<none>")[:100]
+    if request.app.state.strict_checks:
+        log.warning(
+            "offline fiscal: refused %s (%s) from %s: %s (pairing %s)",
+            route, product, shown_origin, verdict.reason, verdict.pairing_id or "-",
+        )
+        raise HTTPException(status_code=403, detail=verdict.refusal)
+    key = (route, shown_origin, verdict.reason)
+    if key not in _WOULD_REFUSE_LOGGED and len(_WOULD_REFUSE_LOGGED) < _WOULD_REFUSE_LIMIT:
+        _WOULD_REFUSE_LOGGED.add(key)
+        log.warning(
+            "offline fiscal: would refuse %s (%s) from %s: %s (pairing %s); forwarded, "
+            "the strict checks are off — logged once per route, page and reason",
+            route, product, shown_origin, verdict.reason, verdict.pairing_id or "-",
+        )
 
 
 def _require_registers(product: str) -> None:
@@ -604,9 +667,12 @@ async def fiscal(path: str, request: Request) -> Response:
     if not offline_state.active_appid(product):
         log.warning("offline fiscal: refused, %s offline mode is not on here", product)
         raise HTTPException(status_code=409, detail={"code": "offline_not_active", "message": "Офлайн-режим на цьому комп'ютері не увімкнено."})
-    if not _fiscal_route_allowed(request.method, path):
+    need = _fiscal_route_need(request.method, path)
+    if need is None:
         log.warning("offline fiscal: refused %s %r — not a register route", request.method, path)
         raise HTTPException(status_code=400, detail={"code": "bad_request", "message": "Некоректний запит."})
+    if need == PAIRED:
+        _require_pairing(request, product, path)
     if request.method in ("POST", "PUT", "PATCH"):
         try:
             body = await _capped_body(request)
@@ -627,3 +693,123 @@ async def fiscal(path: str, request: Request) -> Response:
         )
     log.info("offline fiscal %s %s (%s): %s", request.method, path or "/", product, status)
     return Response(content=answer, status_code=status, media_type="application/json")
+
+
+# ---- PET-1728: pairing a browser for fiscal signing -------------------------
+
+
+async def _own_page_only(request: Request) -> None:
+    """Refuse everything but the manager's own page (approve, refuse, revoke).
+
+    The broad page list does not apply here: a listed page asks for a pairing,
+    and only the page served by this manager may grant one.
+    """
+    if own_page(
+        request.headers.get("origin"),
+        request.headers.get("host"),
+        request.headers.get("sec-fetch-site"),
+        request.method,
+    ):
+        return
+    log.warning(
+        "offline pairing: refused %s %s — not the manager's own page (Origin %r, Sec-Fetch-Site %r)",
+        request.method, request.url.path,
+        (request.headers.get("origin") or "<none>")[:100], request.headers.get("sec-fetch-site"),
+    )
+    raise HTTPException(status_code=403, detail={
+        "code": "own_page_only",
+        "message": "Цю дію можна виконати лише на сторінці Девайс менеджера на цьому комп'ютері.",
+    })
+
+
+def _pairings(request: Request) -> fiscal_pairing.FiscalPairings:
+    return request.app.state.fiscal_pairings
+
+
+@router.post("/pairing")
+async def request_pairing(request: Request) -> dict:
+    """A product page asks to pair this browser; the person approves the code here.
+
+    Body: `{label, verifier}` — the verifier is the SHA-256 (hex) of a secret
+    the browser made and keeps; the secret itself never comes here.
+    """
+    try:
+        payload = await _capped_json(request)
+    except _BodyTooLarge as e:
+        raise _refuse_too_large(request, str(e))
+    if not isinstance(payload, dict):
+        log.warning("offline pairing refused: the body is not an object")
+        raise HTTPException(status_code=400, detail={"code": "bad_request", "message": "Некоректний запит."})
+    product = _product(request, payload)
+    _require_registers(product)
+    origin = request.headers.get("origin")
+    if not pairing_page(origin, request.app.state.pairing_pages, request.app.state.allow_local_pairing):
+        log.warning("offline pairing refused: %r is not a product page", (origin or "<none>")[:100])
+        raise HTTPException(status_code=403, detail={
+            "code": "fiscal_pairing_origin_not_allowed",
+            "message": "Підтвердження доступу можна запросити лише зі сторінки застосунку.",
+        })
+    try:
+        pending = _pairings(request).request(product, origin, payload.get("label"), payload.get("verifier"))
+    except fiscal_pairing.PairingRefused as e:
+        log.warning("offline pairing refused for %s from %s: %s", product, origin, e.detail["code"])
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    return {"id": pending.id, "code": pending.code, "expiresIn": fiscal_pairing.PENDING_TTL_S}
+
+
+@router.get("/pairing/{request_id}")
+async def pairing_state(request_id: str, request: Request) -> dict:
+    """pending / approved / refused / expired — for the page that asked only."""
+    state = _pairings(request).request_state(request_id, request.headers.get("origin") or "")
+    if state is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "fiscal_pairing_request_gone",
+            "message": "Запит не знайдено або його час вичерпано.",
+        })
+    return {"status": state}
+
+
+@router.api_route("/pairing-requests", methods=["GET", "POST"], dependencies=[Depends(_own_page_only)])
+async def pairing_requests(request: Request) -> dict:
+    return {"requests": _pairings(request).waiting()}
+
+
+@router.post("/pairing/{request_id}/approve", dependencies=[Depends(_own_page_only)])
+async def approve_pairing(request_id: str, request: Request) -> dict:
+    try:
+        return {"pairing": _pairings(request).approve(request_id).public()}
+    except fiscal_pairing.PairingRefused as e:
+        log.warning("offline pairing: approve of %s refused: %s", request_id[:64], e.detail["code"])
+        raise HTTPException(status_code=e.status, detail=e.detail)
+
+
+@router.post("/pairing/{request_id}/refuse", dependencies=[Depends(_own_page_only)])
+async def refuse_pairing(request_id: str, request: Request) -> dict:
+    try:
+        _pairings(request).refuse(request_id)
+    except fiscal_pairing.PairingRefused as e:
+        log.warning("offline pairing: refusal of %s not applied: %s", request_id[:64], e.detail["code"])
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    return {"ok": True}
+
+
+@router.api_route("/pairings", methods=["GET", "POST"], dependencies=[Depends(_own_page_only)])
+async def list_pairings(request: Request) -> dict:
+    return {"pairings": _pairings(request).pairings()}
+
+
+@router.delete("/pairings/{pairing_id}", dependencies=[Depends(_own_page_only)])
+async def revoke_pairing(pairing_id: str, request: Request) -> dict:
+    if not _pairings(request).revoke(pairing_id):
+        log.warning("offline pairing: revoke of unknown pairing %s", pairing_id[:64])
+        raise HTTPException(status_code=404, detail={
+            "code": "fiscal_pairing_unknown_id", "message": "Підтвердження доступу не знайдено.",
+        })
+    return {"ok": True}
+
+
+@router.delete("/pairings", dependencies=[Depends(_own_page_only)])
+async def revoke_all_pairings(request: Request) -> dict:
+    """Revoke every pairing, or every pairing of `?product=` when it is given."""
+    product = _product(request) if request.query_params.get("product") else None
+    return {"removed": _pairings(request).forget_product(product)}

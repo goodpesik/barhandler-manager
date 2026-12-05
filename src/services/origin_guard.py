@@ -75,6 +75,43 @@ class OriginPolicy:
         )
 
 
+#: A page served from this machine: a dev server, the offline till, another
+#: program's local web UI. Allowed to call the manager, but never to pair for
+#: fiscal signing unless the install says so (local development).
+_LOCAL_PAGE = re.compile(r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?")
+
+
+def own_page(origin: Optional[str], host: Optional[str], fetch_site: Optional[str], method: str) -> bool:
+    """Whether the request comes from the manager's own page and nothing else.
+
+    Narrower than `OriginPolicy.allows`: no listed page, no localhost on
+    another port, no caller without an Origin. The Origin must name exactly the
+    host and port the request went to (the Host guard holds that to this
+    machine). A browser omits Origin on a same-origin GET, so a GET may prove
+    itself with `Sec-Fetch-Site: same-origin` instead, which a page on another
+    origin cannot send; a request that changes anything must carry the Origin.
+    A `Sec-Fetch-Site` other than same-origin refuses in every case.
+    """
+    if fetch_site is not None and fetch_site != "same-origin":
+        return False
+    if origin is None:
+        return method == "GET" and fetch_site == "same-origin"
+    return _same_origin(origin, host)
+
+
+def pairing_page(origin: Optional[str], product_pages: "re.Pattern[str]", allow_local: bool) -> bool:
+    """Whether a page may ask to pair for fiscal signing.
+
+    Our products' admin pages only; a page on this machine only when the
+    install allows it (`server.allow_local_pairing`, local development).
+    """
+    if origin is None:
+        return False
+    if product_pages.fullmatch(origin):
+        return True
+    return allow_local and _LOCAL_PAGE.fullmatch(origin) is not None
+
+
 def _same_origin(origin: str, host: Optional[str]) -> bool:
     """Whether the Origin names exactly the host and port the request went to."""
     if not host:
