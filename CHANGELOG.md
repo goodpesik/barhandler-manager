@@ -13,6 +13,11 @@ block in the same PR that bumps `VERSION`.
 
 ## [Unreleased]
 
+### Security
+- Registration of a terminal or a network printer by address (`POST /terminal/register-manual`, `POST /devices/register-manual`) accepts only an address of the local network: IPv4 private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), IPv4 link-local (169.254.0.0/16) and IPv6 unique local addresses (fc00::/7). Any other address is refused with HTTP 422, `detail.code` `device_address_not_local`. A host name is accepted when every address it resolves to is local, and the device is saved at the resolved address.
+- Device discovery scans only local subnets in the private ranges.
+- A terminal registered again with another address, protocol or default merchant is written to the log as a warning.
+
 ### Fixed
 - Printec: a card payment on a PUMB Printec terminal no longer fails as «terminal unavailable» while the terminal waits for the card. The terminal's confirmation of the payment request is accepted with the numbering the terminal uses.
 - Printec: any failure after the payment request reached the terminal now interrupts the operation on the terminal (BREAK), so the terminal does not take a card for a sale the register treats as failed.

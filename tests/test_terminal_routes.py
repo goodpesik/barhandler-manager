@@ -252,6 +252,42 @@ def test_register_manual_keeps_a_kind_named_against_the_scan(
     assert response.json()["terminal"]["kind"] == "generic_ssi"
 
 
+@pytest.mark.parametrize("url, body, listing, key", [
+    ("/terminal/register-manual", {"host": "93.184.216.34", "port": 3000, "kind": "mono_pos"},
+     "/terminal", "terminals"),
+    ("/devices/register-manual", {"host": "100.64.3.7", "port": 9100, "kind": "receipt"},
+     "/devices", "printers"),
+])
+def test_a_device_off_the_local_network_is_not_registered(
+    client: TestClient, auth_headers: dict, url: str, body: dict, listing: str, key: str,
+) -> None:
+    response = client.post(url, headers=auth_headers, json=body)
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "device_address_not_local"
+    assert detail["message"]
+    assert client.get(listing, headers=auth_headers).json()[key] == []
+
+
+@pytest.mark.parametrize("url, body", [
+    ("/terminal/register-manual", {"host": "pos.lan", "port": 3000, "kind": "mono_pos"}),
+    ("/devices/register-manual", {"host": "pos.lan", "port": 9100, "kind": "receipt"}),
+])
+def test_a_device_named_by_host_name_is_stored_at_the_resolved_address(
+    client: TestClient, auth_headers: dict, url: str, body: dict,
+) -> None:
+    def resolve(host, port, type=0):  # noqa: A002 — getaddrinfo's own name
+        return [(2, 1, 6, "", ("192.168.7.40", port))]
+
+    with patch("src.services.device_address.socket.getaddrinfo", resolve):
+        response = client.post(url, headers=auth_headers, json=body)
+
+    assert response.status_code == 200, response.text
+    stored = next(iter(response.json().values()))
+    assert stored["descriptor"]["network"]["host"] == "192.168.7.40"
+
+
 def test_register_manual_rejects_bad_port(
     client_with_terminal: TestClient, auth_headers: dict,
 ) -> None:

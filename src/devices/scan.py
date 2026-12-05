@@ -23,6 +23,7 @@ import usb.core
 import usb.util
 
 from src.devices import win_queue
+from src.services.device_address import is_local_device_network
 from src.models.printer import (
     NetworkAddress,
     PrinterDescriptor,
@@ -448,6 +449,22 @@ def _local_subnets() -> list[ipaddress.IPv4Network]:
     return out
 
 
+def _sweepable(subnets: list, what: str) -> list:
+    """The subnets a sweep may cover: only the shop's own network.
+
+    An interface can sit on a public or carrier-grade NAT (100.64.0.0/10)
+    address, a phone on mobile data for one; its /24 is other people's
+    devices, and a device found there could then be registered by id.
+    """
+    kept = [sn for sn in subnets if is_local_device_network(sn)]
+    for sn in subnets:
+        if sn not in kept:
+            logger.warning(
+                "%s: subnet %s is not a private network and is not swept", what, sn,
+            )
+    return kept
+
+
 def _probe_tcp(host: str, port: int, timeout: float = 0.3) -> bool:
     """True iff `host:port` accepts a TCP connect within `timeout`.
 
@@ -545,7 +562,7 @@ def _discover_lan_scan(timeout: float = 0.3) -> list[PrinterDescriptor]:
     (`RAW_PRINT_PORTS`, 9100–9102). Concurrent so the full sweep finishes in
     roughly `timeout` seconds, not hosts×ports×timeout."""
     subnet = _local_subnet()
-    if subnet is None:
+    if subnet is None or not _sweepable([subnet], "printer LAN scan"):
         return []
     hosts = [str(h) for h in subnet.hosts()]
     found: list[PrinterDescriptor] = []
@@ -792,7 +809,7 @@ def discover_network_terminals(
         port_adapters = _terminal_port_adapters()
     scan_ports = list(port_adapters.keys())
 
-    subnets = _local_subnets()
+    subnets = _sweepable(_local_subnets(), "terminal discovery")
     if not subnets:
         logger.warning(
             "terminal discovery: could not detect any local subnet — no "

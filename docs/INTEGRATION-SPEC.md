@@ -283,6 +283,14 @@ profile (e.g. `P0006366`), required only when the terminal is set up for
 several bank hosts. `GET /terminal/{id}/merchants` returns that profile as the
 only merchant; a `merchant_id` sent with a charge or refund overrides it.
 
+Registration by address — of a terminal of any kind and of a network printer
+(`POST /devices/register-manual`) — accepts only an address of the local
+network: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 or an IPv6
+unique local address (fc00::/7). Any other address is refused with HTTP 422,
+`detail.code` `device_address_not_local` and a `detail.message` to show. A host
+name is accepted when every address it resolves to is local; the device is
+saved at the resolved address.
+
 | Operation | Request | Notes |
 |---|---|---|
 | `POST /terminal/charge` | `amount_kopecks`, `currency`, `transaction_uid` | result `ok` / `declined` / `cancelled`; `invoice_num` is the terminal receipt number |

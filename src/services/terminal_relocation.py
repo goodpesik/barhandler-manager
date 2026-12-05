@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, Optional
 
 from src.devices.terminal_registry import TerminalRegistry
+from src.services.device_address import is_local_device_ip
 from src.models.terminal import TerminalDescriptor, TerminalTransport
 
 logger = logging.getLogger(__name__)
@@ -46,12 +47,6 @@ PAYMENT_LOOKUP_DEADLINE_S = 20.0
 #: a sweep that short would rarely reach the probes.
 MIN_PAYMENT_SWEEP_S = 4.0
 
-#: The only networks a registration may be moved into (RFC 1918). A public
-#: or carrier-grade NAT (100.64.0.0/10) address is never a terminal of the
-#: shop's own network, and an answer from there is not trusted with money.
-PRIVATE_NETWORKS = tuple(
-    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
-)
 
 OUTCOME_MOVED = "moved"
 OUTCOME_UNCHANGED = "unchanged"
@@ -103,7 +98,7 @@ def refusal_reason(
 ) -> Optional[str]:
     """Why the registration may not move to `candidate`, or None if it may.
 
-    A move is allowed into a private (RFC 1918) address in the /24 of the
+    A move is allowed into a private address (`device_address`) in the /24 of the
     stored address or of a local interface, and into the loopback only from
     a loopback address (a terminal emulator on this machine). A model or
     kind the protocol reports must be the stored one.
@@ -115,12 +110,13 @@ def refusal_reason(
     if host.is_loopback:
         address_allowed = stored_host.is_loopback
     else:
+        # A public or carrier-grade NAT (100.64.0.0/10) address is never a
+        # terminal of the shop's own network, and an answer from there is not
+        # trusted with money: the same rule as a manual registration.
         neighbourhoods = [ipaddress.ip_network(f"{stored_host}/24", strict=False)]
         neighbourhoods.extend(local_subnets)
-        address_allowed = any(
-            host in net
-            for net in neighbourhoods
-            if any(net.subnet_of(private) for private in PRIVATE_NETWORKS)
+        address_allowed = is_local_device_ip(host, allow_loopback=False) and any(
+            host in net for net in neighbourhoods
         )
     if not address_allowed:
         return (

@@ -32,6 +32,7 @@ from src.models.terminal import (
     TerminalRegistrationRequest,
 )
 from src.services import work_journal
+from src.services.device_address import checked_device_host
 from src.services.charge_claim import (
     STATE_DONE,
     STATE_UNRESOLVED,
@@ -748,10 +749,14 @@ async def register_manual(payload: ManualTerminalRequest, request: Request) -> d
     """Skip discovery and register a terminal directly by IP/port.
     Needed when the LAN scan can't reach the terminal (planet's mobile
     hotspot, carrier CGNAT, VLAN). Returns the same shape as
-    /terminal/register so the dashboard can refresh in one call."""
+    /terminal/register so the dashboard can refresh in one call.
+
+    Only an address of the shop's own network is accepted, and a host name
+    is stored as the address it resolved to (`device_address`)."""
+    host = await checked_device_host(payload.host, payload.port, "terminal")
     registry = _registry(request)
     descriptor = registry.add_manual_descriptor(
-        host=payload.host,
+        host=host,
         port=payload.port,
         kind=payload.kind,
         label=payload.label,
