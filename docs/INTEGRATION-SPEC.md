@@ -106,6 +106,70 @@ When the queue state cannot be read (spooler call fails, or no answer within
 registration matching the role implied by the endpoint
 (`/print/kitchen` → first `kind=kitchen`, others → first `kind=receipt`).
 
+## Fiscal signing pairing
+
+The register routes under `/offline/fiscal…` that sign with the shop's key or
+remove data need a pairing of the calling browser, approved by a person on the
+manager's own page (`http://localhost:9999`). The rest of the register routes
+(list, add/save/PATCH a register, `cashier-key/prepare`, GET/PUT
+registration) need only `X-Api-Key` and an allowed page, as before.
+
+Routes that need a pairing (`?product=` as for every register route):
+
+| Method | Path below `/offline/fiscal` |
+|---|---|
+| `POST` | `/lookup` |
+| `DELETE` | `/registers/{id}` |
+| `POST` | `/registers/{id}/cashier-key/check` |
+| `POST` | `/registers/{id}/grant` |
+| `POST` | `/registers/{id}/device` |
+| `POST` | `/registers/{id}/return-online` |
+| `POST` | `/registers/{id}/discard-test-session` |
+| `POST` | `/registers/{id}/shift` |
+| `POST` | `/registers/{id}/shift/close` |
+| `POST` | `/registers/{id}/registration/payer` |
+| `POST` | `/registers/{id}/registration/submit` |
+| `POST` | `/registers/{id}/registration/receipt` |
+| `POST` | `/registers/{id}/registration/refresh` |
+| `DELETE` | `/registers/{id}/registration/submissions/{uid}` |
+
+Pairing, from the app:
+
+1. Make a secret of 32 random bytes in the browser (`crypto.getRandomValues`),
+   encoded as base64url without padding (43 characters). Keep it in
+   `localStorage` under `fiscalPairing:<product>` together with the pairing id.
+2. `POST /offline/pairing?product=<product>` with `X-Api-Key` and body
+   `{"label": "<up to 60 characters, e.g. the till or browser name>",
+   "verifier": "<SHA-256 of the secret's ASCII bytes, lowercase hex>"}`.
+   Answer `200 {"id", "code", "expiresIn"}`: `code` is 6 digits, the request
+   waits `expiresIn` seconds (300). Only the products' admin pages may ask
+   (403 `fiscal_pairing_origin_not_allowed` from any other page); at most 3
+   requests wait at once (429 `fiscal_pairing_too_many`), one per page: a new
+   request from the same page replaces its older one, which then reads
+   `expired`.
+3. Show the code and ask the person to open `http://localhost:9999` and
+   approve it there. Poll `GET /offline/pairing/{id}?product=<product>` from
+   the same page: `{"status": "pending" | "approved" | "refused" | "expired"}`;
+   404 `fiscal_pairing_request_gone` when the request is no longer known.
+4. On `approved`, send `X-Fiscal-Pairing: <id>.<secret>` on every route of the
+   table above. A pairing does not expire.
+
+Refusals of a route in the table (HTTP 403, `detail = {code, message}`, the
+message is Ukrainian text for the person):
+
+- `fiscal_pairing_required` — no header, or the call came from another page
+  than the one that paired: start the pairing.
+- `fiscal_pairing_unknown` — the pairing is not known here (revoked on the
+  manager page, removed when offline mode was switched off for the product,
+  or the manager was reinstalled): forget the stored pairing and pair again.
+
+Nothing is forwarded to the offline service on a refusal. A manager released
+before pairing answers `POST /offline/pairing` with 404 and no `detail.code`:
+call the routes without the header, as before. Until release 3.0.0 the
+manager logs a missing or wrong pairing and forwards the call; from 3.0.0 it
+refuses it (`server.enforce_strict_checks` in config.yaml overrides this per
+install).
+
 ## Discovery response (sample)
 
 ```json

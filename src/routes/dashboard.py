@@ -18,6 +18,9 @@ from src.models.printer import LABEL_HEIGHT_MM_RANGE, LABEL_WIDTH_MM_RANGE, RECE
 
 router = APIRouter()
 
+#: The page may not be framed by any other page (old and new header).
+FRAME_REFUSAL = {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'"}
+
 
 _HTML_TEMPLATE = r"""<!doctype html>
 <html lang="uk">
@@ -363,7 +366,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
         <span id="uplink-detected" class="muted">—</span>
       </label>
       <p id="uplink-hint" class="modal-desc" data-i18n="uplink_hint" style="margin-top:8px;">
-        Щоб активувати з'єднання, відкрий свій POS-додаток
+        Щоб активувати зʼєднання, відкрий свій POS-додаток
         (BarHandler / FitStudio / PetsHandler) у браузері — менеджер
         автоматично визначить tenant з домену клієнта.
       </p>
@@ -421,6 +424,13 @@ _HTML_TEMPLATE = r"""<!doctype html>
         <span data-i18n="offline_number_label">Номер каси</span>
         <span id="offline-number" class="muted">—</span>
       </label>
+      <!-- PET-1728 — the browsers allowed to sign for this till, revocable. -->
+      <div id="offline-pairings-block" style="display:none; margin-top:8px;">
+        <p class="modal-desc" data-i18n="pairings_title">Сторінки з дозволом на підпис фіскальних документів</p>
+        <table>
+          <tbody id="offline-pairings"></tbody>
+        </table>
+      </div>
       <p id="offline-hint" class="modal-desc" data-i18n="offline_hint" style="margin-top:8px;">Увімкнення офлайн-режиму: Petshandler → Налаштування → Інтеграції → Офлайн-режим → «Увімкнути офлайн-режим».</p>
       <div class="modal-actions">
         <button class="btn btn-default" data-i18n="btn_close" onclick="closeOfflineModal()">Закрити</button>
@@ -432,6 +442,19 @@ _HTML_TEMPLATE = r"""<!doctype html>
       </div>
     </div>
   </div>
+
+  <!-- PET-1728 — a product page asks to sign fiscal documents from this
+       computer; only this page can approve it. Shown while a request waits. -->
+  <section id="pairing-panel" style="display:none; border-color: var(--amber);">
+    <h2><span data-i18n="pairing_title">Запити на підпис фіскальних документів</span></h2>
+    <p class="modal-desc" data-i18n="pairing_desc">Сторінка застосунку просить дозволу підписувати фіскальні документи ключем закладу на цьому компʼютері. Підтвердьте запит, лише якщо код збігається з кодом на екрані застосунку.</p>
+    <table>
+      <thead>
+        <tr><th data-i18n="pairing_th_page">Сторінка</th><th data-i18n="offline_product_label">Продукт</th><th data-i18n="pairing_th_label">Опис</th><th data-i18n="pairing_th_code">Код</th><th data-i18n="th_actions">Дії</th></tr>
+      </thead>
+      <tbody id="pairing-requests"></tbody>
+    </table>
+  </section>
 
   <section id="logs-panel" style="display:none;">
     <h2>
@@ -543,7 +566,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       updated_label: "оновлено",
       btn_update: "⬆ Оновити",
       btn_uninstall: "🗑 Видалити менеджер",
-      uninstall_confirm: "Зняти менеджер пристроїв із цього комп'ютера?",
+      uninstall_confirm: "Зняти менеджер пристроїв із цього компʼютера?",
       uninstall_purge: "Видалити й налаштування разом із переліком пристроїв?\n\nСкасувати — лишити їх на місці.",
       uninstall_started: "Менеджер знімається",
       uninstall_error: "Не вдалося зняти: {err}",
@@ -580,6 +603,19 @@ _HTML_TEMPLATE = r"""<!doctype html>
       offline_hint_fitstudiocrm: "Увімкнення офлайн-режиму: FitStudioCRM → Налаштування → вкладка «Офлайн-режим» → «Увімкнути офлайн-режим».",
       offline_needs_pairing_fitstudiocrm: "потрібне повторне увімкнення у FitStudioCRM",
       offline_needs_update: "черга зупинена: потрібне оновлення Девайс менеджера",
+      pairing_title: "Запити на підпис фіскальних документів",
+      pairing_desc: "Сторінка застосунку просить дозволу підписувати фіскальні документи ключем закладу на цьому компʼютері. Підтвердьте запит, лише якщо код збігається з кодом на екрані застосунку.",
+      pairing_th_page: "Сторінка",
+      pairing_th_label: "Опис",
+      pairing_th_code: "Код",
+      pairing_approve: "Підтвердити",
+      pairing_refuse: "Відхилити",
+      pairing_approved: "Доступ підтверджено",
+      pairing_refused: "Запит відхилено",
+      pairings_title: "Сторінки з дозволом на підпис фіскальних документів",
+      pairing_revoke: "Скасувати дозвіл",
+      pairing_revoke_confirm: "Скасувати дозвіл на підпис фіскальних документів для цієї сторінки? Для подальшої роботи доступ потрібно буде підтвердити знову.",
+      pairing_revoked: "Дозвіл скасовано",
       uplink_badge_connected: "● підключено",
       mt_title: "Додати термінал вручну",
       mt_desc: "Резерв на випадок коли скан не побачив (CGNAT мобільного оператора, hotspot планшета з нестандартним subnet, окрема VLAN). IP терміналу дивись у його admin меню.",
@@ -630,7 +666,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       uplink_desc2: "і дозволяє підтримці запускати безпечні діагностичні команди (USB-сканування, перевірка мережі, перевірка терміналу, тест підключення). Без чутливих даних — api-key редактиться.",
       uplink_status_label: "Статус підключення",
       uplink_detected_label: "Виявлений клієнт",
-      uplink_hint: "Щоб активувати з'єднання, відкрий свій POS-додаток (BarHandler / FitStudio / PetsHandler) у браузері — менеджер автоматично визначить tenant з домену клієнта.",
+      uplink_hint: "Щоб активувати зʼєднання, відкрий свій POS-додаток (BarHandler / FitStudio / PetsHandler) у браузері — менеджер автоматично визначить tenant з домену клієнта.",
       btn_close: "Закрити",
       uplink_disable: "Вимкнути",
       uplink_enable: "Підключити",
@@ -759,6 +795,19 @@ _HTML_TEMPLATE = r"""<!doctype html>
       offline_hint_fitstudiocrm: "To switch offline mode on: FitStudioCRM → Settings → the «Offline mode» tab → «Enable offline mode».",
       offline_needs_pairing_fitstudiocrm: "needs to be switched on again in FitStudioCRM",
       offline_needs_update: "the queue is stopped: the Device Handler needs an update",
+      pairing_title: "Requests to sign fiscal documents",
+      pairing_desc: "An app page asks for permission to sign fiscal documents with the shop's key on this computer. Approve the request only if the code matches the code shown in the app.",
+      pairing_th_page: "Page",
+      pairing_th_label: "Description",
+      pairing_th_code: "Code",
+      pairing_approve: "Approve",
+      pairing_refuse: "Refuse",
+      pairing_approved: "Access approved",
+      pairing_refused: "Request refused",
+      pairings_title: "Pages allowed to sign fiscal documents",
+      pairing_revoke: "Revoke",
+      pairing_revoke_confirm: "Revoke this page's permission to sign fiscal documents? Access will have to be approved again to continue.",
+      pairing_revoked: "Permission revoked",
       uplink_badge_connected: "● connected",
       mt_title: "Add terminal manually",
       mt_desc: "A fallback for when the scan didn't find it (mobile operator CGNAT, a tablet hotspot on a non-standard subnet, a separate VLAN). Find the terminal's IP in its admin menu.",
@@ -1814,9 +1863,63 @@ _HTML_TEMPLATE = r"""<!doctype html>
          Petshandler's has its button in the app. */
       $("offline-sync").style.display = on && svc.running && offlineProduct !== "petshandler" ? "" : "none";
       $("offline-sync").disabled = false;
+      await renderOfflinePairings();
     } catch (e) {
       $("offline-status").innerHTML = "<span class='err-text'>" + escHtml(t("error_prefix", { err: e.message })) + "</span>";
     }
+  }
+
+  // ---- fiscal signing pairings (PET-1728) -----------------------------------
+
+  const PRODUCT_TITLES = { petshandler: "Petshandler", fitstudiocrm: "FitStudioCRM" };
+
+  /* Polled with every refresh; the panel shows only while a request waits.
+     POST, not GET: a browser always sends Origin on a POST, and these routes
+     answer the manager's own page only. */
+  async function refreshPairingRequests() {
+    let rows = [];
+    try { rows = (await api("POST", "/offline/pairing-requests", true)).requests || []; } catch (_) {}
+    $("pairing-panel").style.display = rows.length ? "" : "none";
+    $("pairing-requests").innerHTML = rows.map((r) =>
+      "<tr><td>" + escHtml(r.origin) + "</td><td>" + escHtml(PRODUCT_TITLES[r.product] || r.product) +
+      "</td><td>" + escHtml(r.label || "—") + "</td><td><code>" + escHtml(r.code) + "</code></td><td>" +
+      "<button class='btn btn-update' onclick='decidePairing(" + JSON.stringify(r.id) + ", true)'>" + escHtml(t("pairing_approve")) + "</button> " +
+      "<button class='btn btn-default' onclick='decidePairing(" + JSON.stringify(r.id) + ", false)'>" + escHtml(t("pairing_refuse")) + "</button>" +
+      "</td></tr>"
+    ).join("");
+  }
+
+  async function decidePairing(id, approve) {
+    try {
+      await api("POST", "/offline/pairing/" + encodeURIComponent(id) + (approve ? "/approve" : "/refuse"), true);
+      showToast(t(approve ? "pairing_approved" : "pairing_refused"), "ok", 5000);
+    } catch (e) {
+      showToast(t("error_prefix", { err: e.message }), "err", 8000);
+    }
+    await refreshPairingRequests();
+  }
+
+  async function renderOfflinePairings() {
+    let rows = [];
+    try { rows = (await api("POST", "/offline/pairings", true)).pairings || []; } catch (_) {}
+    rows = rows.filter((p) => p.product === offlineProduct);
+    $("offline-pairings-block").style.display = rows.length ? "" : "none";
+    $("offline-pairings").innerHTML = rows.map((p) =>
+      "<tr><td>" + escHtml(p.origin) + "</td><td>" + escHtml(p.label || "—") + "</td><td>" +
+      "<button class='btn btn-default' onclick='revokePairing(" + JSON.stringify(p.id) + ")'>" + escHtml(t("pairing_revoke")) + "</button>" +
+      "</td></tr>"
+    ).join("");
+  }
+
+  async function revokePairing(id) {
+    if (!confirm(t("pairing_revoke_confirm"))) return;
+    try {
+      await api("DELETE", "/offline/pairings/" + encodeURIComponent(id), true);
+      showToast(t("pairing_revoked"), "ok", 5000);
+    } catch (e) {
+      showToast(t("error_prefix", { err: e.message }), "err", 8000);
+    }
+    await renderOfflinePairings();
   }
 
   function closeOfflineModal() {
@@ -1979,6 +2082,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       refreshUninstallButton();
       refreshKeepAwakeButton();
       refreshOfflineButton();
+      refreshPairingRequests();
       $("status-dot").className = "dot ok";
       $("error-banner").className = "error-banner";
     } catch (e) {
@@ -2009,4 +2113,6 @@ async def dashboard(_request: Request) -> HTMLResponse:
         .replace("__LABEL_HEIGHT_MAX__", str(LABEL_HEIGHT_MM_RANGE[1]))
         .replace("__RECEIPT_PAPER_MM__", ", ".join(str(mm) for mm in RECEIPT_PAPER_WIDTHS_MM))
     )
-    return HTMLResponse(body)
+    # PET-1728 — fiscal signing is approved on this page, so no other page may
+    # show it inside a frame and steer a click onto «Підтвердити».
+    return HTMLResponse(body, headers=FRAME_REFUSAL)

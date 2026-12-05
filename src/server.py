@@ -30,6 +30,8 @@ from src.routes import (
 )
 from src.services.local_host_guard import LocalHostOnly
 from src.services.origin_guard import REFUSAL_DETAIL as ORIGIN_REFUSAL, OriginPolicy
+from src.services.cutover import strict_checks_enforced
+from src.services.fiscal_pairing import FiscalPairings
 from src.services.busy import BusyTracker, guard_critical
 from src.services.station_settings import StationSettings
 from src.services.offline_offer import OfflineOffer, offer_product
@@ -298,6 +300,12 @@ def create_app(config: dict) -> FastAPI:
     # config.yaml.
     firebase_sites = "|".join(re.escape(site) for site in OUR_FIREBASE_SITES)
     product_hosts = "|".join(re.escape(host) for host in OUR_PRODUCT_HOSTS)
+    # Our products' admin pages alone: the pages that may pair a browser for
+    # fiscal signing (PET-1728). Not operator-configurable, unlike the list.
+    product_pages = (
+        rf"https://({firebase_sites})\.(web\.app|firebaseapp\.com)"
+        rf"|https://({product_hosts})"
+    )
     cors_origin_regex = config["server"].get("cors_origin_regex") or (
         r"^("
         r"https?://localhost(:\d+)?"
@@ -306,8 +314,7 @@ def create_app(config: dict) -> FastAPI:
         # manager; without this its preflight got 400 and nothing printed.
         r"|https?://127\.0\.0\.1(:\d+)?"
         r"|capacitor://localhost"
-        rf"|https://({firebase_sites})\.(web\.app|firebaseapp\.com)"
-        rf"|https://({product_hosts})"
+        rf"|{product_pages}"
         r")$"
     )
     # NB: `allow_credentials=True` + `allow_headers=["*"]` is invalid
@@ -343,6 +350,17 @@ def create_app(config: dict) -> FastAPI:
     # The same list decides the CORS answer below and the server-side
     # refusal of every acting route (verify_origin), so the two never differ.
     origin_policy = OriginPolicy(cors_origins, cors_origin_regex)
+    # PET-1728 — the browsers paired for signing fiscal documents, and which
+    # pages may ask for a pairing (a page on this machine only when the
+    # install allows it, for local development).
+    app.state.fiscal_pairings = FiscalPairings(
+        path=Path(config["server"].get("fiscal_pairings_path", APP_DIR / "fiscal-pairings.json")),
+    )
+    app.state.pairing_pages = re.compile(product_pages)
+    app.state.allow_local_pairing = config["server"].get("allow_local_pairing") is True
+    # Refuse or only log a guarded call without a pairing: the switch shared
+    # by every check old app builds cannot pass (on from release 3.0.0).
+    app.state.strict_checks = strict_checks_enforced(config)
     _cors_logger.info(
         "CORS allowed_origins=%s allowed_regex=%r",
         cors_origins, cors_origin_regex,
