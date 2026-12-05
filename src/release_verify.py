@@ -175,7 +175,7 @@ def parse_signature(sig_bytes: bytes) -> tuple[str, bytes]:
         doc = json.loads(sig_bytes)
         key_id, sig_b64 = doc["key_id"], doc["sig"]
         sig = base64.b64decode(sig_b64, validate=True)
-    except (ValueError, KeyError, TypeError, binascii.Error) as e:
+    except (ValueError, KeyError, TypeError, binascii.Error, RecursionError) as e:
         raise ReleaseRejected(f"signature file is malformed: {type(e).__name__}") from None
     if not isinstance(key_id, str) or len(sig) != 64:
         raise ReleaseRejected("signature file is malformed: bad key_id or length")
@@ -197,6 +197,10 @@ def verify_signature(keys: Mapping[str, str], message: bytes, sig_bytes: bytes) 
 _STRICT_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+# A file name in a manifest: letters, digits, dot, dash, underscore; never
+# starts with a dot (no ".", "..", hidden names). No %, ?, #, slash or
+# backslash, so the name is safe both as a URL segment and as a local file.
+_FILE_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 
 
 def parse_version(s: str) -> tuple[int, int, int]:
@@ -219,10 +223,9 @@ def _is_int(value: object) -> bool:
 def _check_file_entry(name: str, entry: object, version: str) -> None:
     if not isinstance(entry, dict):
         raise ReleaseRejected(f"manifest file {name!r} is not an object")
-    path = entry.get("path")
-    prefix = f"releases/{version}/"
-    if not (isinstance(path, str) and path.startswith(prefix) and ".." not in path):
-        raise ReleaseRejected(f"manifest file {name!r} has a path outside {prefix}")
+    expected = f"releases/{version}/{name}"
+    if not (_FILE_NAME_RE.fullmatch(name) and entry.get("path") == expected):
+        raise ReleaseRejected(f"manifest file {name!r} has a path other than releases/{version}/<name>")
     if not _is_int(entry.get("size")):
         raise ReleaseRejected(f"manifest file {name!r} has no valid size")
     sha = entry.get("sha256")
@@ -234,7 +237,7 @@ def parse_manifest(manifest_bytes: bytes) -> dict:
     """Structural checks of a manifest whose signature already verified."""
     try:
         doc = json.loads(manifest_bytes)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ReleaseRejected("manifest is not valid JSON") from None
     if not isinstance(doc, dict) or doc.get("schema") != MANIFEST_SCHEMA:
         raise ReleaseRejected("manifest schema is not supported")

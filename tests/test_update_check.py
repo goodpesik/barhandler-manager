@@ -1,6 +1,7 @@
 import pytest
 
 from src.services.update_check import (
+    read_capped,
     UpdateChecker, is_newer, _parse_version, _strip_v,
 )
 
@@ -87,3 +88,36 @@ def test_rejected_manifest_leaves_no_update(tmp_path):
     asyncio.run(c.check_once())
     assert c.snapshot()["has_update"] is False
     assert not (tmp_path / "s.json").exists()
+
+
+class _ChunkedStream:
+    """aiohttp StreamReader stand-in: hands the body out in fixed chunks."""
+
+    def __init__(self, body: bytes, chunk: int):
+        self._body, self._chunk = body, chunk
+
+    async def read(self, n: int) -> bytes:
+        part = self._body[:min(n, self._chunk)]
+        self._body = self._body[len(part):]
+        return part
+
+
+def test_body_in_several_chunks_is_read_whole_and_the_cap_holds_across_chunks():
+    body = bytes(range(256)) * 40  # 10240 bytes
+    assert asyncio.run(read_capped(_ChunkedStream(body, 1000), 10240)) == body
+    assert asyncio.run(read_capped(_ChunkedStream(body, 1000), 10239)) is None
+
+
+def test_corrupt_state_file_does_not_lower_the_floor(tmp_path):
+    key, state = Key(), tmp_path / "update_state.json"
+    m = manifest_bytes(version="3.0.0", sequence=500)
+    asyncio.run(_checker(key, state, (m, key.sig_doc(m))).check_once())
+    state.write_text("{broken", encoding="utf-8")
+    old = manifest_bytes(version="3.1.0", sequence=499)
+    restarted = _checker(key, state, (old, key.sig_doc(old)))
+    assert restarted.last_sequence == 500
+    asyncio.run(restarted.check_once())
+    assert restarted.latest_version is None
+    (tmp_path / "update_state.json.bak").write_text('{"sequence": 7}', encoding="utf-8")
+    state.write_text('{"sequence": 500}', encoding="utf-8")
+    assert _checker(key, state, None).last_sequence == 500  # a stale mirror never wins

@@ -44,7 +44,7 @@ _MAX_MANIFEST_BYTES = 256 * 1024
 
 logger = logging.getLogger("update_check")
 
-__all__ = ["UpdateChecker", "is_newer", "manifest_url", "default_state_path"]
+__all__ = ["UpdateChecker", "is_newer", "manifest_url", "default_state_path", "read_capped"]
 
 
 def _strip_v(tag: str) -> str:
@@ -62,27 +62,72 @@ def default_state_path() -> Path:
     return APP_DIR / "update_state.json"
 
 
+def _mirror_path(path: Path) -> Path:
+    return path.with_name(path.name + ".bak")
+
+
+def _read_sequence_file(path: Path) -> Optional[int]:
+    """The stored sequence, or None when the file is missing or unusable
+    (logged at warning with the reason)."""
+    if not path.exists():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8")).get("sequence")
+    except (OSError, ValueError, AttributeError, RecursionError) as e:
+        logger.warning("update check: %s unreadable (%s), ignoring it", path.name, type(e).__name__)
+        return None
+    if not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+        logger.warning("update check: %s holds no valid sequence, ignoring it", path.name)
+        return None
+    return value
+
+
 def load_sequence(path: Optional[Path]) -> int:
-    """Last accepted manifest sequence; 0 when none was stored yet."""
-    if path is None or not path.exists():
-        return 0
-    try:
-        value = json.loads(path.read_text(encoding="utf-8")).get("sequence", 0)
-    except (OSError, ValueError, AttributeError) as e:
-        logger.warning("update check: stored sequence unreadable (%s), starting from 0", type(e).__name__)
-        return 0
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+    """Last accepted manifest sequence; 0 when none was stored yet.
 
-
-def save_sequence(path: Optional[Path], sequence: int) -> None:
+    The sequence is kept in two files (the state file and a `.bak` mirror)
+    and the higher readable one wins, so one corrupt or stale file never
+    lowers the floor. Only when both are unusable does the floor fall back
+    to 0, with a warning: refusing every manifest instead would block
+    updates on that machine forever, and the install/update paths still
+    refuse any version not newer than the installed one."""
     if path is None:
-        return
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text(json.dumps({"sequence": sequence}), encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError as e:
-        logger.warning("update check: cannot store manifest sequence (%s)", type(e).__name__)
+        return 0
+    stored = [v for v in (_read_sequence_file(path), _read_sequence_file(_mirror_path(path))) if v is not None]
+    if not stored and (path.exists() or _mirror_path(path).exists()):
+        logger.warning("update check: no usable stored sequence, rollback floor starts from 0")
+    return max(stored, default=0)
+
+
+def save_sequence(path: Optional[Path], sequence: int) -> bool:
+    """Write the sequence to the state file and its mirror; True when at
+    least one write landed."""
+    if path is None:
+        return True
+    saved = False
+    for target in (path, _mirror_path(path)):
+        tmp = target.with_name(target.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps({"sequence": sequence}), encoding="utf-8")
+            os.replace(tmp, target)
+            saved = True
+        except OSError as e:
+            logger.warning("update check: cannot store manifest sequence in %s (%s)", target.name, type(e).__name__)
+    return saved
+
+
+async def read_capped(stream, cap: int) -> Optional[bytes]:
+    """Read `stream` (aiohttp StreamReader-like: `read(n)` returns up to n
+    bytes, b"" at EOF) to the end; None as soon as it exceeds `cap` bytes."""
+    parts, total = [], 0
+    while True:
+        chunk = await stream.read(cap + 1 - total)
+        if not chunk:
+            return b"".join(parts)
+        total += len(chunk)
+        if total > cap:
+            return None
+        parts.append(chunk)
 
 
 class UpdateChecker:
@@ -114,6 +159,7 @@ class UpdateChecker:
         self._keys = keys
         self._state_path = state_path
         self.last_sequence = load_sequence(state_path)
+        self._stored_sequence = self.last_sequence
         self.verified_manifest: Optional[dict] = None
         self.latest_version: Optional[str] = None
         self.release_url: Optional[str] = None
@@ -155,9 +201,11 @@ class UpdateChecker:
         self.release_url = manifest.get("notes_url")
         self.release_published_at = manifest.get("published_at")
         self.checked_at = datetime.now(timezone.utc).isoformat()
-        if manifest["sequence"] > self.last_sequence:
-            self.last_sequence = manifest["sequence"]
-            save_sequence(self._state_path, self.last_sequence)
+        # The in-memory floor only rises; a failed save is retried on the
+        # next accepted manifest so the stored floor catches up.
+        self.last_sequence = max(self.last_sequence, manifest["sequence"])
+        if self.last_sequence > self._stored_sequence and save_sequence(self._state_path, self.last_sequence):
+            self._stored_sequence = self.last_sequence
         if self.has_update:
             logger.info(
                 "update available: current=%s latest=%s url=%s",
@@ -185,9 +233,12 @@ class UpdateChecker:
                                 "update check: %s returned %d", target.rsplit("/", 1)[-1], resp.status,
                             )
                             return None
-                        body = await resp.content.read(_MAX_MANIFEST_BYTES + 1)
-                        if len(body) > _MAX_MANIFEST_BYTES:
-                            logger.warning("update check: manifest rejected: response too large")
+                        body = await read_capped(resp.content, _MAX_MANIFEST_BYTES)
+                        if body is None:
+                            logger.warning(
+                                "update check: %s rejected: response larger than %d bytes",
+                                target.rsplit("/", 1)[-1], _MAX_MANIFEST_BYTES,
+                            )
                             return None
                         bodies.append(body)
         except Exception as e:

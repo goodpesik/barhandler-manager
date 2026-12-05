@@ -48,6 +48,41 @@ def test_signature_with_s_not_reduced_below_l_is_rejected():
     assert not rv.ed25519_verify(pub, msg, sig[:32] + s.to_bytes(32, "little"))
 
 
+def _y_encoding(y: int) -> bytes:
+    return y.to_bytes(32, "little")
+
+
+_IDENTITY = _y_encoding(1)  # the neutral point (x=0, y=1), canonical
+
+
+def test_non_canonical_y_at_or_above_p_is_rejected_for_a_and_r():
+    # With the neutral point as A, [S]B == R + [h]A reduces to [S]B == R, so
+    # these signatures verify for any message when A and R are canonical.
+    s = 5
+    r = rv._encode_point(rv._scalar_mult(s, rv._BASE))
+    sig = r + s.to_bytes(32, "little")
+    assert rv.ed25519_verify(_IDENTITY, b"m", sig)
+    assert not rv.ed25519_verify(_y_encoding(rv._P + 1), b"m", sig)  # A = neutral, y + p
+    zero = (0).to_bytes(32, "little")
+    assert rv.ed25519_verify(_IDENTITY, b"m", _IDENTITY + zero)
+    assert not rv.ed25519_verify(_IDENTITY, b"m", _y_encoding(rv._P + 1) + zero)  # R = neutral, y + p
+
+
+def test_a_or_r_not_on_the_curve_is_rejected():
+    y = next(y for y in range(2, 100) if rv._recover_x(y, 0) is None)
+    off_curve = _y_encoding(y)
+    assert rv._decode_point(off_curve) is None
+    seed, pub, msg, sig = (bytes.fromhex(x) for x in RFC8032_VECTORS[0])
+    assert not rv.ed25519_verify(off_curve, msg, sig)
+    assert not rv.ed25519_verify(pub, msg, off_curve + sig[32:])
+
+
+def test_signature_with_s_equal_to_l_is_rejected():
+    # S = L acts as S = 0: with A = R = neutral it would verify if accepted.
+    assert rv.ed25519_verify(_IDENTITY, b"m", _IDENTITY + (0).to_bytes(32, "little"))
+    assert not rv.ed25519_verify(_IDENTITY, b"m", _IDENTITY + rv._L.to_bytes(32, "little"))
+
+
 def test_manifest_signed_by_a_trusted_key_is_accepted():
     key, m = Key(), manifest_bytes()
     doc = rv.verify_manifest(m, key.sig_doc(m), key.table())
@@ -91,12 +126,31 @@ def test_no_downgrade_and_no_lower_sequence():
     assert rv.verify_manifest(m, sig, key.table(), installed_version="2.9.9", min_sequence=100)
 
 
-def test_signed_manifest_with_a_path_outside_its_release_folder_is_rejected():
+@pytest.mark.parametrize("name,path", [
+    ("install.sh", "stable/install.sh"),
+    ("install.sh", "releases/3.0.0/../2.0.0/install.sh"),
+    ("install.sh", "releases/3.0.0/%2e%2e/install.sh"),
+    ("install.sh", "releases/3.0.0/install.sh?x=1"),
+    ("install.sh", "releases/3.0.0/install.sh#x"),
+    ("install.sh", "releases/3.0.0\\install.sh"),
+    ("install.sh", "releases/3.0.0//install.sh"),
+    ("install.sh", "releases/3.0.0/./install.sh"),
+    ("install.sh", "releases/3.0.0/other.sh"),
+    ("..", "releases/3.0.0/.."),
+    ("a%2f", "releases/3.0.0/a%2f"),
+    ("a\\b", "releases/3.0.0/a\\b"),
+])
+def test_signed_manifest_file_path_must_be_exactly_its_release_folder_and_name(name, path):
     key = Key()
-    files = {"install.sh": {"path": "stable/install.sh", "size": 5, "sha256": "0" * 64}}
-    m = manifest_bytes(files=files)
-    with pytest.raises(ReleaseRejected, match="outside"):
+    m = manifest_bytes(files={name: {"path": path, "size": 5, "sha256": "0" * 64}})
+    with pytest.raises(ReleaseRejected, match="path other than"):
         rv.verify_manifest(m, key.sig_doc(m), key.table())
+
+
+def test_deeply_nested_signature_json_is_a_rejection_not_a_crash():
+    key = Key()
+    with pytest.raises(ReleaseRejected, match="malformed"):
+        rv.verify_manifest(manifest_bytes(), b"[" * 100000, key.table())
 
 
 def test_file_size_or_hash_mismatch_is_rejected(tmp_path):

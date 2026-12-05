@@ -18,7 +18,18 @@ update.
   `device-handler` and the expected channel, `sequence` not lower than the
   last accepted one. Verification runs in a worker thread.
 - The last accepted `sequence` is stored in `update_state.json` next to
-  `config.yaml`, so a replayed older manifest stays rejected after a restart.
+  `config.yaml` and in its mirror `update_state.json.bak`, so a replayed
+  older manifest stays rejected after a restart. On start the higher readable
+  value of the two wins; an unreadable or invalid file is ignored with a
+  warning. Only when both are unusable does the floor start from 0 again
+  (logged at warning); the install and update paths still refuse any version
+  not newer than the installed one. A failed save is retried on the next
+  accepted manifest.
+- Each listed file must have the path `releases/<version>/<name>`, where
+  `<name>` is its key in `files` and holds only letters, digits, `.`, `-`
+  and `_` (not starting with `.`); any other path rejects the manifest.
+- Manifest and signature are read to the end with a 256 KiB cap each; a
+  larger response is rejected.
 - A rejected manifest changes nothing: the reason is logged at warning
   (`release manifest rejected: ...`), the previous accepted values stay, and
   with none `has_update` stays `false`. An accepted one is logged at info
@@ -26,6 +37,11 @@ update.
 - The accepted manifest (immutable `releases/<version>/` paths, sizes and
   SHA-256 of every file) is kept as `UpdateChecker.verified_manifest` for the
   update paths, which check each downloaded file against it before use.
+- Rollback rule (for the rollback step of the release flow): a rollback
+  publishes the previous version's manifest re-signed with a new sequence
+  higher than every one published before. An old manifest is never
+  republished with its old sequence, because clients that accepted a later
+  one reject it.
 - Until the real public keys replace the placeholders in
   `src/release_keys.py`, every manifest is rejected (fail closed).
 
