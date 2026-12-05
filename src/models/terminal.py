@@ -123,7 +123,7 @@ PREVIOUS_HOSTS_KEPT = 8
 
 
 class RegistrationChange(BaseModel):
-    """One setting a manual re-registration changed. `field` is
+    """One setting a re-registration changed. `field` is
     "address", "protocol" or "default_merchant_id"; `from` / `to` are the
     values before and after (null when there was none)."""
 
@@ -137,9 +137,9 @@ class RegistrationChange(BaseModel):
 
 
 class RegisteredAgain(BaseModel):
-    """A terminal registered again by hand with a changed address,
-    protocol or default merchant, kept until someone acknowledges it.
-    `at` is ISO-8601 UTC."""
+    """A terminal registered again with a changed address, protocol or
+    default merchant, kept until someone acknowledges it. `at` is
+    ISO-8601 UTC (the latest re-registration)."""
 
     at: str
     changes: list[RegistrationChange]
@@ -169,8 +169,11 @@ class TerminalRegistration(BaseModel):
     # serial number, is the same device registered twice, and the device
     # list says so. Bounded by `PREVIOUS_HOSTS_KEPT`.
     registered_again: Optional[RegisteredAgain] = None
-    # ^ Set when the terminal is registered again by hand where card
-    # payments go differently; a later such re-registration replaces it,
+    # ^ Set when the terminal is registered again where card payments go
+    # differently. That includes the till's own Add after discovery found
+    # the terminal at a new address: the manager cannot tell it from an
+    # operator's re-registration, so it is shown either way. A later
+    # change is added to it (earliest "from", latest "to" per field);
     # POST /terminal/{id}/registered-again/ack clears it.
     merchants: list[MerchantBinding] = Field(default_factory=list)
     # ^ Snapshot of what's on the terminal at registration time, with
