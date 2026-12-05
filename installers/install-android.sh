@@ -176,6 +176,9 @@ rsync -a "${RSYNC_EXCLUDES[@]}" "$SRC_ROOT/" "$INSTALL_DIR/"
 for keep in config.yaml printers.json terminals.json; do
     [ -f "$TMP/$keep.bak" ] && cp -a "$TMP/$keep.bak" "$INSTALL_DIR/$keep"
 done
+# The channel chosen with --channel (or the beta installer's own), written
+# before the service starts so the manager reads it on boot.
+save_release_channel
 
 rm -rf "$TMP"
 

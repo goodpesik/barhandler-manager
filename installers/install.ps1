@@ -28,9 +28,13 @@
 
 .PARAMETER Force
     Reinstall / upgrade even if the manager is already running.
+
+.PARAMETER Channel
+    Release channel to follow: stable or beta. Default: env BHM_CHANNEL,
+    then the saved release_channel.txt, then the staged channel.
 #>
 
-param([switch]$Force)
+param([switch]$Force, [string]$Channel = '')
 
 $ErrorActionPreference = 'Stop'
 
@@ -55,8 +59,8 @@ $TaskName     = 'BarhandlerManager'
 # The download address and channel are filled in when the release is staged
 # (scripts/stage_installers.py). BHM_DOWNLOADS_BASE only moves WHERE files
 # come from; what is accepted is still decided by the signature.
-$ReleaseDefaultBase = '@@DOWNLOADS_BASE@@'
-$ReleaseChannel     = '@@RELEASE_CHANNEL@@'
+$ReleaseDefaultBase    = '@@DOWNLOADS_BASE@@'
+$ReleaseDefaultChannel = '@@RELEASE_CHANNEL@@'
 $ReleaseBase = if ($env:BHM_DOWNLOADS_BASE) { $env:BHM_DOWNLOADS_BASE } else { $ReleaseDefaultBase }
 
 # Windows PowerShell 5.1 on an older .NET may offer only TLS 1.0/1.1, which
@@ -73,7 +77,36 @@ function Die($msg)        { Write-Host "[x] $msg" -ForegroundColor Red; exit 1 }
 # Rule: nothing downloaded is unpacked or run before the verifier accepted
 # the signed manifest AND the file's size and SHA-256 named in it. Files
 # come from the immutable releases/<version>/ folder of the verified
-# manifest, never from the mutable stable/ aliases.
+# manifest, never from the mutable <channel>/ aliases.
+
+# The release channel to follow; sets $script:ReleaseChannel and
+# $script:ReleaseChannelFrom (arg, env, config or default). The first of:
+# Requested (-Channel), env BHM_CHANNEL (the manager and update.ps1 pass the
+# channel of the manifest they decided on), `release_channel:` in
+# Dir\config.yaml, Default (the staged channel). Only stable and beta exist;
+# any other name means stable. Copied into update.ps1 as is.
+function Resolve-ReleaseChannel {
+    param([string]$Requested, [string]$Dir, [string]$Default)
+    $want = "$Requested".Trim(); $from = 'arg'
+    if (-not $want) { $want = "$env:BHM_CHANNEL".Trim(); $from = 'env' }
+    if (-not $want) {
+        $from = 'config'
+        $cfg = Join-Path $Dir 'config.yaml'
+        if (Test-Path $cfg) {
+            $line = Get-Content $cfg -Encoding UTF8 | Where-Object { $_ -match '^release_channel:' } | Select-Object -First 1
+            if ($line) { $want = ($line -replace '^release_channel:', '' -replace '#.*$', '' -replace "[`"' ]", '').Trim() }
+        }
+    }
+    if (-not $want) { $want = $Default; $from = 'default' }
+    $want = "$want".ToLowerInvariant()
+    if ($want -ne 'stable' -and $want -ne 'beta') {
+        Write-Host "[!] unknown release channel '$want', using stable" -ForegroundColor Yellow
+        $want = 'stable'
+    }
+    $script:ReleaseChannel = $want
+    $script:ReleaseChannelFrom = $from
+}
+Resolve-ReleaseChannel -Requested $Channel -Dir $InstallDir -Default $ReleaseDefaultChannel
 
 # The verifier and the trusted key table, exactly as in src/release_verify.py
 # and src/release_keys.py; the staging step puts them in place of the two
@@ -110,8 +143,8 @@ function Get-VerifiedRelease {
     $ErrorActionPreference = 'Continue'
     $py = $Verify[0]
     $pyArgs = @($Verify | Select-Object -Skip 1)
-    $floorArgs = @()
-    if ($Floor) { $floorArgs = @('--not-older-than', $Floor) }
+    $floorArgs = @('--channel', $Channel)
+    if ($Floor) { $floorArgs += @('--not-older-than', $Floor) }
     if ("$env:BHM_MIN_SEQUENCE" -match '^[0-9]{1,18}$') { $floorArgs += @('--min-sequence', "$env:BHM_MIN_SEQUENCE") }
     if ("$env:BHM_EXPECT_MANIFEST_SHA256") { $floorArgs += @('--expect-sha256', "$env:BHM_EXPECT_MANIFEST_SHA256") }
     $manifest = Join-Path $Dir 'manifest.json'
@@ -283,6 +316,19 @@ if (-not (Test-Path $cfgDst)) {
 
 Remove-Item $Tmp -Recurse -Force
 
+# The channel chosen with -Channel (or the beta installer's own) goes into
+# config.yaml as `release_channel:`, for the manager (update check, Update
+# button) and update.ps1, before the service starts. A channel that came
+# from env (an update run) or config.yaml is left as saved.
+if ($ReleaseChannelFrom -eq 'arg' -or ($ReleaseChannelFrom -eq 'default' -and $ReleaseChannel -ne 'stable')) {
+    $cfgPath = Join-Path $InstallDir 'config.yaml'
+    $cfgLines = @()
+    if (Test-Path $cfgPath) { $cfgLines = @(Get-Content $cfgPath -Encoding UTF8 | Where-Object { $_ -notmatch '^release_channel:' }) }
+    $cfgLines += "release_channel: $ReleaseChannel"
+    [System.IO.File]::WriteAllLines($cfgPath, [string[]]$cfgLines, (New-Object System.Text.UTF8Encoding $false))
+    Write-Step "release channel saved: $ReleaseChannel"
+}
+
 # --- venv + deps ------------------------------------------------------
 $VenvDir = Join-Path $InstallDir '.venv'
 if (-not (Test-Path $VenvDir)) {
@@ -385,8 +431,12 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 $InstallDir = '__INSTALL_DIR__'
-$ReleaseChannel = '__RELEASE_CHANNEL__'
 $ReleaseBase = if ($env:BHM_DOWNLOADS_BASE) { $env:BHM_DOWNLOADS_BASE } else { '__RELEASE_BASE__' }
+__RESOLVE_RELEASE_CHANNEL__
+# The manager passes the channel of the manifest it decided on in
+# BHM_CHANNEL; a manual run reads config.yaml, then the channel this helper
+# was written for.
+Resolve-ReleaseChannel -Requested '' -Dir $InstallDir -Default '__RELEASE_CHANNEL__'
 __GET_VERIFIED_RELEASE__
 $Verify = @((Join-Path $InstallDir '.venv\Scripts\python.exe'), '-I', (Join-Path $InstallDir 'src\release_verify.py'))
 $Floor = ''
@@ -405,13 +455,16 @@ if (-not $file) {
 # Windows PowerShell 5.1 would read it in the ANSI code page.
 $code = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($file)).TrimStart([char]0xFEFF)
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+$env:BHM_CHANNEL = $ReleaseChannel
 & ([scriptblock]::Create($code)) -Force
 '@
 $GetVerifiedReleaseText = "function Get-VerifiedRelease {`n" + ${function:Get-VerifiedRelease}.ToString() + "`n}"
+$ResolveReleaseChannelText = "function Resolve-ReleaseChannel {`n" + ${function:Resolve-ReleaseChannel}.ToString() + "`n}"
 $UpdatePs1 = $UpdatePs1.Replace('__INSTALL_DIR__', $InstallDir.Replace("'", "''"))
 $UpdatePs1 = $UpdatePs1.Replace('__RELEASE_CHANNEL__', $ReleaseChannel)
 $UpdatePs1 = $UpdatePs1.Replace('__RELEASE_BASE__', $ReleaseDefaultBase)
 $UpdatePs1 = $UpdatePs1.Replace('__GET_VERIFIED_RELEASE__', $GetVerifiedReleaseText)
+$UpdatePs1 = $UpdatePs1.Replace('__RESOLVE_RELEASE_CHANNEL__', $ResolveReleaseChannelText)
 
 # Write the .ps1 helpers as UTF-8 *with BOM*. Their text is ASCII, but the
 # install path put into them may not be (user name); Windows PowerShell 5.1

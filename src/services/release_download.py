@@ -3,7 +3,7 @@ verified just now, always checked against that manifest before it is handed
 back.
 
 Order, every time:
-1. download `stable/manifest.json` + `.sig` and verify them with
+1. download `<channel>/manifest.json` + `.sig` and verify them with
    release_verify (trusted key, product/channel, version strictly newer than
    the installed one or a signed rollback above the floor, sequence not
    below the last accepted one);
@@ -64,22 +64,37 @@ async def verified_manifest(
 ) -> dict:
     """A freshly downloaded manifest that passed every acceptance rule for
     installing over `installed_version`, with the SHA-256 of its exact bytes
-    under MANIFEST_SHA256."""
+    under MANIFEST_SHA256. A beta machine reads beta and stable and gets the
+    highest installable version; the manifest's own `channel` says which one
+    it came from."""
     if keys is None:
         from src.release_keys import TRUSTED_KEYS as keys
-    fetched = await update_check.fetch_signed_manifest(downloads_base, channel)
-    if fetched is None:
-        reason = "release manifest could not be downloaded"
+    loop = asyncio.get_running_loop()
+    accepted, digests, reasons = [], {}, []
+    for source in update_check.channel_sources(channel):
+        fetched = await update_check.fetch_signed_manifest(downloads_base, source)
+        if fetched is None:
+            reasons.append(f"{source} release manifest could not be downloaded")
+            continue
+        check = functools.partial(
+            release_verify.verify_manifest, *fetched, keys,
+            channel=source, installed_version=installed_version, min_sequence=min_sequence,
+        )
+        try:
+            manifest = await loop.run_in_executor(None, check)
+        except ReleaseRejected as e:
+            reasons.append(str(e))
+            continue
+        accepted.append(manifest)
+        # Not a signed field: the digest of the bytes just verified, which
+        # the update route pins for the installer (BHM_EXPECT_MANIFEST_SHA256).
+        digests[id(manifest)] = release_verify.manifest_digest(fetched[0])
+    chosen = update_check.pick_manifest(accepted, installed_version, min_sequence)
+    if chosen is None:
+        reason = "; ".join(reasons) or "no release manifest accepted"
         logger.warning("release update refused: %s", reason)
         raise ReleaseRejected(reason)
-    check = functools.partial(
-        release_verify.verify_manifest, *fetched, keys,
-        channel=channel, installed_version=installed_version, min_sequence=min_sequence,
-    )
-    manifest = await asyncio.get_running_loop().run_in_executor(None, check)
-    # Not a signed field: the digest of the bytes just verified, which the
-    # update route pins for the installer (BHM_EXPECT_MANIFEST_SHA256).
-    return {**manifest, MANIFEST_SHA256: release_verify.manifest_digest(fetched[0])}
+    return {**chosen, MANIFEST_SHA256: digests[id(chosen)]}
 
 
 def _refuse_symlink(path: Path) -> None:

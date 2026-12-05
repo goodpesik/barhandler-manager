@@ -39,7 +39,9 @@ from src.services import work_journal as work_journal_service
 from src.services.charge_claim import ChargeClaims
 from src.services.terminals import printec
 from src.services.work_journal import WorkJournal
-from src.services.update_check import UpdateChecker, default_state_path as default_update_state_path
+from src.services.update_check import (
+    UpdateChecker, configured_channel as configured_update_channel, default_state_path as default_update_state_path,
+)
 from src.version import installed_version
 
 # Firebase Hosting sites our admin apps are deployed to (dev and production of
@@ -188,7 +190,9 @@ def create_app(config: dict) -> FastAPI:
 
         update_checker = UpdateChecker(
             current_version=current_version, state_path=default_update_state_path(),
+            channel=configured_update_channel(config),
         )
+        logger.info("update check: release channel %s", update_checker.channel)
         app.state.update_checker = update_checker
         update_task = asyncio.create_task(
             update_checker.run_forever(), name="update-check",

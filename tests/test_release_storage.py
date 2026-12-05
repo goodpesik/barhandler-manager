@@ -83,14 +83,14 @@ def test_aws_storage_refuses_every_key_outside_its_prefix(tmp_path):
     assert "s3://petshandler/device-handler/releases/2.3.0/" in calls[1]
 
 
-def _release(tmp_path, **manifest_extra):
+def _release(tmp_path, version="3.0.0", **manifest_extra):
     dist, signed = tmp_path / "dist", tmp_path / "signed"
     dist.mkdir()
     signed.mkdir()
     for name in ("device-handler-setup.exe", "install.sh", "barhandler-manager.tar.gz"):
         (dist / name).write_bytes(name.encode())
         (signed / f"{name}.sig").write_bytes(b"{}")
-    (signed / "manifest.json").write_bytes(manifest_bytes(version="3.0.0", sequence=700, **manifest_extra))
+    (signed / "manifest.json").write_bytes(manifest_bytes(version=version, sequence=700, **manifest_extra))
     (signed / "manifest.json.sig").write_bytes(b"sig")
     notes = tmp_path / "notes.html"
     notes.write_bytes(b"<p>notes</p>")
@@ -140,6 +140,54 @@ def test_prune_keeps_the_newest_ten_and_the_protected_ones():
     storage = FakeStorage(versions=versions)
     deleted = rs.prune(storage, keep=10, protect=["2.2.0"])
     assert deleted == ["2.1.0", "2.3.0", "2.4.0"]
+
+
+def test_beta_publish_writes_only_beta_and_its_release_folder(tmp_path):
+    stable = manifest_bytes(version="2.2.1", sequence=600)
+    storage = FakeStorage({"device-handler/stable/manifest.json": stable})
+    dist, signed, notes = _release(tmp_path, version="2.3.0-beta.1", channel="beta")
+    work = tmp_path / "work"
+    work.mkdir()
+    rs.publish(storage, "2.3.0-beta.1", dist, signed, notes, verify=lambda v: None, work=work, channel="beta")
+
+    assert not [e for e in storage.events if not e.startswith(("device-handler/beta/", "device-handler/releases/2.3.0-beta.1/"))]
+    assert "device-handler/beta/install.sh" in storage.events
+    assert storage.events[-2:] == ["device-handler/beta/manifest.json.sig", "device-handler/beta/manifest.json"]
+    assert storage.objects["device-handler/stable/manifest.json"] == stable
+
+
+@pytest.mark.parametrize("version,manifest_channel,channel", [
+    ("3.0.0", "beta", "beta"),                # a stable version is never a beta
+    ("3.0.0-beta.1", "beta", "stable"),       # a beta never reaches stable
+    ("3.0.0-beta.1", "stable", "beta"),       # signed for another channel
+])
+def test_publish_refuses_a_version_or_manifest_of_the_other_channel(tmp_path, version, manifest_channel, channel):
+    storage = FakeStorage()
+    dist, signed, notes = _release(tmp_path, version=version, channel=manifest_channel)
+    with pytest.raises(rs.StorageRefused):
+        rs.publish(storage, version, dist, signed, notes, verify=lambda v: None, work=tmp_path, channel=channel)
+    assert storage.events == []
+
+
+def test_beta_release_folders_pass_the_guards_and_nothing_else_does():
+    assert rs.guard_release_dir("2.3.0-beta.1") == "device-handler/releases/2.3.0-beta.1/"
+    for bad in ("2.3.0-beta.1/../../x", "2.3.0-rc.1", "2.3.0-beta.", "2.3.0-beta.01", "../2.3.0", "2.3.0-beta.1/"):
+        with pytest.raises(rs.StorageRefused):
+            rs.guard_release_dir(bad)
+    for bad in ("alpha", "../stable", "", "releases"):
+        with pytest.raises(rs.StorageRefused):
+            rs.channel_prefix(bad)
+
+
+def test_prune_keeps_every_version_a_channel_manifest_names(tmp_path):
+    versions = [f"2.{minor}.0" for minor in range(1, 6)] + ["2.6.0-beta.1", "2.6.0-beta.2", "3.0.0-beta.1"]
+    storage = FakeStorage({
+        "device-handler/stable/manifest.json": manifest_bytes(version="2.1.0"),
+        "device-handler/beta/manifest.json": manifest_bytes(version="2.6.0-beta.1", channel="beta"),
+    }, versions=versions)
+    deleted = rs.prune_releases(storage, tmp_path, keep=2, protect=["2.5.0"])
+    # newest two: 3.0.0-beta.1, 2.6.0-beta.2; protected: 2.5.0; served: 2.1.0, 2.6.0-beta.1
+    assert deleted == ["2.2.0", "2.3.0", "2.4.0"]
 
 
 def test_republish_resigns_the_old_release_with_a_higher_sequence(tmp_path):

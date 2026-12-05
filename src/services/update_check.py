@@ -4,6 +4,13 @@ tiny sync API the routes layer reads on each /health or /version call.
 
 Source: `<DOWNLOADS_BASE>/<channel>/manifest.json` + `manifest.json.sig`
 (default https://downloads.barhandler.com/device-handler/stable/...). The
+channel is `stable` unless this machine is switched to `beta` (env
+BHM_CHANNEL, else `release_channel` in config.yaml; see configured_channel).
+A stable machine reads only stable/. A beta machine reads beta/ AND stable/,
+each manifest verified against its own channel, and offers the highest
+acceptable version (pick_manifest), so it also gets a stable release newer
+than the last beta. One sequence floor serves both channels: sequences are
+the signing time, so they grow across channels too. The
 manifest is trusted only after src/release_verify.py accepts it: valid
 ed25519 signature under a key of src/release_keys.py, right product and
 channel, sequence not lower than the last accepted one. A signed rollback
@@ -46,8 +53,12 @@ _MAX_MANIFEST_BYTES = 256 * 1024
 
 logger = logging.getLogger("update_check")
 
+CHANNEL_ENV = "BHM_CHANNEL"
+CHANNEL_CONFIG_KEY = "release_channel"
+
 __all__ = [
     "UpdateChecker", "is_newer", "manifest_url", "default_state_path", "read_capped",
+    "configured_channel", "channel_sources", "pick_manifest",
     "fetch_signed_manifest", "save_pending_install", "promote_pending_install",
 ]
 
@@ -65,6 +76,45 @@ def default_state_path() -> Path:
     from src.config import APP_DIR
 
     return APP_DIR / "update_state.json"
+
+
+def configured_channel(config: Optional[Mapping] = None, environ: Optional[Mapping[str, str]] = None) -> str:
+    """The release channel this machine follows: env BHM_CHANNEL when set,
+    else `release_channel` in config.yaml, else stable. Only `stable` and
+    `beta` are honoured; any other value means stable (warning logged)."""
+    environ = os.environ if environ is None else environ
+    value = environ.get(CHANNEL_ENV, "")
+    if not value.strip():
+        if config is None:
+            from src.config import load_config
+
+            config = load_config()
+        value = config.get(CHANNEL_CONFIG_KEY) or ""
+    return release_verify.normalize_channel(value if isinstance(value, str) else str(value))
+
+
+def channel_sources(channel: str) -> tuple[str, ...]:
+    """The channel manifests a machine on `channel` reads: beta reads beta
+    and stable, stable reads only stable."""
+    if channel == release_verify.BETA_CHANNEL:
+        return (release_verify.BETA_CHANNEL, release_verify.CHANNEL)
+    return (release_verify.CHANNEL,)
+
+
+def pick_manifest(manifests: list, installed_version: str, min_sequence: int) -> Optional[dict]:
+    """Of several accepted manifests (one per channel read), the one to
+    offer: an installable one before one that is not, then the highest
+    version, then the highest sequence. None for an empty list."""
+    if not manifests:
+        return None
+
+    def rank(doc: Mapping) -> tuple:
+        installable = release_verify.version_rejection(
+            doc, installed_version=installed_version, min_sequence=min_sequence,
+        ) is None
+        return (installable, release_verify.parse_version(doc["version"]), doc["sequence"])
+
+    return max(manifests, key=rank)
 
 
 def _mirror_path(path: Path) -> Path:
@@ -292,6 +342,9 @@ class UpdateChecker:
         self.release_url: Optional[str] = None
         self.release_published_at: Optional[str] = None
         self.checked_at: Optional[str] = None
+        # channel -> sequence of the last manifest refused as older than the
+        # floor, so a stale manifest is reported once, not on every poll.
+        self._stale_noted: dict = {}
         self._stop = asyncio.Event()
 
     @property
@@ -323,20 +376,43 @@ class UpdateChecker:
             "checked_at": self.checked_at,
         }
 
-    def verify(self, manifest_bytes: bytes, sig_bytes: bytes) -> dict:
+    def verify(
+        self, manifest_bytes: bytes, sig_bytes: bytes, channel: Optional[str] = None,
+        min_sequence: Optional[int] = None,
+    ) -> dict:
         """Pure CPU work, safe for a worker thread: the acceptance rules of
-        release_verify against the last accepted sequence."""
+        release_verify for `channel` (default: the followed one) against
+        `min_sequence` (default: the last accepted sequence)."""
         return release_verify.verify_manifest(
-            manifest_bytes, sig_bytes, self._keys,
-            channel=self.channel, min_sequence=self.last_sequence,
+            manifest_bytes, sig_bytes, self._keys, channel=channel or self.channel,
+            min_sequence=self.last_sequence if min_sequence is None else min_sequence,
         )
 
+    def _below_floor(self, channel: str, manifest: Mapping) -> bool:
+        """True when `manifest` is older than the sequence floor. Reported at
+        warning once per channel and manifest sequence: on a beta machine the
+        stable manifest stays below the floor until the next stable release,
+        and the hourly poll must not repeat that every time."""
+        reason = release_verify.version_rejection(manifest, min_sequence=self.last_sequence)
+        if reason is None:
+            self._stale_noted.pop(channel, None)
+            return False
+        if self._stale_noted.get(channel) != manifest["sequence"]:
+            self._stale_noted[channel] = manifest["sequence"]
+            logger.warning("update check: %s manifest skipped: %s", channel, reason)
+        return True
+
     def apply(self, manifest: dict) -> None:
-        """Adopt an accepted manifest and persist its sequence."""
+        """Adopt an accepted manifest and persist its sequence. A manifest
+        older than the running version that is not a signed rollback (a beta
+        machine whose other channel holds only an older stable) raises the
+        floor but is not reported as the latest release: latest_version then
+        stays the running version."""
+        older = not self._is_rollback_offer(manifest) and is_newer(self.current_version, manifest["version"])
         self.verified_manifest = manifest
-        self.latest_version = manifest["version"]
-        self.release_url = manifest.get("notes_url")
-        self.release_published_at = manifest.get("published_at")
+        self.latest_version = self.current_version if older else manifest["version"]
+        self.release_url = None if older else manifest.get("notes_url")
+        self.release_published_at = None if older else manifest.get("published_at")
         self.checked_at = datetime.now(timezone.utc).isoformat()
         if self._is_rollback_offer(manifest):
             # The floor stays where it is until the rollback is installed:
@@ -365,22 +441,31 @@ class UpdateChecker:
         save_pending_install and promote_pending_install."""
         save_pending_install(self._state_path, manifest["sequence"], manifest["version"])
 
-    async def _fetch(self) -> Optional[tuple[bytes, bytes]]:
+    async def _fetch(self, channel: str) -> Optional[tuple[bytes, bytes]]:
         """(manifest bytes, signature bytes), or None on any network failure."""
-        return await fetch_signed_manifest(self.downloads_base, self.channel)
+        return await fetch_signed_manifest(self.downloads_base, channel)
 
     async def check_once(self) -> None:
-        """One-shot manifest poll. Updates internal state only when the
-        manifest is accepted; leaves prior state untouched on any failure."""
-        fetched = await self._fetch()
-        if fetched is None:
-            return
+        """One-shot manifest poll of every channel this machine reads.
+        Updates internal state only when a manifest is accepted; leaves prior
+        state untouched on any failure."""
         loop = asyncio.get_running_loop()
-        try:
-            manifest = await loop.run_in_executor(None, self.verify, *fetched)
-        except ReleaseRejected:
-            return  # already logged with its reason by release_verify
-        self.apply(manifest)
+        accepted = []
+        for channel in channel_sources(self.channel):
+            fetched = await self._fetch(channel)
+            if fetched is None:
+                continue
+            try:
+                # The floor is checked below, so a stale manifest is
+                # reported once instead of on every poll.
+                manifest = await loop.run_in_executor(None, self.verify, *fetched, channel, 0)
+            except ReleaseRejected:
+                continue  # already logged with its reason by release_verify
+            if not self._below_floor(channel, manifest):
+                accepted.append(manifest)
+        manifest = pick_manifest(accepted, self.current_version, self.last_sequence)
+        if manifest is not None:
+            self.apply(manifest)
 
     async def run_forever(self) -> None:
         """Initial check immediately, then sleep+check on the interval.

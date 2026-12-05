@@ -55,19 +55,13 @@ jobs:
         with:
           fetch-depth: 0  # tags
           persist-credentials: false
-      - name: VERSION above the latest release tag
+      # X.Y.Z (stable) or X.Y.Z-beta.N (beta), above the latest tag of its
+      # channel in semver order; the same rule publish.yml applies.
+      - name: VERSION above the latest release tag of its channel
         run: |
           VERSION=$(tr -d '[:space:]' < VERSION)
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::VERSION must be X.Y.Z, got '$VERSION'"
+          if ! CHANNEL=$(git tag --list 'v*' | python3 scripts/release_version.py check --version "$VERSION"); then
+            echo "$CHANNEL"
             exit 1
           fi
-          LATEST_TAG=$(git tag --list 'v*' --sort=-v:refname | head -n1 | sed 's/^v//')
-          if [ -n "$LATEST_TAG" ]; then
-            HIGHEST=$(printf '%s\n%s\n' "$LATEST_TAG" "$VERSION" | sort -V | tail -n1)
-            if [ "$LATEST_TAG" = "$VERSION" ] || [ "$HIGHEST" != "$VERSION" ]; then
-              echo "::error::VERSION $VERSION is not above the latest tag v$LATEST_TAG; bump VERSION in this PR"
-              exit 1
-            fi
-          fi
-          echo "VERSION $VERSION is above the latest tag v${LATEST_TAG:-none}"
+          echo "VERSION $VERSION goes to the $CHANNEL channel"

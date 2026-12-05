@@ -13,6 +13,8 @@ update.
   `manifest.json.sig`. Defaults: `DOWNLOADS_BASE` =
   `https://downloads.barhandler.com/device-handler`, channel `stable`
   (constants in `src/release_verify.py`).
+  A machine switched to `beta` (see "Release channels" below) reads
+  `beta/manifest.json` and `stable/manifest.json`.
 - The manifest is used only after `src/release_verify.py` accepts it:
   ed25519 signature valid under a key from `src/release_keys.py`, product
   `device-handler` and the expected channel, `sequence` not lower than the
@@ -67,6 +69,93 @@ update.
   A table entry that does not decode to 32 bytes rejects every manifest
   (fail closed).
 
+## Release channels (stable, beta)
+
+- Versions: `X.Y.Z` (stable) and the pre-release `X.Y.Z-beta.N` (beta).
+  Order follows semver: `2.3.0-beta.1 < 2.3.0-beta.2 < 2.3.0 < 2.3.1`;
+  build metadata of a local VERSION (`2.3.0+dev`) is ignored for ordering. A
+  manifest is accepted only when its version kind matches its channel:
+  `beta/manifest.json` carries only `X.Y.Z-beta.N`, `stable/manifest.json`
+  only `X.Y.Z`.
+- The channel of a machine: env `BHM_CHANNEL` when set, else the top-level
+  key `release_channel` in `config.yaml`, else `stable`. Only `stable` and
+  `beta` exist; any other value means `stable` (logged at warning). The
+  manager logs `update check: release channel <name>` at start.
+- A `stable` machine reads only `stable/`. A `beta` machine reads `beta/`
+  and `stable/` (each manifest checked against its own channel) and offers
+  the highest version it may install, so it also receives a stable release
+  newer than the last beta (2.3.0 after 2.3.0-beta.2).
+- One sequence floor for both channels. Sequences are the signing time
+  (Unix seconds), so they grow across channels, and the floor never has to
+  be reset when a machine changes channel. The manifest of the other
+  channel that is older than the floor is refused (warning in the log,
+  once per manifest, not on every poll) until that channel publishes again. Consequences: beta -> stable moves to
+  the next stable release (`X.Y.Z` is newer than `X.Y.Z-beta.N` and is
+  signed later); stable -> beta never takes a beta older than the installed
+  version; going back from a beta to an OLDER stable needs a rollback or a
+  fresh install.
+- `POST /system/update` and `GET /system/update/installer` decide on the
+  same channels; the update process gets `BHM_CHANNEL` = the channel of the
+  manifest decided on (pinned by `BHM_EXPECT_MANIFEST_SHA256`). That value
+  only selects the manifest to read and never changes `config.yaml`.
+- Script installers: `--channel stable|beta` (`install.ps1 -Channel`), else
+  env `BHM_CHANNEL`, else `release_channel` in `config.yaml`, else the
+  channel the installer was staged for (installers under `beta/` default
+  to beta). A channel given with `--channel` / `-Channel`, or the default
+  of a beta installer, is written to `config.yaml` as
+  `release_channel: <name>` before the service starts.
+- Publishing (owner): VERSION `X.Y.Z-beta.N` merged into `production`
+  publishes to `beta` only: `device-handler/beta/manifest.json` (+ `.sig`)
+  and the `beta/` aliases (`beta/install.sh`, `beta/install.ps1`,
+  `beta/device-handler-setup.exe`, ...); `stable/` is not written and no
+  GitHub Release is created (tag `vX.Y.Z-beta.N` only). The two approvals of
+  the Environment `release` apply as for stable. `test.yml` accepts a beta
+  VERSION in the PR into `production`: it must be above the latest tag of
+  its channel and above the latest stable tag; a stable VERSION must be
+  above the latest stable tag only (a stable hotfix may follow a beta of
+  the next version). Prune keeps every version a channel manifest names.
+  Rollback of a channel: `republish.yml` with inputs `version` and
+  `channel`.
+
+### Switching one test machine to beta and back
+
+Script install (macOS / Linux / Raspberry Pi):
+
+```bash
+# to beta (installs the current beta and saves release_channel: beta)
+curl -fsSL https://downloads.barhandler.com/device-handler/beta/install.sh | bash -s -- --force --channel beta
+# back to stable (the machine moves at the next stable release, which is
+# newer than any of its betas)
+sed -i.bak '/^release_channel:/d' ~/.barhandler-manager/config.yaml
+~/.barhandler-manager/stop.sh && ~/.barhandler-manager/start.sh
+```
+
+Windows script install (PowerShell):
+
+```powershell
+# to beta (over an existing install; saves release_channel: beta)
+irm https://downloads.barhandler.com/device-handler/beta/install.ps1 -OutFile "$env:TEMP\install.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\install.ps1" -Force -Channel beta
+# back to stable: delete the release_channel line from
+# %USERPROFILE%\.barhandler-manager\config.yaml, then run stop.cmd and start.cmd there
+```
+
+Windows app (`device-handler-setup.exe`) and macOS app (`.pkg`):
+
+1. Add the line `release_channel: beta` to `config.yaml` (Windows: the
+   install folder next to `bhm.exe`; macOS: `~/.barhandler-manager/`).
+2. Restart Device Handler (or the computer).
+3. The dashboard offers the beta; Update installs it.
+
+Back to stable on any install: delete the `release_channel` line from
+`config.yaml` (or set `release_channel: stable`) and restart Device
+Handler. The machine stays on its beta until a newer stable release is
+published (it never downgrades). To return to an older stable at once,
+uninstall and install the stable release fresh. On macOS the package
+installer compares numeric versions only (a beta `.pkg` carries `X.Y.Z`),
+so installing stable `2.3.0` over `2.3.0-beta.2` shows "this version is
+already installed"; continue.
+
 ## Endpoints
 
 Both endpoints are **no-auth** (`/health` and `/version`). Use whichever
@@ -98,7 +187,7 @@ round-trip — just read the same fields off the same response.
 | Field | Type | Meaning |
 |---|---|---|
 | `version` | string | The version the manager is currently running. Read from the `VERSION` file written by `update.sh`. |
-| `latest_version` | string \| null | The `version` of the last accepted manifest. `null` on a fresh boot before the first poll completes, or while the storage is unreachable or every manifest is rejected. |
+| `latest_version` | string \| null | The `version` of the last accepted manifest; the running version when that manifest is older than it and not a signed rollback (a beta machine that reads only an older stable). `null` on a fresh boot before the first poll completes, or while the storage is unreachable or every manifest is rejected. |
 | `has_update` | boolean | `true` iff `latest_version > version` (X.Y.Z compare). Always `false` when `latest_version` is `null` — absence of confirmation is treated as "no update", not "unknown". |
 | `release_url` | string \| null | The manifest's `notes_url`: the release notes page. Open in a new tab for changelog. |
 | `release_published_at` | string \| null | ISO 8601 `published_at` from the manifest. |

@@ -125,6 +125,9 @@ if _sys.platform == "darwin":
         _ver = open("VERSION").read().strip() or "0.0.0"
     except Exception:
         _ver = "0.0.0"
+    # macOS wants a numeric bundle version: a pre-release (2.3.0-beta.1) ships
+    # as 2.3.0 here; the full version stays in the bundled VERSION file.
+    _ver = _ver.split("-", 1)[0]
     app = BUNDLE(
         exe,
         # Імʼя ФАЙЛУ бандла, а не лише CFBundleName: Finder і тека Applications
