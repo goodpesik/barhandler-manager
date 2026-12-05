@@ -46,7 +46,7 @@ security find-identity -v -p codesigning
 У переліку має бути рядок виду:
 
 ```
-1) A1B2C3… "Developer ID Application: Maksym Levynets (ABCDE12345)"
+1) A1B2C3… "Developer ID Application: Test Developer (ABCDE12345)"
 ```
 
 > Apple дає обмежену кількість Developer ID сертифікатів на акаунт (їх складно

@@ -1,17 +1,17 @@
 """Render a FiscalReceipt → ESC/POS commands.
 
-Visual reference: docs/samples/vchasno-kasa-test.pdf (a real fiscal receipt
-printed by Vchasno Kasa). We try to match that layout as closely as a
-58mm thermal printer allows.
+Visual reference: the layout of a fiscal receipt printed by Vchasno Kasa
+(sketched below; sample payloads live in docs/samples/). We try to match
+that layout as closely as a 58mm thermal printer allows.
 
 BH-173 — назву документа друкуємо ОДИН раз і саме внизу, у фіскальному блоці:
 верхній банер у зірочках повторював її й з'їдав три рядки паперу на кожному
 чеку. Чек починається з назви закладу:
 
-              ФОП ЛЕВИНЕЦЬ МАКСИМ                      (bold, centered)
+              ФОП ТЕСТОВИЙ ТЕСТ                        (bold, centered)
                 Тестова торгова точка                  (centered)
             Україна, м.Київ, вул. ...                  (centered)
-                  ІД 3179210933                        (centered)
+                  ІД 0000000000                        (centered)
   ------------------------------------------------
                   Тестовий заклад                        (establishment line, centered)
   ------------------------------------------------
@@ -32,7 +32,7 @@ BH-173 — назву документа друкуємо ОДИН раз і с�
                   [QR code]                            (native ESC/POS)
   ------------------------------------------------
   Режим роботи: Онлайн
-  ФН ПРРО 9999993179210933
+  ФН ПРРО 9999990000000000
                 ФІСКАЛЬНИЙ ЧЕК                         (bold, centered)
 """
 

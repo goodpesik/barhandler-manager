@@ -38,7 +38,7 @@ class FakePrinter:
 
 def _receipt(**over) -> FiscalReceipt:
     base = dict(
-        business_name="ФОП Грекова Оксана Володимирівна",
+        business_name="ФОП Тестова Тетяна Тестівна",
         items=[FiscalReceiptItem(name="назва 4", quantity=1, price=300.0, sum=300.0)],
         payment_name="Готівка",
         paid_sum=300.0,

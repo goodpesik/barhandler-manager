@@ -93,7 +93,7 @@ def test_decode_roundtrip_cyrillic() -> None:
     # Cyrillic survives the encode/decode hop without mojibake.
     msg = {
         "method": "GetMerchantListDetailed",
-        "params": {"merchantList": [{"merchantName": "ФОП Левинець"}]},
+        "params": {"merchantList": [{"merchantName": "ФОП Тестовий"}]},
     }
     assert decode_frame(encode_frame(msg)) == msg
 

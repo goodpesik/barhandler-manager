@@ -375,11 +375,11 @@ def test_install_sh_refuses_to_run_as_plain_root(tmp_path: Path) -> None:
 
 def test_install_sh_reexecs_as_the_invoking_user(tmp_path: Path) -> None:
     """Під sudo — перезапуск від того, хто його викликав, а не установка root-ові."""
-    done = _run_install_as_fake_root(tmp_path, sudo_user="maksym")
+    done = _run_install_as_fake_root(tmp_path, sudo_user="operator")
     out = done.stdout + done.stderr
     log = (tmp_path / "sudo.log").read_text(encoding="utf-8") if (tmp_path / "sudo.log").exists() else ""
 
-    assert "-u maksym" in log, f"перезапуску від користувача не було:\n{out}\n{log}"
+    assert "-u operator" in log, f"перезапуску від користувача не було:\n{out}\n{log}"
 
 
 def _decide_paths(existing: dict[str, str | None], pkg_version: str) -> dict:
