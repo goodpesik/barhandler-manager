@@ -44,7 +44,10 @@ _MAX_MANIFEST_BYTES = 256 * 1024
 
 logger = logging.getLogger("update_check")
 
-__all__ = ["UpdateChecker", "is_newer", "manifest_url", "default_state_path", "read_capped"]
+__all__ = [
+    "UpdateChecker", "is_newer", "manifest_url", "default_state_path", "read_capped",
+    "fetch_signed_manifest",
+]
 
 
 def _strip_v(tag: str) -> str:
@@ -160,6 +163,43 @@ async def read_capped(stream, cap: int) -> Optional[bytes]:
         parts.append(chunk)
 
 
+async def fetch_signed_manifest(downloads_base: str, channel: str) -> Optional[tuple[bytes, bytes]]:
+    """Download `<channel>/manifest.json` and its `.sig` from `downloads_base`:
+    (manifest bytes, signature bytes), or None on any network failure (logged
+    at warning). Nothing is verified here; callers run release_verify."""
+    try:
+        import aiohttp
+    except ImportError:
+        logger.debug("aiohttp not installed; manifest download skipped")
+        return None
+    url = manifest_url(downloads_base, channel)
+    bodies = []
+    try:
+        async with aiohttp.ClientSession() as session:
+            for target in (url, url + ".sig"):
+                async with session.get(
+                    target,
+                    timeout=aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS),
+                ) as resp:
+                    if resp.status != 200:
+                        logger.warning(
+                            "update check: %s returned %d", target.rsplit("/", 1)[-1], resp.status,
+                        )
+                        return None
+                    body = await read_capped(resp.content, _MAX_MANIFEST_BYTES)
+                    if body is None:
+                        logger.warning(
+                            "update check: %s rejected: response larger than %d bytes",
+                            target.rsplit("/", 1)[-1], _MAX_MANIFEST_BYTES,
+                        )
+                        return None
+                    bodies.append(body)
+    except Exception as e:
+        logger.warning("update check failed: %r", e)
+        return None
+    return bodies[0], bodies[1]
+
+
 class UpdateChecker:
     """Periodic signed-manifest poller. Drive lifecycle from FastAPI lifespan:
 
@@ -244,37 +284,7 @@ class UpdateChecker:
 
     async def _fetch(self) -> Optional[tuple[bytes, bytes]]:
         """(manifest bytes, signature bytes), or None on any network failure."""
-        try:
-            import aiohttp
-        except ImportError:
-            logger.debug("aiohttp not installed; update check skipped")
-            return None
-        url = manifest_url(self.downloads_base, self.channel)
-        bodies = []
-        try:
-            async with aiohttp.ClientSession() as session:
-                for target in (url, url + ".sig"):
-                    async with session.get(
-                        target,
-                        timeout=aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS),
-                    ) as resp:
-                        if resp.status != 200:
-                            logger.warning(
-                                "update check: %s returned %d", target.rsplit("/", 1)[-1], resp.status,
-                            )
-                            return None
-                        body = await read_capped(resp.content, _MAX_MANIFEST_BYTES)
-                        if body is None:
-                            logger.warning(
-                                "update check: %s rejected: response larger than %d bytes",
-                                target.rsplit("/", 1)[-1], _MAX_MANIFEST_BYTES,
-                            )
-                            return None
-                        bodies.append(body)
-        except Exception as e:
-            logger.warning("update check failed: %r", e)
-            return None
-        return bodies[0], bodies[1]
+        return await fetch_signed_manifest(self.downloads_base, self.channel)
 
     async def check_once(self) -> None:
         """One-shot manifest poll. Updates internal state only when the

@@ -15,8 +15,10 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 from src.routes import system as system_routes
+from tests._release_signing import serve_release
 
 
 def _request():
@@ -41,14 +43,7 @@ def test_the_manager_starts_nothing_on_windows(monkeypatch):
 
     result = asyncio.run(system_routes.trigger_update(_request()))
     assert result["started"] is False
-    assert result["download_url"] == system_routes.WIN_INSTALLER_URL
-
-
-def test_the_answer_names_the_installer_people_actually_download(monkeypatch):
-    """Адреса має вести на той самий інсталятор, який людина качає руками з
-    релізу, — інакше кнопка й ручний шлях розійдуться версіями."""
-    assert system_routes.WIN_INSTALLER_URL.endswith("/device-handler-setup.exe")
-    assert "releases/latest/download" in system_routes.WIN_INSTALLER_URL
+    assert result["download_url"] == system_routes.INSTALLER_ROUTE
 
 
 def test_the_dashboard_is_told_where_to_download(monkeypatch, client):
@@ -59,7 +54,7 @@ def test_the_dashboard_is_told_where_to_download(monkeypatch, client):
     on Windows the address never reached the page."""
     _as_windows_exe(monkeypatch)
     payload = client.get("/version").json()
-    assert payload["update_download_url"] == system_routes.WIN_INSTALLER_URL
+    assert payload["update_download_url"] == system_routes.INSTALLER_ROUTE
     # The public route still answers the version itself.
     assert "version" in payload
 
@@ -105,3 +100,61 @@ def test_a_payment_in_flight_still_blocks_the_button(monkeypatch):
     with pytest.raises(Exception) as err:
         asyncio.run(system_routes.trigger_update(_request()))
     assert getattr(err.value, "status_code", None) == 409
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PET-1736 — the installer the dashboard saves comes from the manager, and only
+# after it matched a signed manifest verified for that very request.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_INSTALLER = b"MZ verified installer bytes"
+
+
+def _installer_route(monkeypatch, tmp_path):
+    _as_windows_exe(monkeypatch)
+    monkeypatch.setattr(system_routes, "_UPDATE_CACHE", tmp_path / "updates")
+    monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
+    monkeypatch.setattr(system_routes, "installed_version", lambda *a: "2.3.0")
+    return lambda: asyncio.run(system_routes.download_installer(_request()))
+
+
+def test_an_installer_that_does_not_match_the_manifest_is_never_served(monkeypatch, tmp_path):
+    get = _installer_route(monkeypatch, tmp_path)
+    serve_release(
+        monkeypatch, {system_routes.WIN_INSTALLER_NAME: _INSTALLER},
+        served={system_routes.WIN_INSTALLER_NAME: b"MZ tampered bytes!!!!!!!!!!"},
+    )
+
+    with pytest.raises(HTTPException) as err:
+        get()
+
+    assert err.value.status_code == 502
+    assert list((tmp_path / "updates").iterdir()) == [], "an unverified file stayed in the cache"
+
+
+def test_a_changed_cached_installer_is_checked_again_and_replaced(monkeypatch, tmp_path):
+    get = _installer_route(monkeypatch, tmp_path)
+    cached = tmp_path / "updates" / system_routes.WIN_INSTALLER_NAME
+    cached.parent.mkdir()
+    cached.write_bytes(b"MZ swapped on disk after the last check")
+    downloaded = serve_release(monkeypatch, {system_routes.WIN_INSTALLER_NAME: _INSTALLER})
+
+    response = get()
+
+    assert downloaded == [system_routes.WIN_INSTALLER_NAME]
+    assert response.path == cached and cached.read_bytes() == _INSTALLER
+
+
+def test_a_download_larger_than_the_manifest_size_is_cut_off(tmp_path):
+    from src.release_verify import ReleaseRejected
+    from src.services.release_download import write_capped
+
+    async def chunks():
+        for _ in range(3):
+            yield b"x" * 10
+
+    dest = tmp_path / "device-handler-setup.exe.part"
+    asyncio.run(write_capped(chunks(), dest, 30))
+    assert dest.stat().st_size == 30
+    with pytest.raises(ReleaseRejected):
+        asyncio.run(write_capped(chunks(), dest, 29))

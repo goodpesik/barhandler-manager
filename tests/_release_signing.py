@@ -60,3 +60,35 @@ def manifest_bytes(version="3.0.0", sequence=100, channel="stable", product="dev
         "notes_url": f"https://downloads.example/device-handler/releases/{version}/notes.html",
         "files": files,
     }).encode()
+
+
+def serve_release(monkeypatch, files: dict, *, version="3.0.0", trusted=True, served=None) -> list:
+    """Stand in for our storage at the network boundary: a manifest naming
+    `files` (name -> bytes), signed by a throwaway key that is trusted only
+    when `trusted`; downloads hand out `served` (default: the same bytes).
+    Returns the list of file names downloaded."""
+    from src import release_keys
+    from src.services import release_download, update_check
+
+    key = Key()
+    entries = {
+        name: {"path": f"releases/{version}/{name}", "size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+        for name, body in files.items()
+    }
+    manifest = manifest_bytes(version=version, files=entries)
+    monkeypatch.setattr(release_keys, "TRUSTED_KEYS", key.table() if trusted else Key().table())
+
+    async def fetch(_base, _channel):
+        return manifest, key.sig_doc(manifest)
+
+    downloaded: list = []
+    bodies = files if served is None else served
+
+    async def download(url, dest, _max_bytes):
+        name = url.rsplit("/", 1)[-1]
+        downloaded.append(name)
+        dest.write_bytes(bodies[name])
+
+    monkeypatch.setattr(update_check, "fetch_signed_manifest", fetch)
+    monkeypatch.setattr(release_download, "download", download)
+    return downloaded

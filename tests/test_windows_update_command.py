@@ -8,6 +8,7 @@ update.log містив лише наші власні заголовки. Це 
 """
 
 import asyncio
+from pathlib import Path
 
 from unittest.mock import patch
 
@@ -16,71 +17,22 @@ import pytest
 from src.routes import system as system_routes
 
 
+# The Windows script install running a verified install.ps1. (The frozen
+# exe's own download-and-open branch was removed in PET-1736: the exe starts
+# nothing, see test_windows_update_is_a_download.py.)
+_VERIFIED_PS1 = Path("C:/ProgramData/Device Handler/updates/install.ps1")
+
+
 def _win_argv() -> tuple[list, str]:
     with patch.object(system_routes, "IS_WIN", True), \
-         patch.object(system_routes, "FROZEN", True):
-        return system_routes._build_update_argv()
+         patch.object(system_routes, "FROZEN", False):
+        return system_routes._build_update_argv(_VERIFIED_PS1)
 
 
-def test_the_installer_is_opened_for_the_operator_not_run_silently():
-    """Суть фікса. Беззвучний режим і зробив ваду невидимою: наш інсталятор
-    не підписаний, файл із `Invoke-WebRequest` несе Mark-of-the-Web, і
-    SmartScreen блокує таку пару діалогом. У беззвучному режимі той діалог
-    невидимий — команда висить, у лозі ані рядка. Відкритий майстер показує
-    і попередження, і запит прав людині, яка може їх натиснути.
-
-    Так само поводиться мак-збірка зі своїм .pkg.
-    """
-    _argv, cmd = _win_argv()
-    assert "/VERYSILENT" not in cmd, "беззвучний режим ховає діалог SmartScreen"
-    assert "/SUPPRESSMSGBOXES" not in cmd
-    assert "Start-Process -FilePath $tmp;" in cmd, "інсталятор має просто відкритись"
-
-
-def test_the_command_does_not_wait_for_the_operator():
-    """`-Wait` тут означав би «висіти рівно стільки, скільки людина не бачить
-    майстра» — тобто нескінченно, якщо вона відійшла."""
-    _argv, cmd = _win_argv()
-    assert "-Wait" not in cmd
-
-
-def test_the_mark_of_the_web_is_cleared_before_opening():
-    """Мітку знімаємо все одно — менше причин для зайвого попередження."""
-    _argv, cmd = _win_argv()
-    assert "Unblock-File" in cmd
-    assert cmd.index("Unblock-File") < cmd.index("Start-Process"), (
-        "мітку треба знімати ДО відкриття, інакше вона не допоможе"
-    )
-
-
-def test_a_failure_leaves_a_message_not_silence():
-    _argv, cmd = _win_argv()
-    assert "$ErrorActionPreference = 'Stop'" in cmd, (
-        "без Stop частина помилок не переривають скрипт і зникають"
-    )
-    assert "catch" in cmd and "FAILED" in cmd
-
-
-def test_every_step_says_what_it_did():
-    """Щоб наступний такий випадок читався з лога, а не вгадувався."""
-    _argv, cmd = _win_argv()
-    for marker in ("downloading", "downloaded", "opening installer", "installer opened"):
-        assert marker in cmd, marker
-
-
-def test_the_size_guard_survived():
-    """Порожня чи обрізана закачка не має запускатись як інсталятор."""
-    _argv, cmd = _win_argv()
-    assert "-lt 100000" in cmd
-    assert "too small" in cmd
-
-
-def test_the_legacy_asset_name_is_still_the_one_fetched():
-    """Копії в полі тягнуть адресу СВОЄЮ версією коду; ми міняємо лише те,
-    що виконується тут. Актив лишається тим самим."""
-    _argv, cmd = _win_argv()
-    assert "device-handler-setup.exe" in cmd
-    assert "/releases/latest/download/" in cmd
+def _helper_installed(monkeypatch, tmp_path) -> None:
+    """The installer-written update.ps1 is present, so nothing is downloaded."""
+    (tmp_path / "update.ps1").write_text("# helper", encoding="utf-8")
+    monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
 
 
 def test_non_windows_is_untouched():
@@ -89,7 +41,6 @@ def test_non_windows_is_untouched():
          patch.object(system_routes, "FROZEN", False), \
          patch.object(system_routes, "IS_MAC_APP_INSTALL", False):
         _argv, cmd = system_routes._build_update_argv()
-    assert "Unblock-File" not in cmd
     assert "PowerShell" not in cmd and "powershell" not in cmd
 
 
@@ -186,6 +137,13 @@ def test_the_endpoint_returns_the_flag(monkeypatch, tmp_path):
     monkeypatch.setattr(system_routes, "_mac_host_arch", lambda: "silicon")
     monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
 
+    async def _verified(_request, name):
+        return tmp_path / name, "3.0.0"
+
+    monkeypatch.setattr(system_routes, "_verified_release_file", _verified)
+    (tmp_path / "update.sh").write_text("# helper")
+    monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
+
     from types import SimpleNamespace
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
 
@@ -261,8 +219,8 @@ def test_the_body_lands_in_a_file_the_launcher_points_at(tmp_path, monkeypatch):
     script = tmp_path / "update-cmd.ps1"
     assert script.exists(), "тіло оновлення не записалось у файл"
     assert str(script) in cmdline, "запускають не той файл, який написали"
-    assert "device-handler-setup.exe" in script.read_text(encoding="utf-8")
-    assert desc.startswith("$ErrorActionPreference"), "опис має лишитись тілом команди"
+    assert str(_VERIFIED_PS1) in script.read_text(encoding="utf-8")
+    assert desc.startswith("Start-Sleep"), "the description must stay the command body"
 
 
 def test_the_child_keeps_a_console_so_powershell_survives(tmp_path, monkeypatch):
@@ -285,6 +243,7 @@ def test_the_child_keeps_a_console_so_powershell_survives(tmp_path, monkeypatch)
     monkeypatch.setattr(system_routes, "IS_WIN", True)
     monkeypatch.setattr(system_routes, "FROZEN", False)
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    _helper_installed(monkeypatch, tmp_path)
 
     from types import SimpleNamespace
 
@@ -318,6 +277,7 @@ def test_a_launcher_that_dies_at_once_is_not_reported_as_started(tmp_path, monke
     monkeypatch.setattr(system_routes, "IS_WIN", True)
     monkeypatch.setattr(system_routes, "FROZEN", False)
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    _helper_installed(monkeypatch, tmp_path)
 
     from types import SimpleNamespace
 
@@ -365,6 +325,7 @@ def test_the_log_handle_is_not_handed_to_the_child_on_windows(tmp_path, monkeypa
     monkeypatch.setattr(system_routes, "IS_WIN", True)
     monkeypatch.setattr(system_routes, "FROZEN", False)
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    _helper_installed(monkeypatch, tmp_path)
     monkeypatch.setattr(system_routes, "_DEAD_CHILD_GRACE_SECONDS", 0)
 
     from types import SimpleNamespace
