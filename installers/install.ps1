@@ -50,13 +50,87 @@ try {
     # just means the final box may render as ASCII garbage.
 }
 
-$Repo         = 'goodpesik/barhandler-manager'
 $InstallDir   = Join-Path $env:USERPROFILE '.barhandler-manager'
 $TaskName     = 'BarhandlerManager'
+# The download address and channel are filled in when the release is staged
+# (scripts/stage_installers.py). BHM_DOWNLOADS_BASE only moves WHERE files
+# come from; what is accepted is still decided by the signature.
+$ReleaseDefaultBase = '@@DOWNLOADS_BASE@@'
+$ReleaseChannel     = '@@RELEASE_CHANNEL@@'
+$ReleaseBase = if ($env:BHM_DOWNLOADS_BASE) { $env:BHM_DOWNLOADS_BASE } else { $ReleaseDefaultBase }
+
+# Windows PowerShell 5.1 on an older .NET may offer only TLS 1.0/1.1, which
+# the download host refuses.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 
 function Write-Step($msg) { Write-Host "▸ $msg" -ForegroundColor Cyan }
 function Write-Warn($msg) { Write-Host "⚠ $msg" -ForegroundColor Yellow }
 function Die($msg)        { Write-Host "✗ $msg" -ForegroundColor Red; exit 1 }
+
+# --- verified release download ---------------------------------------
+# Rule: nothing downloaded is unpacked or run before the verifier accepted
+# the signed manifest AND the file's size and SHA-256 named in it. Files
+# come from the immutable releases/<version>/ folder of the verified
+# manifest, never from the mutable stable/ aliases.
+
+# The verifier and the trusted key table, exactly as in src/release_verify.py
+# and src/release_keys.py; the staging step puts them in place of the two
+# marker lines. Unstaged, the files hold only the marker and every check
+# fails (fail closed). Written as UTF-8 without BOM: Python reads them.
+function Write-ReleaseVerifier([string]$Dir) {
+    $verifier = @'
+@@RELEASE_VERIFY_PY@@
+'@
+    $keys = @'
+@@RELEASE_KEYS_PY@@
+'@
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText((Join-Path $Dir 'release_verify.py'), $verifier + "`n", $utf8)
+    [System.IO.File]::WriteAllText((Join-Path $Dir 'release_keys.py'), $keys + "`n", $utf8)
+}
+
+# The file Name of the current release in Dir, only after it passed the
+# verifier; $null otherwise (the reason is on the console / in update.log).
+# Verify = the verifier command (python, its arguments). Floor = installed
+# version or '': an older release is refused, the same one may be reinstalled.
+# Copied into update.ps1 as is, so it uses nothing but its parameters.
+function Get-VerifiedRelease {
+    param([string[]]$Verify, [string]$Base, [string]$Channel, [string]$Name, [string]$Dir, [string]$Floor)
+    # The verifier logs to stderr; under 'Stop' Windows PowerShell 5.1 turns
+    # that into a terminating error when the output is redirected.
+    $ErrorActionPreference = 'Continue'
+    $py = $Verify[0]
+    $pyArgs = @($Verify | Select-Object -Skip 1)
+    $floorArgs = @()
+    if ($Floor) { $floorArgs = @('--not-older-than', $Floor) }
+    $manifest = Join-Path $Dir 'manifest.json'
+    $sig = Join-Path $Dir 'manifest.json.sig'
+    try {
+        Invoke-WebRequest -Uri "$Base/$Channel/manifest.json" -OutFile $manifest -UseBasicParsing -TimeoutSec 60
+        Invoke-WebRequest -Uri "$Base/$Channel/manifest.json.sig" -OutFile $sig -UseBasicParsing -TimeoutSec 60
+    } catch {
+        Write-Host "release manifest could not be downloaded from $Base ($($_.Exception.Message))"
+        return $null
+    }
+    $version = & $py @pyArgs --manifest $manifest --sig $sig @floorArgs
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $version = "$version".Trim()
+    $file = Join-Path $Dir $Name
+    try {
+        Invoke-WebRequest -Uri "$Base/releases/$version/$Name" -OutFile $file -UseBasicParsing -TimeoutSec 1800
+    } catch {
+        Write-Host "$Name of release $version could not be downloaded ($($_.Exception.Message))"
+        return $null
+    }
+    & $py @pyArgs --manifest $manifest --sig $sig @floorArgs --file $file --name $Name | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item $file -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+    return $file
+}
 
 function Test-Running {
     try {
@@ -119,14 +193,25 @@ Write-Step "python: $(& $python --version)"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Set-Location $InstallDir
 
-Write-Step "fetching latest release"
+Write-Step "fetching and verifying the current release"
 # The release asset, not the branch archive: it is the published release.
 # Its files sit at the archive root, so it is unpacked into its own folder.
-$TarballUrl = "https://github.com/$Repo/releases/latest/download/barhandler-manager.zip"
+# It is unpacked only after the verifier accepted the signed manifest and the
+# archive's size and SHA-256.
 $Tmp        = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "bhm-$(Get-Random)") -Force
-$ZipPath    = Join-Path $Tmp 'src.zip'
 $SrcRoot    = Join-Path $Tmp 'src'
-Invoke-WebRequest -Uri $TarballUrl -OutFile $ZipPath -UseBasicParsing
+$VerifyDir  = New-Item -ItemType Directory -Path (Join-Path $Tmp 'verify') -Force
+Write-ReleaseVerifier $VerifyDir
+$Verify = @($python, '-I', (Join-Path $VerifyDir 'release_verify.py'), '--keys', (Join-Path $VerifyDir 'release_keys.py'))
+$Floor = ''
+$InstalledVersionFile = Join-Path $InstallDir 'VERSION'
+if ((Test-Installed) -and (Test-Path $InstalledVersionFile)) { $Floor = (Get-Content $InstalledVersionFile -Raw).Trim() }
+$ZipPath = Get-VerifiedRelease -Verify $Verify -Base $ReleaseBase -Channel $ReleaseChannel `
+    -Name 'barhandler-manager.zip' -Dir $Tmp -Floor $Floor
+if (-not $ZipPath) {
+    Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Die "the release could not be verified (reason above) — nothing was installed or changed"
+}
 Expand-Archive -Path $ZipPath -DestinationPath $SrcRoot -Force
 
 # Preserve user config across re-installs.
@@ -277,36 +362,47 @@ try {
     Write-Host '✗ not reachable on http://localhost:9999' -ForegroundColor Red
 }
 "@
-$UpdatePs1 = @"
-# Pull the latest release. Equivalent to:
-#   irm https://github.com/$Repo/releases/latest/download/install.ps1 | iex
-# but with -Force so install.ps1 runs upgrade-mode without prompting.
-#
-# Download first, then verify it's a real (non-empty) installer before
-# running it. A transient GitHub failure must surface as an error in
-# update.log, not silently run an empty script as a no-op "success".
-`$url = 'https://github.com/$Repo/releases/latest/download/install.ps1'
+# update.ps1: downloads install.ps1, verifies it with THIS install's own
+# verifier (src\release_verify.py + src\release_keys.py) and only then runs
+# the verified text with -Force. Single-quoted template + tokens: nothing in
+# it is expanded here except the values put in below.
+$UpdatePs1 = @'
+# Update barhandler-manager to the current release: download install.ps1,
+# verify it against the signed manifest with the verifier of this install,
+# and only then run it with -Force (config.yaml, printers.json,
+# terminals.json are kept). Generated by the installer.
+$ErrorActionPreference = 'Stop'
 try {
-    `$resp = Invoke-WebRequest -Uri `$url -UseBasicParsing -TimeoutSec 30
-} catch {
-    Write-Host "✗ update: could not download install.ps1 (`$(`$_.Exception.Message))" -ForegroundColor Red
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+$InstallDir = '__INSTALL_DIR__'
+$ReleaseChannel = '__RELEASE_CHANNEL__'
+$ReleaseBase = if ($env:BHM_DOWNLOADS_BASE) { $env:BHM_DOWNLOADS_BASE } else { '__RELEASE_BASE__' }
+__GET_VERIFIED_RELEASE__
+$Verify = @((Join-Path $InstallDir '.venv\Scripts\python.exe'), '-I', (Join-Path $InstallDir 'src\release_verify.py'))
+$Floor = ''
+$versionFile = Join-Path $InstallDir 'VERSION'
+if (Test-Path $versionFile) { $Floor = (Get-Content $versionFile -Raw).Trim() }
+$Tmp = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "bhm-update-$(Get-Random)") -Force
+$file = Get-VerifiedRelease -Verify $Verify -Base $ReleaseBase -Channel $ReleaseChannel `
+    -Name 'install.ps1' -Dir $Tmp -Floor $Floor
+if (-not $file) {
+    Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host '✗ update: no verified installer (reason above) — nothing changed' -ForegroundColor Red
     exit 1
 }
-# GitHub serves release assets as application/octet-stream, so on PowerShell
-# 5.1 `\$resp.Content` comes back as a byte[] — interpolating that into a
-# string yields "60 35 10 ..." and Invoke-Expression chokes. Decode to text.
-if (`$resp.Content -is [byte[]]) {
-    `$code = [System.Text.Encoding]::UTF8.GetString(`$resp.Content)
-} else {
-    `$code = [string]`$resp.Content
-}
-if (`$code.Length -gt 0 -and `$code[0] -eq [char]0xFEFF) { `$code = `$code.Substring(1) }
-if (-not `$code -or `$code.Length -lt 100) {
-    Write-Host '✗ update: empty installer downloaded — nothing changed' -ForegroundColor Red
-    exit 1
-}
-Invoke-Expression "& { `$code } -Force"
-"@
+# Run the verified bytes as UTF-8 text: as a file without BOM, Windows
+# PowerShell 5.1 would read it in the ANSI code page.
+$code = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($file))
+Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+if ($code.Length -gt 0 -and $code[0] -eq [char]0xFEFF) { $code = $code.Substring(1) }
+& ([scriptblock]::Create($code)) -Force
+'@
+$GetVerifiedReleaseText = "function Get-VerifiedRelease {`n" + ${function:Get-VerifiedRelease}.ToString() + "`n}"
+$UpdatePs1 = $UpdatePs1.Replace('__INSTALL_DIR__', $InstallDir.Replace("'", "''"))
+$UpdatePs1 = $UpdatePs1.Replace('__RELEASE_CHANNEL__', $ReleaseChannel)
+$UpdatePs1 = $UpdatePs1.Replace('__RELEASE_BASE__', $ReleaseDefaultBase)
+$UpdatePs1 = $UpdatePs1.Replace('__GET_VERIFIED_RELEASE__', $GetVerifiedReleaseText)
 
 # Write the .ps1 helpers as UTF-8 *with BOM*. These contain non-ASCII
 # glyphs (✓ ▸ ⚠ ✗); Windows PowerShell 5.1 reads a BOM-less script using

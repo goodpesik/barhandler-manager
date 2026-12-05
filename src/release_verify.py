@@ -16,7 +16,8 @@ Acceptance rules (every failure raises ReleaseRejected and nothing is used):
 2. product and channel match;
 3. the version is strictly newer than the installed one, when the caller
    passes `installed_version` (install/update paths: no downgrade, even with a
-   replayed old manifest);
+   replayed old manifest); a (re)install passes `not_older_than` instead,
+   which also accepts the installed version itself but never an older one;
 4. the sequence is not lower than the last accepted one (`min_sequence`), so
    a replayed old manifest cannot freeze a client on an old release;
 5. each downloaded file matches the size and SHA-256 the manifest names.
@@ -150,8 +151,8 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
 # ---------------------------------------------------------------------------
 
 def decode_public_key(value: str) -> Optional[bytes]:
-    """Base64 of exactly 32 raw bytes → the bytes.
-    Anything else (a placeholder, a typo, a wrong length) → None, which makes
+    """Base64 of exactly 32 raw bytes -> the bytes.
+    Anything else (a placeholder, a typo, a wrong length) -> None, which makes
     every signature under that key_id fail."""
     try:
         raw = base64.b64decode(value, validate=True)
@@ -206,7 +207,7 @@ _FILE_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 
 
 def parse_version(s: str) -> tuple[int, int, int]:
-    """X.Y.Z → tuple; anything else → (0, 0, 0), so a malformed local VERSION
+    """X.Y.Z -> tuple; anything else -> (0, 0, 0), so a malformed local VERSION
     can never claim to be newer than a release."""
     m = _VERSION_RE.match(s or "")
     if not m:
@@ -264,6 +265,7 @@ def verify_manifest(
     product: str = PRODUCT,
     channel: str = CHANNEL,
     installed_version: Optional[str] = None,
+    not_older_than: Optional[str] = None,
     min_sequence: int = 0,
 ) -> dict:
     """Apply every acceptance rule; return the parsed manifest. Raises
@@ -278,6 +280,10 @@ def verify_manifest(
         if installed_version is not None and not is_newer(doc["version"], installed_version):
             raise ReleaseRejected(
                 f"manifest version {doc['version']} is not newer than installed {installed_version}",
+            )
+        if not_older_than is not None and is_newer(not_older_than, doc["version"]):
+            raise ReleaseRejected(
+                f"manifest version {doc['version']} is older than installed {not_older_than}",
             )
         if doc["sequence"] < min_sequence:
             raise ReleaseRejected(
@@ -369,7 +375,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--sig", required=True, type=Path)
     parser.add_argument("--keys", type=Path, default=Path(__file__).with_name("release_keys.py"))
     parser.add_argument("--channel", default=CHANNEL)
-    parser.add_argument("--installed", default=None)
+    parser.add_argument("--installed", default=None, help="accept only a version newer than this")
+    parser.add_argument("--not-older-than", default=None, help="accept this version or a newer one (reinstall)")
     parser.add_argument("--min-sequence", type=int, default=0)
     parser.add_argument("--file", type=Path, default=None)
     parser.add_argument("--name", default=None, help="file name in the manifest (default: basename of --file)")
@@ -379,6 +386,7 @@ def main(argv: Optional[list] = None) -> int:
         manifest = verify_manifest(
             args.manifest.read_bytes(), args.sig.read_bytes(), load_keys_file(args.keys),
             channel=args.channel, installed_version=args.installed,
+            not_older_than=args.not_older_than,
             min_sequence=args.min_sequence,
         )
         if args.file is not None:

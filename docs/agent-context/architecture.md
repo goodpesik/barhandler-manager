@@ -64,10 +64,11 @@ barhandler-manager/
 ## Release flow
 
 - Branch model: `main` (dev) → `production` (releases).
-- CI on push to `production` (`.github/workflows/publish.yml`): auto-bumps VERSION + creates GitHub release with tag `v0.3.X`.
-- Installer source archive: the release asset `https://github.com/goodpesik/barhandler-manager/releases/latest/download/barhandler-manager.tar.gz` (`barhandler-manager.zip` for `install.ps1`), built by `publish.yml`. Files sit at the archive root (no top-level folder). Rollback = publish an older release as latest.
-- Latest release: `https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.sh` (+ `install-android.sh`).
-- Operator updates: dashboard "Оновити" button → `POST /system/update` → spawns `update.sh` → curls installer with `--force`. Manager restarts itself.
+- CI on push to `production` (`.github/workflows/publish.yml`): builds, signs (ed25519) and uploads the release to `https://downloads.barhandler.com/device-handler/` (bucket `petshandler`, prefix `device-handler/`): `stable/manifest.json` + `.sig`, immutable `releases/<X.Y.Z>/<file>`, `stable/<file>` aliases for download buttons.
+- Installers are staged by `scripts/stage_installers.py`: it embeds `src/release_verify.py` and `src/release_keys.py` byte for byte into `install.sh`, `install-android.sh` (via `installers/release-fetch.sh`) and `install.ps1`. The installers in git hold only markers and install nothing unstaged.
+- Every installer downloads `stable/manifest.json` + `.sig`, verifies them with the embedded verifier, then downloads `barhandler-manager.tar.gz` (`.zip` for `install.ps1`) from `releases/<version>/` and checks its size and SHA-256 BEFORE unpacking. An older release than the installed one is refused; the same one may be reinstalled. Files sit at the archive root (no top-level folder).
+- Bootstrap: `curl -fsSL https://downloads.barhandler.com/device-handler/stable/install.sh | bash` (+ `install-android.sh`, `install.ps1`). Rollback = a new, higher release (clients never downgrade).
+- Operator updates: dashboard "Оновити" button → `POST /system/update` → spawns `update.sh` / `update.ps1` (written by the installer) → it verifies the installer with the INSTALLED `src/release_verify.py` and runs it with `--force` / `-Force` only after that. The mac app and the Windows exe update through the manager itself (`src/routes/system.py`, verified the same way).
 
 ## SSI ECR JSON protocol
 

@@ -126,6 +126,14 @@ def test_no_downgrade_and_no_lower_sequence():
     assert rv.verify_manifest(m, sig, key.table(), installed_version="2.9.9", min_sequence=100)
 
 
+def test_reinstall_accepts_the_installed_version_but_never_an_older_one():
+    key, m = Key(), manifest_bytes(version="3.0.0")
+    sig = key.sig_doc(m)
+    assert rv.verify_manifest(m, sig, key.table(), not_older_than="3.0.0")
+    with pytest.raises(ReleaseRejected, match="older than installed"):
+        rv.verify_manifest(m, sig, key.table(), not_older_than="3.0.1")
+
+
 @pytest.mark.parametrize("name,path", [
     ("install.sh", "stable/install.sh"),
     ("install.sh", "releases/3.0.0/../2.0.0/install.sh"),

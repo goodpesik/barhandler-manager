@@ -62,27 +62,27 @@
 Два способи — обирай зручніший:
 
 - **Інсталятор `.pkg`** (подвійний клік) — обери під свій процесор:
-  **[Apple Silicon (M1–M4)](https://github.com/goodpesik/barhandler-manager/releases/latest/download/device-handler-silicon.pkg)** · **[Intel](https://github.com/goodpesik/barhandler-manager/releases/latest/download/device-handler-intel.pkg)**.
+  **[Apple Silicon (M1–M4)](https://downloads.barhandler.com/device-handler/stable/device-handler-silicon.pkg)** · **[Intel](https://downloads.barhandler.com/device-handler/stable/device-handler-intel.pkg)**.
   Який у тебе — меню  → **About This Mac**, рядок «Chip» (Apple M…) або «Processor» (Intel).
   Звичайний майстер: прогрес, «готово» і посилання на сторінку менеджера. Менеджер запускається одразу, без перелогіну. Збірка підписана й пронотаризована Apple, тож жодних «непідтверджений розробник».
-- **Або через термінал** (без жодних попереджень Gatekeeper): `curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.sh | bash`
+- **Або через термінал** (без жодних попереджень Gatekeeper): `curl -fsSL https://downloads.barhandler.com/device-handler/stable/install.sh | bash`
 
 #### Linux / Raspberry Pi
 
 ```bash
-curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.sh | bash
+curl -fsSL https://downloads.barhandler.com/device-handler/stable/install.sh | bash
 ```
 
 #### Windows
 
-Встановлення виконується інсталятором **[device-handler-setup.exe](https://github.com/goodpesik/barhandler-manager/releases/latest/download/device-handler-setup.exe)** — прав адміністратора та Python не потребує.
+Встановлення виконується інсталятором **[device-handler-setup.exe](https://downloads.barhandler.com/device-handler/stable/device-handler-setup.exe)** — прав адміністратора та Python не потребує.
 
 Інсталятор автоматично видаляє попередню версію (зокрема стару Python-версію та її завдання автозапуску), встановлює поточну начисто, налаштовує автозапуск при вході в систему та додає запис до розділу «Програми та засоби» для подальшого видалення. Друк по USB виконується через стандартний драйвер принтера Windows (принтер лишається доступним для інших програм), USB-термінал ПриватБанку працює через віртуальний COM-порт. Оновлення застосовуються кнопкою **«⬆ Оновити»** на дашборді.
 
 <details><summary>Альтернатива — Python-версія через PowerShell</summary>
 
 ```powershell
-irm https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.ps1 | iex
+irm https://downloads.barhandler.com/device-handler/stable/install.ps1 | iex
 ```
 
 Ставить Python + менеджер у `~/.barhandler-manager/` як Scheduled Task. USB-друк і USB-термінал у цій версії обмежені — для них бери `.exe`-інсталятор.
@@ -92,8 +92,10 @@ irm https://github.com/goodpesik/barhandler-manager/releases/latest/download/ins
 #### Android (Termux)
 
 ```bash
-curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/install-android.sh | bash
+curl -fsSL https://downloads.barhandler.com/device-handler/stable/install-android.sh | bash
 ```
+
+Покрокова інструкція встановлення на Android для користувачів міститься в документації продукту (розділ Device Handler); тут — лише команда.
 
 Скриптові інсталери (macOS / Linux / Android та Windows-PowerShell): ставлять Python 3.11+, розпаковують менеджер у `~/.barhandler-manager/`, створюють virtualenv, ставлять залежності та реєструють службу автозапуску (launchd на macOS, systemd на Linux, termux-services на Android, Scheduled Task на Windows). Windows-`.exe` — самодостатній, Python не потрібен.
 
@@ -104,7 +106,7 @@ curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/downl
 1. **Відкрий Термінал.** Натисни `Cmd` + `Пробіл` (відкриється пошук Spotlight), набери `Terminal` або `Термінал`, натисни `Enter`. *(Альтернатива: Finder → Програми → Утиліти → Термінал.)* Відкриється чорне/біле вікно з текстовим рядком.
 2. **Встав команду встановлення.** Скопіюй рядок нижче повністю, встав у Термінал (`Cmd` + `V`) і натисни `Enter`:
    ```bash
-   curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.sh | bash
+   curl -fsSL https://downloads.barhandler.com/device-handler/stable/install.sh | bash
    ```
 3. **Що відбувається далі:** скрипт завантажує менеджер у теку `~/.barhandler-manager/`, за потреби ставить Python, створює службу автозапуску. У Терміналі побігтимуть рядки логу — це нормально, чекай.
 4. **Якщо спитає пароль** (`Password:`) — це пароль твого користувача Mac (той, яким входиш у систему). Введи його й натисни `Enter`. **Символи не показуються під час набору — це нормально**, просто друкуй наосліп.
@@ -113,7 +115,7 @@ curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/downl
 
 #### 🪟 Докладніше — Windows
 
-1. **Завантаження інсталятора.** Файл [device-handler-setup.exe](https://github.com/goodpesik/barhandler-manager/releases/latest/download/device-handler-setup.exe) зберігається до теки «Завантаження».
+1. **Завантаження інсталятора.** Файл [device-handler-setup.exe](https://downloads.barhandler.com/device-handler/stable/device-handler-setup.exe) зберігається до теки «Завантаження».
 2. **Встановлення.** Запуск `device-handler-setup.exe` → **Далі → Встановити**. Якщо з'явиться попередження *«Windows захистив ваш ПК» (SmartScreen)* — оберіть **«Докладніше» → «Виконати в будь-якому разі»**: файл не має цифрового підпису, це очікувано. Права адміністратора не потрібні.
 3. **Завершення.** Інсталятор видаляє попередню версію (за наявності), встановлює поточну, вмикає автозапуск і запускає менеджер; наприкінці відкривається дашборд на **http://localhost:9999/**.
 
@@ -230,7 +232,7 @@ python3 -m venv .venv
 
 ### Релізи
 
-`main` — щоденна розробка; релізи з `production` через GitHub Releases. Налаштування (`printers.json`, `terminals.json`, `config.yaml`) переживають оновлення. Запустіть `update.sh` коли зʼявиться новий реліз.
+`main` — щоденна розробка; релізи з `production` публікуються у сховище завантажень `https://downloads.barhandler.com/device-handler/` (підписаний маніфест і збірки). Налаштування (`printers.json`, `terminals.json`, `config.yaml`) переживають оновлення. Запустіть `update.sh` коли зʼявиться новий реліз.
 
 ### Ліцензія
 
@@ -300,27 +302,27 @@ Tested on: STMicro-class 58 mm USB, Epson TM-i (network), Xprinter XP-246B (48 m
 Two options — whichever you prefer:
 
 - **`.pkg` installer** (double-click) — pick the one for your chip:
-  **[Apple Silicon (M1–M4)](https://github.com/goodpesik/barhandler-manager/releases/latest/download/device-handler-silicon.pkg)** · **[Intel](https://github.com/goodpesik/barhandler-manager/releases/latest/download/device-handler-intel.pkg)**.
+  **[Apple Silicon (M1–M4)](https://downloads.barhandler.com/device-handler/stable/device-handler-silicon.pkg)** · **[Intel](https://downloads.barhandler.com/device-handler/stable/device-handler-intel.pkg)**.
   Not sure which you have?  → **About This Mac**: "Chip" (Apple M…) or "Processor" (Intel).
   A normal wizard: progress, a "done" screen and a link to the manager page. The manager starts right away, no re-login. The build is signed and notarized by Apple, so there is no "unidentified developer" prompt.
-- **Or via the terminal** (no Gatekeeper prompt at all): `curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.sh | bash`
+- **Or via the terminal** (no Gatekeeper prompt at all): `curl -fsSL https://downloads.barhandler.com/device-handler/stable/install.sh | bash`
 
 #### Linux / Raspberry Pi
 
 ```bash
-curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.sh | bash
+curl -fsSL https://downloads.barhandler.com/device-handler/stable/install.sh | bash
 ```
 
 #### Windows
 
-Installation is performed by the **[device-handler-setup.exe](https://github.com/goodpesik/barhandler-manager/releases/latest/download/device-handler-setup.exe)** installer — it requires neither administrator rights nor Python.
+Installation is performed by the **[device-handler-setup.exe](https://downloads.barhandler.com/device-handler/stable/device-handler-setup.exe)** installer — it requires neither administrator rights nor Python.
 
 The installer automatically removes any previous version (including the old Python install and its auto-start task), installs the current one clean, configures start-up at logon, and adds an entry to "Apps & features" for later removal. USB printing goes through the standard Windows printer driver (the printer stays available to other applications); the PrivatBank USB terminal works over a virtual COM port. Updates are applied with the **"⬆ Update"** button on the dashboard.
 
 <details><summary>Alternative — Python version via PowerShell</summary>
 
 ```powershell
-irm https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.ps1 | iex
+irm https://downloads.barhandler.com/device-handler/stable/install.ps1 | iex
 ```
 
 Installs Python + the manager into `~/.barhandler-manager/` as a Scheduled Task. USB printing and the USB terminal are limited in this build — use the `.exe` installer for those.
@@ -330,8 +332,10 @@ Installs Python + the manager into `~/.barhandler-manager/` as a Scheduled Task.
 #### Android (Termux)
 
 ```bash
-curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/install-android.sh | bash
+curl -fsSL https://downloads.barhandler.com/device-handler/stable/install-android.sh | bash
 ```
+
+Step-by-step Android installation for users lives in the product documentation (Device Handler section); this is only the command.
 
 The script installers (macOS / Linux / Android and Windows-PowerShell): install Python 3.11+, unpack the manager to `~/.barhandler-manager/`, create a virtualenv, install dependencies, and register an auto-start service (launchd on macOS, systemd on Linux, termux-services on Android, Scheduled Task on Windows). The Windows `.exe` is self-contained — no Python needed.
 
@@ -344,7 +348,7 @@ After install: `http://localhost:9999/` for the dashboard, `http://localhost:999
 1. **Open Terminal.** Press `Cmd` + `Space` (Spotlight), type `Terminal`, press `Enter`. *(Or Finder → Applications → Utilities → Terminal.)* A window with a text prompt opens.
 2. **Paste the install command.** Copy the line below in full, paste it into Terminal (`Cmd` + `V`), press `Enter`:
    ```bash
-   curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.sh | bash
+   curl -fsSL https://downloads.barhandler.com/device-handler/stable/install.sh | bash
    ```
 3. **What happens next:** the script downloads the manager into `~/.barhandler-manager/`, installs Python if needed, and registers the auto-start service. Log lines scroll by — that's normal, wait for it.
 4. **If it asks for a password** (`Password:`) that's your Mac login password. Type it and press `Enter`. **The characters don't appear as you type — that's normal**, just type it blind.
@@ -353,7 +357,7 @@ After install: `http://localhost:9999/` for the dashboard, `http://localhost:999
 
 #### 🪟 More detail — Windows
 
-1. **Download.** The [device-handler-setup.exe](https://github.com/goodpesik/barhandler-manager/releases/latest/download/device-handler-setup.exe) file is saved to the Downloads folder.
+1. **Download.** The [device-handler-setup.exe](https://downloads.barhandler.com/device-handler/stable/device-handler-setup.exe) file is saved to the Downloads folder.
 2. **Installation.** Run `device-handler-setup.exe` → **Next → Install**. If a *"Windows protected your PC" (SmartScreen)* prompt appears, choose **"More info" → "Run anyway"**: the file is unsigned, which is expected. Administrator rights are not required.
 3. **Completion.** The installer removes any previous version, installs the current one, enables auto-start, and launches the manager; the dashboard opens at **http://localhost:9999/**.
 
@@ -468,7 +472,7 @@ python3 -m venv .venv
 
 ### Releases
 
-`main` is the day-to-day branch; releases ship from `production` via GitHub Releases. Settings (`printers.json`, `terminals.json`, `config.yaml`) survive upgrades. Run `update.sh` when a new release lands.
+`main` is the day-to-day branch; releases ship from `production` to the download storage `https://downloads.barhandler.com/device-handler/` (signed manifest and builds). Settings (`printers.json`, `terminals.json`, `config.yaml`) survive upgrades. Run `update.sh` when a new release lands.
 
 ### License
 
