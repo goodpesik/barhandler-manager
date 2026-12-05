@@ -1,0 +1,371 @@
+"""Verify signed Device Handler releases: manifest signature, acceptance rules
+and the SHA-256 + size of every downloaded file.
+
+Standard library only, on purpose: the same file runs inside the manager, as a
+CLI from the installed copy (`python -I src/release_verify.py ...`) and
+injected into the installers, where no third-party package is available yet
+(Termux, PowerShell 5.1 and macOS LibreSSL have no usable ed25519).
+
+Signature scheme: ed25519 (RFC 8032), verify only. The signed bytes are the
+exact published `manifest.json` bytes; nobody re-serialises before checking.
+`manifest.json.sig` is JSON: {"key_id": "<id>", "sig": "<base64 of 64 bytes>"}.
+
+Acceptance rules (every failure raises ReleaseRejected and nothing is used):
+1. the signature is valid under a TRUSTED key_id (placeholder keys are never
+   trusted, so a build that still carries them refuses every manifest);
+2. product and channel match;
+3. the version is strictly newer than the installed one, when the caller
+   passes `installed_version` (install/update paths: no downgrade, even with a
+   replayed old manifest);
+4. the sequence is not lower than the last accepted one (`min_sequence`), so
+   a replayed old manifest cannot freeze a client on an old release;
+5. each downloaded file matches the size and SHA-256 the manifest names.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import base64
+import binascii
+import hashlib
+import json
+import logging
+import re
+import sys
+from pathlib import Path
+from typing import Mapping, Optional
+
+PRODUCT = "device-handler"
+CHANNEL = "stable"
+DOWNLOADS_BASE = "https://downloads.barhandler.com/device-handler"
+MANIFEST_SCHEMA = 1
+
+logger = logging.getLogger("release_verify")
+
+
+class ReleaseRejected(Exception):
+    """A manifest, signature or file failed a check. The message is the
+    reason, safe to log (it never carries key material)."""
+
+
+# ---------------------------------------------------------------------------
+# ed25519 verification (RFC 8032 section 5.1.7), extended coordinates.
+# ---------------------------------------------------------------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
+
+
+def _point_add(a: tuple, b: tuple) -> tuple:
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    e = (y1 - x1) * (y2 - x2) % _P
+    f = (y1 + x1) * (y2 + x2) % _P
+    g = 2 * t1 * t2 * _D % _P
+    h = 2 * z1 * z2 % _P
+    e, f, g, h = f - e, h - g, h + g, f + e
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _scalar_mult(k: int, point: tuple) -> tuple:
+    result = (0, 1, 1, 0)
+    while k > 0:
+        if k & 1:
+            result = _point_add(result, point)
+        point = _point_add(point, point)
+        k >>= 1
+    return result
+
+
+def _point_equal(a: tuple, b: tuple) -> bool:
+    x1, y1, z1, _ = a
+    x2, y2, z2, _ = b
+    return (x1 * z2 - x2 * z1) % _P == 0 and (y1 * z2 - y2 * z1) % _P == 0
+
+
+def _recover_x(y: int, sign: int) -> Optional[int]:
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P != 0:
+        x = x * _SQRT_M1 % _P
+    if (x * x - x2) % _P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _P - x
+    return x
+
+
+def _decode_point(raw: bytes) -> Optional[tuple]:
+    if len(raw) != 32:
+        return None
+    y = int.from_bytes(raw, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, x * y % _P)
+
+
+def _encode_point(point: tuple) -> bytes:
+    x, y, z, _ = point
+    zinv = pow(z, _P - 2, _P)
+    x, y = x * zinv % _P, y * zinv % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+_BASE_Y = 4 * pow(5, _P - 2, _P) % _P
+_BASE = (_recover_x(_BASE_Y, 0), _BASE_Y, 1, _recover_x(_BASE_Y, 0) * _BASE_Y % _P)
+
+
+def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """True only when `signature` is a valid RFC 8032 ed25519 signature of
+    `message` under `public_key` (32 raw bytes). Non-canonical encodings and
+    S >= L are rejected."""
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    a = _decode_point(public_key)
+    r = _decode_point(signature[:32])
+    if a is None or r is None:
+        return False
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _L:
+        return False
+    h = int.from_bytes(
+        hashlib.sha512(signature[:32] + public_key + message).digest(), "little",
+    ) % _L
+    return _point_equal(_scalar_mult(s, _BASE), _point_add(r, _scalar_mult(h, a)))
+
+
+# ---------------------------------------------------------------------------
+# Keys
+# ---------------------------------------------------------------------------
+
+def decode_public_key(value: str) -> Optional[bytes]:
+    """Base64 of exactly 32 raw bytes → the bytes.
+    Anything else (a placeholder, a typo, a wrong length) → None, which makes
+    every signature under that key_id fail."""
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError, TypeError):
+        return None
+    return raw if len(raw) == 32 else None
+
+
+def trusted_key(keys: Mapping[str, str], key_id: str) -> bytes:
+    if key_id not in keys:
+        raise ReleaseRejected(f"signature key_id {key_id!r} is not trusted")
+    raw = decode_public_key(keys[key_id])
+    if raw is None:
+        raise ReleaseRejected(
+            f"trusted key {key_id!r} is not a valid public key (placeholder build refuses every release)",
+        )
+    return raw
+
+
+def parse_signature(sig_bytes: bytes) -> tuple[str, bytes]:
+    try:
+        doc = json.loads(sig_bytes)
+        key_id, sig_b64 = doc["key_id"], doc["sig"]
+        sig = base64.b64decode(sig_b64, validate=True)
+    except (ValueError, KeyError, TypeError, binascii.Error) as e:
+        raise ReleaseRejected(f"signature file is malformed: {type(e).__name__}") from None
+    if not isinstance(key_id, str) or len(sig) != 64:
+        raise ReleaseRejected("signature file is malformed: bad key_id or length")
+    return key_id, sig
+
+
+def verify_signature(keys: Mapping[str, str], message: bytes, sig_bytes: bytes) -> str:
+    """Check a detached signature document over `message`; returns the key_id."""
+    key_id, sig = parse_signature(sig_bytes)
+    if not ed25519_verify(trusted_key(keys, key_id), message, sig):
+        raise ReleaseRejected(f"signature does not verify under key {key_id!r}")
+    return key_id
+
+
+# ---------------------------------------------------------------------------
+# Manifest
+# ---------------------------------------------------------------------------
+
+_STRICT_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def parse_version(s: str) -> tuple[int, int, int]:
+    """X.Y.Z → tuple; anything else → (0, 0, 0), so a malformed local VERSION
+    can never claim to be newer than a release."""
+    m = _VERSION_RE.match(s or "")
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def is_newer(latest: str, current: str) -> bool:
+    return parse_version(latest) > parse_version(current)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _check_file_entry(name: str, entry: object, version: str) -> None:
+    if not isinstance(entry, dict):
+        raise ReleaseRejected(f"manifest file {name!r} is not an object")
+    path = entry.get("path")
+    prefix = f"releases/{version}/"
+    if not (isinstance(path, str) and path.startswith(prefix) and ".." not in path):
+        raise ReleaseRejected(f"manifest file {name!r} has a path outside {prefix}")
+    if not _is_int(entry.get("size")):
+        raise ReleaseRejected(f"manifest file {name!r} has no valid size")
+    sha = entry.get("sha256")
+    if not (isinstance(sha, str) and _SHA256_RE.fullmatch(sha)):
+        raise ReleaseRejected(f"manifest file {name!r} has no valid sha256")
+
+
+def parse_manifest(manifest_bytes: bytes) -> dict:
+    """Structural checks of a manifest whose signature already verified."""
+    try:
+        doc = json.loads(manifest_bytes)
+    except ValueError:
+        raise ReleaseRejected("manifest is not valid JSON") from None
+    if not isinstance(doc, dict) or doc.get("schema") != MANIFEST_SCHEMA:
+        raise ReleaseRejected("manifest schema is not supported")
+    version = doc.get("version")
+    if not (isinstance(version, str) and _STRICT_VERSION_RE.fullmatch(version)):
+        raise ReleaseRejected("manifest version is not X.Y.Z")
+    if not _is_int(doc.get("sequence")):
+        raise ReleaseRejected("manifest sequence is not a non-negative integer")
+    files = doc.get("files")
+    if not isinstance(files, dict) or not files:
+        raise ReleaseRejected("manifest lists no files")
+    for name, entry in files.items():
+        _check_file_entry(name, entry, version)
+    return doc
+
+
+def verify_manifest(
+    manifest_bytes: bytes,
+    sig_bytes: bytes,
+    keys: Mapping[str, str],
+    *,
+    product: str = PRODUCT,
+    channel: str = CHANNEL,
+    installed_version: Optional[str] = None,
+    min_sequence: int = 0,
+) -> dict:
+    """Apply every acceptance rule; return the parsed manifest. Raises
+    ReleaseRejected (already logged at warning) on the first failure."""
+    try:
+        key_id = verify_signature(keys, manifest_bytes, sig_bytes)
+        doc = parse_manifest(manifest_bytes)
+        if doc.get("product") != product or doc.get("channel") != channel:
+            raise ReleaseRejected(
+                f"manifest is for {doc.get('product')!r}/{doc.get('channel')!r}, expected {product!r}/{channel!r}",
+            )
+        if installed_version is not None and not is_newer(doc["version"], installed_version):
+            raise ReleaseRejected(
+                f"manifest version {doc['version']} is not newer than installed {installed_version}",
+            )
+        if doc["sequence"] < min_sequence:
+            raise ReleaseRejected(
+                f"manifest sequence {doc['sequence']} is lower than the last accepted {min_sequence}",
+            )
+    except ReleaseRejected as e:
+        logger.warning("release manifest rejected: %s", e)
+        raise
+    logger.info(
+        "release manifest verified: version=%s sequence=%s key=%s",
+        doc["version"], doc["sequence"], key_id,
+    )
+    return doc
+
+
+def file_entry(manifest: dict, name: str) -> dict:
+    entry = manifest["files"].get(name)
+    if entry is None:
+        reason = f"manifest {manifest['version']} has no file {name!r}"
+        logger.warning("release file rejected: %s", reason)
+        raise ReleaseRejected(reason)
+    return entry
+
+
+def verify_file(path: Path, entry: Mapping, name: str = "") -> None:
+    """The file at `path` must have exactly the size and SHA-256 of `entry`."""
+    label = name or Path(entry.get("path", "")).name
+    try:
+        size = path.stat().st_size
+        if size != entry["size"]:
+            raise ReleaseRejected(f"{label}: size {size} != manifest {entry['size']}")
+        digest = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != entry["sha256"]:
+            raise ReleaseRejected(f"{label}: sha256 does not match the manifest")
+    except OSError as e:
+        reason = f"{label}: cannot read file ({type(e).__name__})"
+        logger.warning("release file rejected: %s", reason)
+        raise ReleaseRejected(reason) from None
+    except ReleaseRejected as e:
+        logger.warning("release file rejected: %s", e)
+        raise
+    logger.info("release file verified: %s (%d bytes)", label, size)
+
+
+# ---------------------------------------------------------------------------
+# CLI: exit 0 = accepted, 1 = rejected.
+# ---------------------------------------------------------------------------
+
+def load_keys_file(path: Path) -> dict:
+    """Read the TRUSTED_KEYS literal from a release_keys.py without importing
+    or executing it (the CLI runs under `python -I`, so `src` is not on
+    sys.path)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "TRUSTED_KEYS" for t in node.targets
+        ):
+            return dict(ast.literal_eval(node.value))
+    raise OSError(f"no TRUSTED_KEYS in {path.name}")
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify a signed Device Handler release.")
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--sig", required=True, type=Path)
+    parser.add_argument("--keys", type=Path, default=Path(__file__).with_name("release_keys.py"))
+    parser.add_argument("--channel", default=CHANNEL)
+    parser.add_argument("--installed", default=None)
+    parser.add_argument("--min-sequence", type=int, default=0)
+    parser.add_argument("--file", type=Path, default=None)
+    parser.add_argument("--name", default=None, help="file name in the manifest (default: basename of --file)")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr)
+    try:
+        manifest = verify_manifest(
+            args.manifest.read_bytes(), args.sig.read_bytes(), load_keys_file(args.keys),
+            channel=args.channel, installed_version=args.installed,
+            min_sequence=args.min_sequence,
+        )
+        if args.file is not None:
+            name = args.name or args.file.name
+            verify_file(args.file, file_entry(manifest, name), name)
+    except ReleaseRejected:
+        return 1
+    except OSError as e:
+        logger.warning("release check failed: cannot read input (%s)", type(e).__name__)
+        return 1
+    print(manifest["version"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

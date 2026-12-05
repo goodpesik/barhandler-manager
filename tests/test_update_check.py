@@ -46,3 +46,44 @@ def test_has_update_false_when_same_or_older():
     assert c.has_update is False
     c.latest_version = "0.3.0"
     assert c.has_update is False
+
+
+# --- signed manifest source ----------------------------------------------
+
+import asyncio  # noqa: E402
+
+from tests._release_signing import Key, manifest_bytes  # noqa: E402
+
+
+def _checker(key, state_path, payload):
+    c = UpdateChecker(current_version="2.3.0", keys=key.table(), state_path=state_path)
+
+    async def fetch():
+        return payload
+
+    c._fetch = fetch
+    return c
+
+
+def test_accepted_manifest_sets_release_and_persists_sequence(tmp_path):
+    key, state = Key(), tmp_path / "update_state.json"
+    m = manifest_bytes(version="3.0.0", sequence=500)
+    c = _checker(key, state, (m, key.sig_doc(m)))
+    asyncio.run(c.check_once())
+    assert c.has_update is True
+    assert c.release_url.endswith("/releases/3.0.0/notes.html")
+    assert c.verified_manifest["sequence"] == 500
+
+    old = manifest_bytes(version="3.1.0", sequence=499)
+    restarted = _checker(key, state, (old, key.sig_doc(old)))
+    asyncio.run(restarted.check_once())
+    assert restarted.latest_version is None
+
+
+def test_rejected_manifest_leaves_no_update(tmp_path):
+    key, attacker = Key(), Key()
+    m = manifest_bytes(version="9.0.0")
+    c = _checker(key, tmp_path / "s.json", (m, attacker.sig_doc(m)))
+    asyncio.run(c.check_once())
+    assert c.snapshot()["has_update"] is False
+    assert not (tmp_path / "s.json").exists()
