@@ -34,14 +34,23 @@ VERSION="$(tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.0.0)"
 # «1.2.3.4» і навіть «1..2», хоч повідомлення обіцяло інше. «1..2» найгірше:
 # у порівнянні версій в інсталяторі порожній компонент дає NaN, а NaN не
 # більший і не менший — тобто вирок про версії тихо плив (знайдено ревʼю).
-case "$VERSION" in
+# A pre-release X.Y.Z-beta.N (beta channel): macOS compares and stores only
+# numeric versions, so the package and the installer's version check use the
+# numeric part (PKG_CORE); postinstall still waits for the full VERSION.
+PKG_CORE="${VERSION%%-beta.*}"
+if [ "$PKG_CORE" != "$VERSION" ]; then
+  case "${VERSION#"$PKG_CORE"-beta.}" in
+    ''|*[!0-9]*) echo "::error::VERSION has the form '$VERSION', expected X.Y.Z or X.Y.Z-beta.N"; exit 1 ;;
+  esac
+fi
+case "$PKG_CORE" in
   [0-9]|[0-9][0-9]) : ;;   # службові збірки з одним числом лишаємо дозволеними
-  *) case "$VERSION" in
+  *) case "$PKG_CORE" in
        [0-9]*.[0-9]*.[0-9]*) : ;;
        *) echo "::error::VERSION має вигляд «$VERSION» — очікую X.Y.Z"; exit 1 ;;
      esac ;;
 esac
-case "$VERSION" in
+case "$PKG_CORE" in
   *[!0-9.]*|*..*|.*|*.) echo "::error::VERSION має вигляд «$VERSION» — очікую X.Y.Z"; exit 1 ;;
 esac
 
@@ -75,12 +84,12 @@ grep -q "WANT_VERSION=\"$VERSION\"" "$SCRIPTS/postinstall" \
 echo "==> опис компонента"
 bash "$(dirname "$0")/mac_component_plist.sh" "$WORKDIR/root" "$WORKDIR/component.plist"
 
-echo "==> pkgbuild ($VERSION)"
+echo "==> pkgbuild ($VERSION, package version $PKG_CORE)"
 pkgbuild --root "$WORKDIR/root" \
   --component-plist "$WORKDIR/component.plist" \
   --scripts "$SCRIPTS" \
   --identifier "$IDENTIFIER" \
-  --version "$VERSION" \
+  --version "$PKG_CORE" \
   --install-location / \
   "$WORKDIR/app.pkg"
 
@@ -89,11 +98,11 @@ pkgbuild --root "$WORKDIR/root" \
 # «оновлення з X до Y», а не «вже встановлено». Тримати номер руками в XML
 # означало б розбіжність із першим же релізом.
 DIST_RENDERED="$WORKDIR/distribution.xml"
-sed "s/__PKG_VERSION__/$VERSION/g" "$DIST" > "$DIST_RENDERED"
+sed "s/__PKG_VERSION__/$PKG_CORE/g" "$DIST" > "$DIST_RENDERED"
 grep -q "__PKG_VERSION__" "$DIST_RENDERED" \
   && { echo "::error::версію в distribution не підставлено"; exit 1; }
-grep -q "PKG_VERSION = \"$VERSION\"" "$DIST_RENDERED" \
-  || { echo "::error::у distribution немає PKG_VERSION = \"$VERSION\""; exit 1; }
+grep -q "PKG_VERSION = \"$PKG_CORE\"" "$DIST_RENDERED" \
+  || { echo "::error::у distribution немає PKG_VERSION = \"$PKG_CORE\""; exit 1; }
 
 echo "==> productbuild (майстер: вітання, прогрес, фінал)"
 # --package-path: distribution посилається на app.pkg по імені.

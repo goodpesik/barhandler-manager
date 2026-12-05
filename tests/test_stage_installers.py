@@ -316,3 +316,54 @@ def test_powershell_installer_passes_the_sequence_floor_to_the_verifier():
     for bad in ("", "4a", "1; rm", "1" * 19):
         assert not re.fullmatch(guard, bad), bad
     assert re.search(r"--manifest \$manifest --sig \$sig @floorArgs", body)
+
+
+def _serve_beta(root: Path, key: Key, body: bytes, version="3.0.0-beta.1") -> str:
+    entries = {"barhandler-manager.tar.gz": {
+        "path": f"releases/{version}/barhandler-manager.tar.gz", "size": len(body),
+        "sha256": hashlib.sha256(body).hexdigest(),
+    }}
+    m = manifest_bytes(version=version, channel="beta", files=entries)
+    (root / "beta").mkdir(parents=True)
+    (root / "beta" / "manifest.json").write_bytes(m)
+    (root / "beta" / "manifest.json.sig").write_bytes(key.sig_doc(m))
+    (root / "releases" / version).mkdir(parents=True)
+    (root / "releases" / version / "barhandler-manager.tar.gz").write_bytes(body)
+    return root.as_uri()
+
+
+@pytest.mark.parametrize("channel_env,fetched", [("beta", True), ("", False), ("nightly", False)])
+def test_installer_reads_and_verifies_the_beta_manifest_only_on_the_beta_channel(tmp_path, channel_env, fetched):
+    """A stable-staged installer on BHM_CHANNEL=beta reads beta/ and asks
+    the verifier for the beta channel; without it (or with an unknown name,
+    which means stable) it reads stable/, where nothing is published here."""
+    key = Key()
+    base = _serve_beta(tmp_path / "srv", key, b"beta archive")
+    done, got = _fetch(tmp_path, key, base, BHM_CHANNEL=channel_env)
+    assert (done.returncode == 0) is fetched, done.stderr
+    assert got.exists() is fetched
+
+
+@pytest.mark.parametrize("args,env,saved", [
+    ("--force --channel beta", {}, "beta"),      # chosen by the person: saved
+    ("--channel=beta", {}, "beta"),
+    ("--force", {"BHM_CHANNEL": "beta"}, None),   # an update run: config.yaml stays as it was
+    ("--force", {}, None),                        # stable default: nothing written
+])
+def test_installer_saves_only_a_chosen_channel_into_config(tmp_path, args, env, saved):
+    install_dir = tmp_path / "inst"
+    install_dir.mkdir()
+    config = "server:\n  port: 9999\n# release_channel: comment stays\nrelease_channel: stable\n"
+    (install_dir / "config.yaml").write_text(config)
+    done = _bash(
+        f"set -- {args}\nINSTALL_DIR='{install_dir}'\n" + _fetch_block(Key())
+        + "\nsave_release_channel\necho \"channel=$RELEASE_CHANNEL\"",
+        **env,
+    )
+    assert done.returncode == 0, done.stderr
+    text = (install_dir / "config.yaml").read_text()
+    if saved is None:
+        assert text == config
+    else:
+        assert text == config.replace("release_channel: stable\n", "") + f"release_channel: {saved}\n"
+    assert f"channel={saved or env.get('BHM_CHANNEL', 'stable')}" in done.stdout

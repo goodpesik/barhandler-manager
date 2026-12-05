@@ -273,3 +273,24 @@ def test_version_with_non_ascii_digits_is_rejected():
     key, m = Key(), manifest_bytes(version="3.١.0")  # Arabic-Indic digit one
     with pytest.raises(ReleaseRejected, match="not X.Y.Z"):
         rv.verify_manifest(m, key.sig_doc(m), key.table())
+
+
+def test_beta_to_stable_upgrade_is_allowed_and_an_older_beta_is_refused():
+    key = Key()
+    stable = manifest_bytes(version="2.3.0", sequence=600)
+    assert rv.verify_manifest(stable, key.sig_doc(stable), key.table(),
+                              installed_version="2.3.0-beta.2", min_sequence=500)
+    beta = manifest_bytes(version="2.3.0-beta.2", sequence=700, channel="beta")
+    with pytest.raises(ReleaseRejected, match="not newer"):
+        rv.verify_manifest(beta, key.sig_doc(beta), key.table(), channel="beta", installed_version="2.3.0")
+    assert rv.verify_manifest(beta, key.sig_doc(beta), key.table(), channel="beta",
+                              installed_version="2.3.0-beta.1", min_sequence=600)
+
+
+@pytest.mark.parametrize("version,channel", [
+    ("2.3.0", "beta"), ("2.3.0-beta.1", "stable"), ("2.3.0-beta.01", "beta"), ("2.3.0-rc.1", "beta"),
+])
+def test_version_kind_must_match_its_channel(version, channel):
+    key, m = Key(), manifest_bytes(version=version, channel=channel)
+    with pytest.raises(ReleaseRejected):
+        rv.verify_manifest(m, key.sig_doc(m), key.table(), channel=channel)

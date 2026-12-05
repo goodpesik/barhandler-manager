@@ -80,7 +80,7 @@ def decided_manifest_stub(monkeypatch, version="3.0.0") -> None:
     pins) the manifest first."""
     from src.services import release_download
 
-    async def _decided(_installed, *, min_sequence=0):
+    async def _decided(_installed, *, min_sequence=0, channel="stable"):
         return {"version": version, "sequence": 100, release_download.MANIFEST_SHA256: "ab" * 32}
 
     monkeypatch.setattr(release_download, "verified_manifest", _decided)

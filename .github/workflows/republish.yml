@@ -16,9 +16,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to serve again on the stable channel (X.Y.Z, still in storage)"
+        description: "Version to serve again on the channel (still in storage; X.Y.Z for stable, X.Y.Z-beta.N for beta)"
         required: true
         type: string
+      channel:
+        description: "Channel to roll back"
+        required: true
+        default: stable
+        type: choice
+        options: [stable, beta]
 
 permissions: {}
 
@@ -35,6 +41,7 @@ jobs:
       contents: read
     env:
       VERSION: ${{ inputs.version }}
+      CHANNEL: ${{ inputs.channel }}
       SPACES_BUCKET: ${{ vars.SPACES_BUCKET }}
       SPACES_REGION: ${{ vars.SPACES_REGION }}
       DOWNLOADS_BASE: ${{ vars.DOWNLOADS_BASE }}
@@ -49,9 +56,9 @@ jobs:
           python-version: "3.12"
       - name: Install the signer's only dependency
         run: pip install cryptography
-      - name: Re-sign and switch the stable channel
+      - name: Re-sign and switch the channel
         env:
           DH_SIGNING_KEY: ${{ secrets.DH_SIGNING_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.SPACES_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET }}
-        run: python scripts/release_storage.py republish --version "$VERSION"
+        run: python scripts/release_storage.py republish --version "$VERSION" --channel "$CHANNEL"

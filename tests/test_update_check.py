@@ -3,7 +3,7 @@ import json
 import pytest
 
 from src.services.update_check import (
-    load_sequence, read_capped, save_sequence,
+    load_sequence, read_capped, save_sequence, configured_channel,
     UpdateChecker, is_newer, _parse_version, _strip_v,
 )
 
@@ -13,10 +13,17 @@ def test_strip_v():
     assert _strip_v("0.3.28") == "0.3.28"
 
 
-def test_parse_version():
-    assert _parse_version("0.3.28") == (0, 3, 28)
-    assert _parse_version("1.0.0-beta") == (1, 0, 0)
-    assert _parse_version("garbage") == (0, 0, 0)
+def test_parse_version_orders_betas_below_their_release():
+    """Semver precedence: beta.1 < beta.2 < beta.10 < the release itself <
+    the next patch; an unknown suffix ranks below every beta of that
+    release, garbage below everything."""
+    order = ["garbage", "2.2.9", "2.3.0-rc", "2.3.0-beta.1", "2.3.0-beta.2",
+             "2.3.0-beta.10", "2.3.0", "2.3.1-beta.1", "2.3.1"]
+    assert sorted(order, key=_parse_version) == order
+    assert _parse_version("0.3.28") == (0, 3, 28, 1, 0)
+    assert _parse_version("garbage") == (0, 0, 0, 0, 0)
+    assert is_newer("2.3.0", "2.3.0-beta.2")
+    assert not is_newer("2.3.0-beta.2", "2.3.0")
 
 
 def test_is_newer():
@@ -62,7 +69,7 @@ from tests._release_signing import Key, manifest_bytes  # noqa: E402
 def _checker(key, state_path, payload):
     c = UpdateChecker(current_version="2.3.0", keys=key.table(), state_path=state_path)
 
-    async def fetch():
+    async def fetch(_channel):
         return payload
 
     c._fetch = fetch
@@ -187,3 +194,41 @@ def test_save_fsyncs_the_temp_file_before_the_rename(tmp_path, monkeypatch):
     assert save_sequence(tmp_path / "update_state.json", 5)
     # Per copy: the temp file, the rename, then the directory (POSIX).
     assert events == ["fsync", "replace", "fsync"] * 2
+
+
+@pytest.mark.parametrize("env,config,expected", [
+    ({"BHM_CHANNEL": "beta"}, {"release_channel": "stable"}, "beta"),   # env wins
+    ({}, {"release_channel": " Beta "}, "beta"),
+    ({}, {"release_channel": "nightly"}, "stable"),
+    ({"BHM_CHANNEL": "../stable"}, {"release_channel": "beta"}, "stable"),
+    ({"BHM_CHANNEL": " "}, {"release_channel": "beta"}, "beta"),
+    ({}, {}, "stable"),
+])
+def test_channel_is_stable_unless_beta_is_named(env, config, expected):
+    assert configured_channel(config, env) == expected
+
+
+@pytest.mark.parametrize("installed,beta_version,expected", [
+    ("2.3.0-beta.1", "2.3.0-beta.2", "2.3.0"),        # stable newer than the last beta
+    ("2.2.1", "2.4.0-beta.1", "2.4.0-beta.1"),       # beta newer than stable
+])
+def test_beta_machine_reads_beta_and_stable_and_takes_the_highest(tmp_path, installed, beta_version, expected):
+    key = Key()
+    served = {
+        "beta": manifest_bytes(version=beta_version, sequence=500, channel="beta"),
+        "stable": manifest_bytes(version="2.3.0", sequence=600),
+    }
+    asked = []
+
+    async def fetch(channel):
+        asked.append(channel)
+        return served[channel], key.sig_doc(served[channel])
+
+    for channel in ("beta", "stable"):
+        c = UpdateChecker(current_version=installed, keys=key.table(),
+                          state_path=tmp_path / f"{channel}.json", channel=channel)
+        c._fetch = fetch
+        asyncio.run(c.check_once())
+        if channel == "beta":
+            assert (c.latest_version, c.has_update) == (expected, True)
+    assert asked == ["beta", "stable", "stable"]  # a stable machine never reads beta

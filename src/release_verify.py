@@ -13,7 +13,8 @@ exact published `manifest.json` bytes; nobody re-serialises before checking.
 Acceptance rules (every failure raises ReleaseRejected and nothing is used):
 1. the signature is valid under a TRUSTED key_id (a table value that does not
    decode to a 32-byte public key is never trusted);
-2. product and channel match;
+2. product and channel match, and the version kind matches the channel:
+   beta carries only X.Y.Z-beta.N, stable only X.Y.Z;
 3. the version is strictly newer than the installed one, when the caller
    passes `installed_version` (install/update paths: no downgrade, even with a
    replayed old manifest); a (re)install passes `not_older_than` instead,
@@ -45,6 +46,10 @@ from typing import Mapping, Optional
 
 PRODUCT = "device-handler"
 CHANNEL = "stable"
+BETA_CHANNEL = "beta"
+# The only channels a client may follow. Anything else falls back to stable
+# (normalize_channel), so a typo can never point a machine at an unknown path.
+CHANNELS = (CHANNEL, BETA_CHANNEL)
 DOWNLOADS_BASE = "https://downloads.barhandler.com/device-handler"
 MANIFEST_SCHEMA = 1
 
@@ -201,9 +206,12 @@ def verify_signature(keys: Mapping[str, str], message: bytes, sig_bytes: bytes) 
 # Manifest
 # ---------------------------------------------------------------------------
 
+# A release version: X.Y.Z, or the pre-release X.Y.Z-beta.N (N without
+# leading zeros, so one release never has two spellings).
 # re.ASCII: without it \d also matches non-ASCII digits (e.g. Arabic-Indic).
-_STRICT_VERSION_RE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
-_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)", re.ASCII)
+_STRICT_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-beta\.(?:0|[1-9]\d*))?", re.ASCII)
+_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(.*)$", re.ASCII | re.DOTALL)
+_BETA_SUFFIX_RE = re.compile(r"-beta\.(0|[1-9]\d*)", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # A file name in a manifest: letters, digits, dot, dash, underscore; never
 # starts with a dot (no ".", "..", hidden names). No %, ?, #, slash or
@@ -211,13 +219,42 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _FILE_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 
 
-def parse_version(s: str) -> tuple[int, int, int]:
-    """X.Y.Z -> tuple; anything else -> (0, 0, 0), so a malformed local VERSION
-    can never claim to be newer than a release."""
-    m = _VERSION_RE.match(s or "")
+def is_strict_version(version: object) -> bool:
+    """True for a release version: X.Y.Z or X.Y.Z-beta.N."""
+    return isinstance(version, str) and _STRICT_VERSION_RE.fullmatch(version) is not None
+
+
+def is_prerelease(version: str) -> bool:
+    """True for X.Y.Z-beta.N; such a version is published only to beta."""
+    return is_strict_version(version) and "-" in version
+
+
+def parse_version(s: str) -> tuple[int, int, int, int, int]:
+    """A sort key with semver precedence: X.Y.Z-beta.N < X.Y.Z-beta.N+1 <
+    X.Y.Z. X.Y.Z -> (X, Y, Z, 1, 0); X.Y.Z-beta.N -> (X, Y, Z, 0, N). Any
+    other suffix ranks below every beta of that X.Y.Z, and anything without
+    X.Y.Z -> all zeros, so a malformed local VERSION can never claim to be
+    newer than a release."""
+    m = _VERSION_RE.match((s or "").strip())
     if not m:
-        return (0, 0, 0)
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        return (0, 0, 0, 0, 0)
+    core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    suffix = m.group(4)
+    if not suffix:
+        return (*core, 1, 0)
+    beta = _BETA_SUFFIX_RE.fullmatch(suffix)
+    return (*core, 0, int(beta.group(1)) if beta else 0)
+
+
+def normalize_channel(value: Optional[str]) -> str:
+    """`value` when it names a known channel (case and surrounding spaces
+    ignored); stable otherwise, with a warning for a non-empty unknown name."""
+    name = (value or "").strip().lower()
+    if name in CHANNELS:
+        return name
+    if name:
+        logger.warning("unknown release channel %r, using %s", value, CHANNEL)
+    return CHANNEL
 
 
 def is_newer(latest: str, current: str) -> bool:
@@ -250,8 +287,8 @@ def parse_manifest(manifest_bytes: bytes) -> dict:
     if not isinstance(doc, dict) or doc.get("schema") != MANIFEST_SCHEMA:
         raise ReleaseRejected("manifest schema is not supported")
     version = doc.get("version")
-    if not (isinstance(version, str) and _STRICT_VERSION_RE.fullmatch(version)):
-        raise ReleaseRejected("manifest version is not X.Y.Z")
+    if not is_strict_version(version):
+        raise ReleaseRejected("manifest version is not X.Y.Z or X.Y.Z-beta.N")
     if not _is_int(doc.get("sequence")):
         raise ReleaseRejected("manifest sequence is not a non-negative integer")
     files = doc.get("files")
@@ -332,6 +369,8 @@ def verify_manifest(
             raise ReleaseRejected(
                 f"manifest is for {doc.get('product')!r}/{doc.get('channel')!r}, expected {product!r}/{channel!r}",
             )
+        if is_prerelease(doc["version"]) != (channel == BETA_CHANNEL):
+            raise ReleaseRejected(f"version {doc['version']} does not belong on the {channel} channel")
         reason = version_rejection(
             doc, installed_version=installed_version,
             not_older_than=not_older_than, min_sequence=min_sequence,

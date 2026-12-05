@@ -155,14 +155,15 @@ def test_the_update_process_gets_the_last_accepted_sequence(monkeypatch, tmp_pat
     """The installer and update helpers refuse a manifest older than the one
     the manager accepted last; they learn it from BHM_MIN_SEQUENCE. They are
     pinned to the exact manifest the manager verified for this update
-    through BHM_EXPECT_MANIFEST_SHA256."""
+    through BHM_EXPECT_MANIFEST_SHA256, and read the channel that manifest
+    came from (BHM_CHANNEL)."""
     from types import SimpleNamespace
 
     asked: list = []
 
-    async def _decided(installed, *, min_sequence):
-        asked.append(min_sequence)
-        return {"version": "3.0.0", "sequence": 100, "manifest_sha256": "cd" * 32}
+    async def _decided(installed, *, min_sequence, channel):
+        asked.append((min_sequence, channel))
+        return {"version": "3.0.0", "sequence": 100, "channel": "stable", "manifest_sha256": "cd" * 32}
 
     spawned: list = []
 
@@ -180,12 +181,14 @@ def test_the_update_process_gets_the_last_accepted_sequence(monkeypatch, tmp_pat
     (tmp_path / "update.sh").write_text("# helper")
     monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
     monkeypatch.setattr(system_routes.release_download, "verified_manifest", _decided)
-    checker = SimpleNamespace(last_sequence=42, note_install_started=lambda m: None)
+    checker = SimpleNamespace(last_sequence=42, channel="beta", note_install_started=lambda m: None)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(update_checker=checker)))
     asyncio.run(system_routes.trigger_update(request))
-    assert asked == [42]
+    assert asked == [(42, "beta")]
     assert spawned and spawned[0]["env"]["BHM_MIN_SEQUENCE"] == "42"
     assert spawned[0]["env"]["BHM_EXPECT_MANIFEST_SHA256"] == "cd" * 32
+    # A beta machine taking a stable release reads the stable manifest.
+    assert spawned[0]["env"]["BHM_CHANNEL"] == "stable"
 
 
 # --- ознака для тих, хто викликає endpoint ---------------------------------

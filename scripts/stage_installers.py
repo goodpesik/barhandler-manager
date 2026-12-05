@@ -4,7 +4,10 @@ install.ps1.
 
 Runs in the publish workflow before the installers are uploaded:
 
-    python scripts/stage_installers.py --out dist/
+    python scripts/stage_installers.py --out dist/ [--channel beta]
+
+`--channel` is the channel the staged installers follow when the person
+running them names none (beta installers are served from beta/).
 
 Single source: the installers embed src/release_verify.py and
 src/release_keys.py byte for byte (bash: quoted here-documents, PowerShell:
@@ -109,15 +112,21 @@ def stage_powershell(
     return text
 
 
-def stage(out: Path, repo: Path = _REPO, keys: Optional[str] = None) -> list[Path]:
+def stage(
+    out: Path, repo: Path = _REPO, keys: Optional[str] = None, channel: str = release_verify.CHANNEL,
+) -> list[Path]:
     """Write the three staged installers into `out`; returns their paths.
     `keys` replaces the text of src/release_keys.py (tests only)."""
+    if channel not in release_verify.CHANNELS:
+        raise StagingRefused(f"channel {channel!r} is not one of {', '.join(release_verify.CHANNELS)}")
     read = lambda rel: (repo / rel).read_text(encoding="utf-8")  # noqa: E731
     verifier = read("src/release_verify.py")
     keys = read("src/release_keys.py") if keys is None else keys
-    fetch_block = staged_fetch_block(read("installers/release-fetch.sh"), verifier, keys)
+    fetch_block = staged_fetch_block(read("installers/release-fetch.sh"), verifier, keys, channel=channel)
     staged = {name: stage_shell(read(f"installers/{name}"), fetch_block) for name in SHELL_INSTALLERS}
-    staged[POWERSHELL_INSTALLER] = stage_powershell(read(f"installers/{POWERSHELL_INSTALLER}"), verifier, keys)
+    staged[POWERSHELL_INSTALLER] = stage_powershell(
+        read(f"installers/{POWERSHELL_INSTALLER}"), verifier, keys, channel=channel,
+    )
     out.mkdir(parents=True, exist_ok=True)
     written = []
     for name, text in staged.items():
@@ -132,9 +141,10 @@ def stage(out: Path, repo: Path = _REPO, keys: Optional[str] = None) -> list[Pat
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(description="Stage the Device Handler installers for a release.")
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--channel", default=release_verify.CHANNEL)
     args = parser.parse_args(argv)
     try:
-        for path in stage(args.out):
+        for path in stage(args.out, channel=args.channel):
             print(f"staged {path}")
     except (StagingRefused, OSError) as e:
         print(f"staging refused: {e}", file=sys.stderr)

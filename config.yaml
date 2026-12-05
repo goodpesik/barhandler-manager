@@ -55,3 +55,8 @@ devices:
 #   url: "https://manager.barhandler.com"
 #   tenant: ""            # e.g. "biergarten-lviv.barhandler.com"
 #   reconnect_delay: 2
+
+# Release channel for updates: stable (default) or beta (pre-releases for
+# testing; a beta machine also gets a newer stable release). BHM_CHANNEL in
+# the environment overrides it. See docs/UPDATE-CHECK.md.
+# release_channel: stable

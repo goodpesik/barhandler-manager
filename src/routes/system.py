@@ -42,7 +42,7 @@ FROZEN = bool(getattr(sys, "frozen", False))
 from src.config import APP_DIR
 from src.version import installed_version
 from src.services.busy import busy_refusal
-from src.services import release_download
+from src.services import release_download, update_check
 from src.release_verify import ReleaseRejected
 
 logger = logging.getLogger(__name__)
@@ -277,6 +277,17 @@ def _accepted_sequence(request: Any) -> int:
     return sequence if isinstance(sequence, int) else 0
 
 
+def _update_channel(request: Any) -> str:
+    """The release channel the update checker follows (stable or beta), so
+    the update installs from the same channel the banner showed."""
+    state = getattr(getattr(request, "app", None), "state", None)
+    channel = getattr(getattr(state, "update_checker", None), "channel", None)
+    if isinstance(channel, str):
+        return channel
+    config = getattr(state, "config", None)
+    return update_check.configured_channel(config if isinstance(config, dict) else None)
+
+
 def _note_install_started(request: Any, manifest: dict) -> None:
     """Tell the update checker which verified manifest is about to be
     installed, so the version it installs raises the rollback floor on its
@@ -311,6 +322,7 @@ async def _decided_manifest(request: Any, name: str) -> dict:
     try:
         return await release_download.verified_manifest(
             installed_version(), min_sequence=_accepted_sequence(request),
+            channel=_update_channel(request),
         )
     except ReleaseRejected as e:
         raise _not_verified(name, e) from None
@@ -503,6 +515,11 @@ async def _start_update(request: Request) -> dict:
             # Pin: the installer and helpers take only these manifest bytes,
             # so a stale or replayed manifest served meanwhile is refused.
             "BHM_EXPECT_MANIFEST_SHA256": manifest[release_download.MANIFEST_SHA256],
+            # The channel the decided manifest came from (a beta machine may
+            # take a stable release): the installer and helpers read that
+            # manifest, and the pin above only matches it. This does not
+            # change the channel saved in config.yaml.
+            "BHM_CHANNEL": manifest.get("channel") or _update_channel(request),
         }
 
         # BH-174 — на вінді дескриптор лога дитині НЕ віддаємо (вище стоїть
