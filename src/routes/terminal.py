@@ -32,6 +32,7 @@ from src.models.terminal import (
     TerminalRegistrationRequest,
 )
 from src.services import work_journal
+from src.services.device_address import checked_device_host
 from src.services.charge_claim import (
     STATE_DONE,
     STATE_UNRESOLVED,
@@ -746,12 +747,18 @@ async def register(payload: TerminalRegistrationRequest, request: Request) -> di
 @router.post("/register-manual")
 async def register_manual(payload: ManualTerminalRequest, request: Request) -> dict:
     """Skip discovery and register a terminal directly by IP/port.
-    Needed when the LAN scan can't reach the terminal (planet's mobile
-    hotspot, carrier CGNAT, VLAN). Returns the same shape as
-    /terminal/register so the dashboard can refresh in one call."""
+    Needed when the LAN scan can't reach the terminal (a subnet the scan
+    does not cover, a separate VLAN). Returns the same shape as
+    /terminal/register so the dashboard can refresh in one call.
+
+    Only a local device address is accepted: the private ranges, IPv4
+    link-local, the shared address space (100.64.0.0/10, accepted only here,
+    never swept or moved into automatically) and IPv6 unique local addresses; never a public one. A host name is stored
+    as the address it resolved to (`device_address`)."""
+    host = await checked_device_host(payload.host, payload.port, "terminal")
     registry = _registry(request)
     descriptor = registry.add_manual_descriptor(
-        host=payload.host,
+        host=host,
         port=payload.port,
         kind=payload.kind,
         label=payload.label,
@@ -852,8 +859,8 @@ async def refresh_address(terminal_id: str, request: Request) -> dict:
     it was), `not_found`, `no_serial` (added by address; the lookup needs a
     serial number), `not_network` (USB / COM terminal), `busy` (it runs a
     card operation right now; not swept mid-payment), `failed`. An answer
-    with the serial number from a public, carrier-grade NAT or foreign
-    address, or with another model, is not trusted: `not_found`.
+    with the serial number from a public, foreign or 100.64.0.0/10 address,
+    or with another model, is not trusted: `not_found`.
     """
     registry = _registry(request)
     try:

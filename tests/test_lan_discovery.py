@@ -667,3 +667,33 @@ def test_a_reachable_port_stays_reachable_when_the_close_throws(monkeypatch) -> 
     )
 
     assert scan._probe_tcp("127.0.0.1", 2000) is True
+
+
+def test_discovery_never_sweeps_a_subnet_off_the_local_network(monkeypatch) -> None:
+    """An interface on a public address: its /24 is other people's devices,
+    and nothing found there may be offered. The shared address space
+    (100.64.0.0/10) is carrier space and is not swept either."""
+    import ipaddress
+
+    import src.devices.scan as scan
+
+    probed: set[str] = set()
+
+    def record(host: str, port: int, timeout: float = 0.3) -> bool:
+        probed.add(host)
+        return False
+
+    monkeypatch.setattr(scan, "_local_subnets", lambda: [
+        ipaddress.ip_network("203.0.113.0/30"),
+        ipaddress.ip_network("100.64.3.0/30"),
+        ipaddress.ip_network("192.168.5.0/30"),
+    ])
+    monkeypatch.setattr(scan, "_probe_tcp", record)
+    monkeypatch.setattr(scan, "_local_subnet", lambda: ipaddress.ip_network("203.0.113.0/30"))
+
+    discover_network_terminals(timeout=0.01)
+    printers = scan._discover_lan_scan(timeout=0.01)
+
+    assert {"192.168.5.1", "192.168.5.2"} <= probed
+    assert not any(h.startswith(("203.0.113.", "100.64.")) for h in probed), sorted(probed)
+    assert printers == []

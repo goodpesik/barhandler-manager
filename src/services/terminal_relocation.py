@@ -1,6 +1,6 @@
 """Find a registered network terminal again after its address has changed.
 
-PET-1759. A terminal on a mobile hotspot gets a new address from DHCP after
+PET-1759. A terminal on a network with DHCP may get a new address after
 every reconnect. Its id survives the move (it is built from the serial
 number, PET-1304), but the address in the registration does not, so every
 call goes to an address nobody answers on until the terminal is deleted and
@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, Optional
 
 from src.devices.terminal_registry import TerminalRegistry
+from src.services.device_address import is_local_device_ip
 from src.models.terminal import TerminalDescriptor, TerminalTransport
 
 logger = logging.getLogger(__name__)
@@ -46,12 +47,6 @@ PAYMENT_LOOKUP_DEADLINE_S = 20.0
 #: a sweep that short would rarely reach the probes.
 MIN_PAYMENT_SWEEP_S = 4.0
 
-#: The only networks a registration may be moved into (RFC 1918). A public
-#: or carrier-grade NAT (100.64.0.0/10) address is never a terminal of the
-#: shop's own network, and an answer from there is not trusted with money.
-PRIVATE_NETWORKS = tuple(
-    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
-)
 
 OUTCOME_MOVED = "moved"
 OUTCOME_UNCHANGED = "unchanged"
@@ -103,8 +98,9 @@ def refusal_reason(
 ) -> Optional[str]:
     """Why the registration may not move to `candidate`, or None if it may.
 
-    A move is allowed into a private (RFC 1918) address in the /24 of the
-    stored address or of a local interface, and into the loopback only from
+    A move is allowed into a private (RFC 1918) address, never into the
+    shared address space 100.64.0.0/10 (`device_address`, `manual=False`),
+    in the /24 of the stored address or of a local interface, and into the loopback only from
     a loopback address (a terminal emulator on this machine). A model or
     kind the protocol reports must be the stored one.
     """
@@ -115,12 +111,16 @@ def refusal_reason(
     if host.is_loopback:
         address_allowed = stored_host.is_loopback
     else:
+        # A public address is never a terminal of the shop's own network, and
+        # an answer from there is not trusted with money. An automatic move
+        # stays inside RFC 1918: 100.64.0.0/10 is carrier space that may hold
+        # other customers' devices, so it is accepted only when typed by hand.
         neighbourhoods = [ipaddress.ip_network(f"{stored_host}/24", strict=False)]
         neighbourhoods.extend(local_subnets)
-        address_allowed = any(
-            host in net
-            for net in neighbourhoods
-            if any(net.subnet_of(private) for private in PRIVATE_NETWORKS)
+        address_allowed = is_local_device_ip(
+            host, allow_loopback=False, manual=False,
+        ) and any(
+            host in net for net in neighbourhoods
         )
     if not address_allowed:
         return (

@@ -160,6 +160,25 @@ def _address_of(reg: TerminalRegistration) -> str:
     return f"{net.host}:{net.port}" if net else "no address"
 
 
+def _warn_if_rebound(old: TerminalRegistration, new: TerminalRegistration) -> None:
+    """A terminal registered again where card payments go differently (its
+    address, protocol or default merchant) is said at warn: a registration
+    pointed elsewhere makes sales look paid while no money arrives."""
+    changes = [
+        f"{what} {before!r} -> {after!r}"
+        for what, before, after in (
+            ("address", _address_of(old), _address_of(new)),
+            ("protocol", getattr(old.kind, "value", old.kind), getattr(new.kind, "value", new.kind)),
+            ("default merchant", old.default_merchant_id, new.default_merchant_id),
+        )
+        if before != after
+    ]
+    if changes:
+        logger.warning(
+            "terminal %s registered again: %s", new.descriptor.id, "; ".join(changes),
+        )
+
+
 def _rekey_winner_first(
     position: int, reg: TerminalRegistration,
 ) -> tuple[int, int, int, int, int]:
@@ -1126,6 +1145,8 @@ class TerminalRegistry:
         )
         registrations[descriptor.id] = reg
         self._commit(registrations, legacy_ids)
+        if existing is not None:
+            _warn_if_rebound(existing, reg)
         return reg
 
     def update_merchants(

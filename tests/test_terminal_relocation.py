@@ -136,12 +136,12 @@ def test_only_the_same_serial_on_the_same_port_moves_the_registration(
 
 @pytest.mark.parametrize("candidate", [
     _at("203.0.113.7", model="Verifone X990"),  # public
-    _at("100.64.3.9", model="Verifone X990"),  # carrier-grade NAT
+    _at("100.64.3.9", model="Verifone X990"),  # shared space, a /24 of ours
     _at("127.0.0.1", model="Verifone X990"),  # loopback from a LAN address
     _at("10.9.9.9", model="Verifone X990"),  # private, but no /24 of ours
     _at("192.168.1.20", model="Ingenico Move/5000"),  # another model
     _at("192.168.1.21", model="Verifone X990", kind=TerminalKind.mono_pos),
-], ids=["public", "cgnat", "loopback", "foreign-private", "model", "kind"])
+], ids=["public", "shared-space", "loopback", "foreign-private", "model", "kind"])
 def test_an_answer_with_the_serial_from_an_untrusted_place_moves_nothing(
     tmp_path: Path, candidate: TerminalDescriptor,
 ) -> None:
@@ -165,22 +165,25 @@ def test_an_answer_with_the_serial_from_an_untrusted_place_moves_nothing(
     assert registry.get_registration(terminal_id).descriptor.network.host == "192.168.1.10"
 
 
+@pytest.mark.parametrize("found, interface", [
+    ("192.168.43.7", "192.168.43.0/24"),
+], ids=["private"])
 def test_a_terminal_moved_to_another_local_interface_subnet_is_followed(
-    tmp_path: Path,
+    tmp_path: Path, found: str, interface: str,
 ) -> None:
-    """The hotspot of the same machine: a private /24 of a local interface,
-    not the stored one, with the model unreported by the answer."""
+    """Another interface of the same machine: a local /24 of a local
+    interface, not the stored one, with the model unreported by the answer."""
     registry = _registry_with(tmp_path, _at("192.168.1.10", model="Verifone X990"))
     terminal_id = registry.first().descriptor.id
     relocator = TerminalRelocator(
-        sweep=_Sweeps([_at("192.168.43.7")]),
-        local_subnets=lambda: [ipaddress.ip_network("192.168.43.0/24")],
+        sweep=_Sweeps([_at(found)]),
+        local_subnets=lambda: [ipaddress.ip_network(interface)],
     )
 
     relocation = asyncio.run(relocator.relocate(registry, terminal_id, asked=True))
 
     assert relocation.outcome == OUTCOME_MOVED
-    assert relocation.address == "192.168.43.7:3000"
+    assert relocation.address == f"{found}:3000"
 
 
 def test_the_stored_address_is_kept_while_it_still_answers_with_the_serial(

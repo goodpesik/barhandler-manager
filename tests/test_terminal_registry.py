@@ -1190,3 +1190,22 @@ def test_a_serialless_registration_of_a_device_registered_with_its_serial_is_nam
         manual["10.117.38.214"]: terminal_id,
         manual["10.0.0.9"]: terminal_id,
     }
+
+
+def test_a_terminal_registered_again_elsewhere_is_said_at_warn(tmp_path: Path, caplog) -> None:
+    """A registration pointed at another protocol or merchant changes where
+    card money goes; repeating the same registration (the till's Add on
+    every start) is not worth a warning."""
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    staged = registry.add_manual_descriptor(host="192.168.1.50", port=3000)
+    registry.register(TerminalRegistrationRequest(id=staged.id, kind=TerminalKind.mono_pos))
+    caplog.clear()
+
+    registry.register(TerminalRegistrationRequest(id=staged.id, kind=TerminalKind.mono_pos))
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+    registry.register(TerminalRegistrationRequest(
+        id=staged.id, kind=TerminalKind.mono_pos, default_merchant_id="M2",
+    ))
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "default merchant None -> 'M2'" in warnings[0]

@@ -11,6 +11,16 @@ manager flow with no hardware:
 | `python3 -m emulator.zebra_label_printer` | **Zebra LP 2824 Plus** (ZPL II + EPL2, RAW/9100) | watch labels render live in your browser; a TSPL job pauses it like the real printer |
 | `python3 -m emulator.fiscal_epos` | **Epson RT fiscal printer** (Fiscal ePOS-Print / EpsonFPMate, HTTP) | watch Documenti Commerciali render live; test Z/X + error 17 |
 
+An emulator on this machine listens on the loopback, and the manager
+registers a device at a loopback address (`127.0.0.1`, `::1`) only when it
+was started with `BHM_ALLOW_LOOPBACK_DEVICES=1`:
+
+```bash
+BHM_ALLOW_LOOPBACK_DEVICES=1 .venv/bin/python main.py
+```
+
+No installer sets it: a shop's manager refuses a loopback device.
+
 ---
 
 # ESC/POS printer emulator (local test tool)

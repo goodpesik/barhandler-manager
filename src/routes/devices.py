@@ -30,6 +30,7 @@ from typing import Any, Optional
 from src.devices import win_queue, zebra
 from src.devices.printer import PrinterUnavailable
 from src.devices.registry import SettingsRefused, UnknownPrinter
+from src.services.device_address import checked_device_host
 from src.models.printer import (
     LABEL_LANGUAGES,
     ZEBRA_LANGUAGES,
@@ -274,10 +275,12 @@ async def register(payload: RegistrationRequest, request: Request) -> dict:
 @router.post("/register-manual")
 async def register_manual(payload: ManualRegistrationRequest, request: Request) -> dict:
     """Register a network printer by IP:port (discovery can't reach fpmate
-    HTTP devices). Mirrors POST /terminal/register-manual."""
+    HTTP devices). Mirrors POST /terminal/register-manual, the address
+    rule included: only the shop's own network, a name stored resolved."""
+    host = await checked_device_host(payload.host, payload.port, "printer")
     registry = _registry(request)
     descriptor = registry.add_manual_descriptor(
-        host=payload.host,
+        host=host,
         port=payload.port,
         label=payload.label,
     )

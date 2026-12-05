@@ -50,7 +50,7 @@ first print to that ID and kept warm afterwards.
 | `POST /terminal/charge` | yes | card payment on the registered terminal (see «Printec PosAPI terminals» for that protocol); result `ok` / `declined` / `cancelled`. A terminal answer that is none of these (operation still in progress, no result, a value the manager does not know) is HTTP 503 `result_unknown`, never `declined`: check the terminal before charging again. The same holds for refunds and `GET /terminal/{id}/last-result` on every protocol. A failed charge or refund (503) also carries `detail.request_sent`: `false` only when nothing could have reached the card; `true` means the operation may have reached the terminal — check it before charging again |
 | `POST /terminal/{id}/close-day` | yes | close the terminal's financial day (Printec PosAPI only; other protocols answer 409 `close_day_unsupported`) |
 | `GET /terminal` | yes | registered terminals; each carries `duplicate_of`: the id of the terminal registered with a serial number that this serial-less registration duplicates, else `null` — offer to remove the duplicate |
-| `POST /terminal/{id}/ping` | yes | `{ok, terminal_id}`. A network terminal with a serial number that does not answer at its stored address is looked up by that serial number in the local subnets and checked at the address found; the answer then also carries `address_updated: {from, to}` (`host:port`). `/terminal/charge` and `/terminal/refund` do the same when the request provably never reached the terminal, and send it once more to the new address; inside a payment the failed attempt plus the lookup end within 20 s from the start, and with under 4 s left no lookup runs in the payment (the 503 message says to refresh the address; the lookup runs after the answer). A move is accepted only into a private (RFC 1918) address in the stored /24 or a local interface /24 (loopback only from loopback), with the same model and kind when reported |
+| `POST /terminal/{id}/ping` | yes | `{ok, terminal_id}`. A network terminal with a serial number that does not answer at its stored address is looked up by that serial number in the local subnets and checked at the address found; the answer then also carries `address_updated: {from, to}` (`host:port`). `/terminal/charge` and `/terminal/refund` do the same when the request provably never reached the terminal, and send it once more to the new address; inside a payment the failed attempt plus the lookup end within 20 s from the start, and with under 4 s left no lookup runs in the payment (the 503 message says to refresh the address; the lookup runs after the answer). A move is accepted only into a private address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16; never 100.64.0.0/10) in the stored /24 or a local interface /24 (loopback only from loopback), with the same model and kind when reported |
 | `POST /terminal/{id}/refresh-address` | yes | «Оновити адресу»: the same lookup on demand, without removing the terminal. `{terminal_id, outcome, previous_address, address, terminal}`; `outcome` is `moved`, `unchanged`, `not_found`, `no_serial` (added by address, nothing to look up by), `not_network`, `busy` (the terminal runs a card operation; try after it) or `failed`; 404 `unknown_terminal` |
 | `GET /system/keep-awake` | yes | macOS sleep setting: `{supported, enabled, active}` |
 | `POST /system/keep-awake` | yes | `{enabled}` — on macOS keep the Mac on mains power from system sleep; saved as `mac_keep_awake` in config.yaml, default off; 409 `keep_awake_unsupported` elsewhere |
@@ -282,6 +282,17 @@ Registration (`POST /terminal/register-manual`): `host`, `port`, `kind`,
 profile (e.g. `P0006366`), required only when the terminal is set up for
 several bank hosts. `GET /terminal/{id}/merchants` returns that profile as the
 only merchant; a `merchant_id` sent with a charge or refund overrides it.
+
+Registration by address — of a terminal of any kind and of a network printer
+(`POST /devices/register-manual`) — accepts only an address of the local
+network: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, the shared
+address space 100.64.0.0/10 or an IPv6 unique local address (fc00::/7). The
+shared address space is accepted only at registration by address: terminal
+discovery, the printer network scan and the automatic address update never
+search it. Any other address is refused with HTTP 422,
+`detail.code` `device_address_not_local` and a `detail.message` to show. A host
+name is accepted when every address it resolves to is local; the device is
+saved at the resolved address.
 
 | Operation | Request | Notes |
 |---|---|---|

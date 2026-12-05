@@ -191,7 +191,10 @@ def _banner(
             style="white",
         )
     body.append("\n")
-    body.append("Register it in the manager (once):\n", style="dim")
+    body.append(
+        "Register it in the manager (once; a 127.0.0.1 address needs the "
+        "manager started with BHM_ALLOW_LOOPBACK_DEVICES=1):\n", style="dim",
+    )
     body.append(register + "\n\n", style="yellow")
     body.append("Wire traffic → ", style="dim")
     body.append("emulator.log", style="bold")
