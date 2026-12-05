@@ -60,6 +60,8 @@ def test_an_idle_manager_updates(monkeypatch, tmp_path):
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
     (tmp_path / "update.sh").write_text("# helper")
     monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
+    from tests._release_signing import decided_manifest_stub
+    decided_manifest_stub(monkeypatch)
 
     body = asyncio.run(system_routes.trigger_update(_request()))
 

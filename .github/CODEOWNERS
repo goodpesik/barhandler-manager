@@ -1,0 +1,8 @@
+# Release path: workflows, installers, the release verifier/keys/signer and
+# the storage scripts. With the `production` ruleset (Code Owner review
+# required) a change here needs the owner's approval.
+/.github/ @goodpesik
+/installers/ @goodpesik
+release_*.py @goodpesik
+/scripts/stage_installers.py @goodpesik
+/VERSION @goodpesik

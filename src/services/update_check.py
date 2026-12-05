@@ -6,7 +6,9 @@ Source: `<DOWNLOADS_BASE>/<channel>/manifest.json` + `manifest.json.sig`
 (default https://downloads.barhandler.com/device-handler/stable/...). The
 manifest is trusted only after src/release_verify.py accepts it: valid
 ed25519 signature under a key of src/release_keys.py, right product and
-channel, sequence not lower than the last accepted one. The accepted
+channel, sequence not lower than the last accepted one. A signed rollback
+manifest (`"rollback": true`, lower version, sequence above the floor) is
+offered as an update too; see release_verify.version_rejection. The accepted
 sequence is persisted next to the config so a replayed old manifest stays
 rejected after a restart. Verification runs in a thread executor so the
 event loop never blocks on it.
@@ -46,7 +48,7 @@ logger = logging.getLogger("update_check")
 
 __all__ = [
     "UpdateChecker", "is_newer", "manifest_url", "default_state_path", "read_capped",
-    "fetch_signed_manifest",
+    "fetch_signed_manifest", "save_pending_install", "promote_pending_install",
 ]
 
 
@@ -128,25 +130,78 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+def _write_json(target: Path, doc: dict) -> bool:
+    """Write `doc` to `target` through a fsynced temp file and a rename;
+    False (logged at warning) when the write failed."""
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(doc))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+        _fsync_dir(target.parent)
+        return True
+    except OSError as e:
+        logger.warning("update check: cannot write %s (%s)", target.name, type(e).__name__)
+        return False
+
+
 def save_sequence(path: Optional[Path], sequence: int) -> bool:
     """Write the sequence to the state file and its mirror; True when at
     least one write landed."""
     if path is None:
         return True
-    saved = False
-    for target in (path, _mirror_path(path)):
-        tmp = target.with_name(target.name + ".tmp")
+    results = [_write_json(target, {"sequence": sequence}) for target in (path, _mirror_path(path))]
+    return any(results)
+
+
+def _pending_path(path: Path) -> Path:
+    return path.with_name("update_pending.json")
+
+
+def save_pending_install(path: Optional[Path], sequence: int, version: str) -> None:
+    """Remember the sequence and version of a verified manifest whose install
+    is about to start. The floor itself is not raised here: a failed install
+    must still be able to retry the same signed rollback (sequence strictly
+    above the floor). promote_pending_install raises it once that version
+    actually runs."""
+    if path is not None:
+        _write_json(_pending_path(path), {"sequence": sequence, "version": version})
+
+
+def promote_pending_install(path: Optional[Path], current_version: str, floor: int) -> int:
+    """The floor after a finished install: when the pending install recorded
+    by save_pending_install is the version now running, its sequence becomes
+    the stored floor at once, without waiting for the network, so a stale or
+    replayed manifest between the old floor and that sequence is refused from
+    the first check. Otherwise (no record, or the install did not finish) the
+    floor stays as it is and the record is kept for a retry."""
+    if path is None:
+        return floor
+    pending = _pending_path(path)
+    try:
+        doc = json.loads(pending.read_text(encoding="utf-8"))
+        sequence, version = doc["sequence"], doc["version"]
+    except FileNotFoundError:
+        return floor
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
+        logger.warning("update check: %s unreadable (%s), ignoring it", pending.name, type(e).__name__)
+        return floor
+    if not (isinstance(sequence, int) and not isinstance(sequence, bool) and isinstance(version, str)):
+        logger.warning("update check: %s holds no valid install record, ignoring it", pending.name)
+        return floor
+    if version != current_version:
+        return floor
+    if sequence > floor and save_sequence(path, sequence):
+        logger.info("update check: install of %s finished, floor raised to %d", version, sequence)
+        floor = sequence
+    if sequence <= floor:
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"sequence": sequence}))
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, target)
-            _fsync_dir(target.parent)
-            saved = True
+            pending.unlink()
         except OSError as e:
-            logger.warning("update check: cannot store manifest sequence in %s (%s)", target.name, type(e).__name__)
-    return saved
+            logger.warning("update check: cannot remove %s (%s)", pending.name, type(e).__name__)
+    return floor
 
 
 async def read_capped(stream, cap: int) -> Optional[bytes]:
@@ -228,7 +283,9 @@ class UpdateChecker:
         self.channel = channel
         self._keys = keys
         self._state_path = state_path
-        self.last_sequence = load_sequence(state_path)
+        self.last_sequence = promote_pending_install(
+            state_path, current_version, load_sequence(state_path),
+        )
         self._stored_sequence = self.last_sequence
         self.verified_manifest: Optional[dict] = None
         self.latest_version: Optional[str] = None
@@ -241,7 +298,17 @@ class UpdateChecker:
     def has_update(self) -> bool:
         if not self.latest_version:
             return False
-        return is_newer(self.latest_version, self.current_version)
+        if self.verified_manifest is None:
+            return is_newer(self.latest_version, self.current_version)
+        # The same decision the install path makes: newer, or a signed
+        # rollback above the floor.
+        return release_verify.version_rejection(
+            self.verified_manifest, installed_version=self.current_version,
+            min_sequence=self.last_sequence,
+        ) is None
+
+    def _is_rollback_offer(self, manifest: dict) -> bool:
+        return release_verify.rollback_allowed(manifest, self.current_version, self.last_sequence)
 
     def snapshot(self) -> dict:
         """Return the cached release info as a dict ready to splice into
@@ -271,6 +338,17 @@ class UpdateChecker:
         self.release_url = manifest.get("notes_url")
         self.release_published_at = manifest.get("published_at")
         self.checked_at = datetime.now(timezone.utc).isoformat()
+        if self._is_rollback_offer(manifest):
+            # The floor stays where it is until the rollback is installed:
+            # the install path needs "sequence strictly above the floor" too.
+            # note_install_started records the sequence when the install
+            # starts, and the restarted older version raises the floor to it
+            # before its first check (promote_pending_install).
+            logger.info(
+                "rollback offered: current=%s target=%s sequence=%s",
+                self.current_version, manifest["version"], manifest["sequence"],
+            )
+            return
         # The in-memory floor only rises; a failed save is retried on the
         # next accepted manifest so the stored floor catches up.
         self.last_sequence = max(self.last_sequence, manifest["sequence"])
@@ -281,6 +359,11 @@ class UpdateChecker:
                 "update available: current=%s latest=%s url=%s",
                 self.current_version, self.latest_version, self.release_url,
             )
+
+    def note_install_started(self, manifest: Mapping) -> None:
+        """Record the verified manifest whose install is about to start; see
+        save_pending_install and promote_pending_install."""
+        save_pending_install(self._state_path, manifest["sequence"], manifest["version"])
 
     async def _fetch(self) -> Optional[tuple[bytes, bytes]]:
         """(manifest bytes, signature bytes), or None on any network failure."""

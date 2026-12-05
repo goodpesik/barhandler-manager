@@ -38,10 +38,29 @@ update.
   SHA-256 of every file) is kept as `UpdateChecker.verified_manifest` for the
   update paths, which check each downloaded file against it before use.
 - Rollback rule (for the rollback step of the release flow): a rollback
-  publishes the previous version's manifest re-signed with a new sequence
-  higher than every one published before. An old manifest is never
-  republished with its old sequence, because clients that accepted a later
-  one reject it.
+  (`republish.yml`) publishes the previous version's manifest re-signed with
+  a new sequence higher than every one published before and with
+  `"rollback": true`. An old manifest is never republished with its old
+  sequence, because clients that accepted a later one reject it. A normal
+  publish never sets the marker.
+- A LOWER version than the installed one is accepted only when the signed
+  manifest carries `"rollback": true` AND its `sequence` is strictly higher
+  than the client's floor (the last accepted sequence; a floor of 0 means
+  unknown and allows no rollback). Without the marker only a newer version
+  is accepted. The manager then reports `has_update: true` for the older
+  version, and `POST /system/update` installs it. When the verified
+  install starts, its sequence and version are recorded in
+  `update_pending.json` next to `update_state.json`; the floor itself is
+  not raised yet, so a failed install can retry the same rollback. When the
+  manager starts on that version, the recorded sequence becomes the stored
+  floor before the first check, without the network, so a stale or
+  replayed manifest below it is refused. A client with no stored floor
+  (floor 0: no `update_state.json`, or both copies unusable) cannot take a
+  rollback: it stores the rollback manifest's sequence and stays on its
+  version until a newer release is published. The rule lives in one function,
+  `release_verify.version_rejection`, used by the update check, the update
+  route and the `release_verify.py` CLI the installers and
+  `update.sh` / `update.ps1` call. A fresh install is unaffected.
 - Until the real public keys replace the placeholders in
   `src/release_keys.py`, every manifest is rejected (fail closed).
 
@@ -107,7 +126,8 @@ round-trip — just read the same fields off the same response.
 
    Before anything starts, the manager downloads the manifest again and
    verifies it for installing (trusted signature, version strictly newer
-   than the installed one, sequence not below the last accepted one), then
+   than the installed one or a signed rollback above the floor, sequence not
+   below the last accepted one), then
    downloads the file it will run (`device-handler-<arch>.pkg` for the mac
    app, `install.sh` / `install.ps1` for a script install without its
    `update.sh` / `update.ps1`) into `<APP_DIR>/updates/` and checks its size
@@ -119,8 +139,16 @@ round-trip — just read the same fields off the same response.
    The script installers (`install.sh`, `install-android.sh`, `install.ps1`)
    and the `update.sh` / `update.ps1` they write verify the manifest the
    same way: on an existing install they refuse a version older than the
-   installed one, and when the manager starts them it passes its last
-   accepted sequence (`BHM_MIN_SEQUENCE`), which they also enforce. Limit:
+   installed one (except a signed rollback above `BHM_MIN_SEQUENCE`), and
+   when the manager starts them it passes its last accepted sequence
+   (`BHM_MIN_SEQUENCE`), which they also enforce. Run by hand without
+   `BHM_MIN_SEQUENCE`, they never take a rollback. The manager also passes
+   the SHA-256 of the exact manifest it verified for this update
+   (`BHM_EXPECT_MANIFEST_SHA256`, also when only `update.sh` /
+   `update.ps1` runs); they refuse any other manifest before a release file
+   is downloaded, so a stale or replayed manifest served during the update
+   is not installed. Run by hand, without the variable, nothing is pinned.
+   Limit:
    a fresh install has no stored version or sequence, so it accepts any
    validly signed manifest of the channel, including an older one replayed
    by someone who can intercept its TLS connection; manifests carry no

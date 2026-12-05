@@ -141,6 +141,36 @@ def test_the_sequence_floor_from_the_manager_is_enforced(tmp_path, min_sequence,
     assert got.exists() is accepted
 
 
+@pytest.mark.parametrize("pinned", [True, False])
+def test_a_pinned_manifest_is_the_only_one_taken(tmp_path, pinned):
+    """BHM_EXPECT_MANIFEST_SHA256 = the manifest the manager verified. Any
+    other manifest bytes are refused before a release file is requested."""
+    key = Key()
+    archive = b"release archive bytes"
+    base = _serve(tmp_path / "srv", key, {"barhandler-manager.tar.gz": archive},
+                  {"barhandler-manager.tar.gz": archive})
+    served = (tmp_path / "srv" / "stable" / "manifest.json").read_bytes()
+    pin = hashlib.sha256(served if pinned else served + b" ").hexdigest()
+    work, requests = tmp_path / "work", tmp_path / "requests.log"
+    work.mkdir()
+    done = _bash(
+        _fetch_block(key) + f"""
+eval "real_$(declare -f release_download)"
+release_download() {{ echo "$1" >> '{requests}'; real_release_download "$@"; }}
+mkdir '{work}/verify'
+write_release_verifier '{work}/verify'
+RELEASE_VERIFY=('{sys.executable}' -I '{work}/verify/release_verify.py' --keys '{work}/verify/release_keys.py')
+RELEASE_FLOOR=""
+fetch_verified barhandler-manager.tar.gz '{work}'
+""",
+        BHM_DOWNLOADS_BASE=base, BHM_EXPECT_MANIFEST_SHA256=pin,
+    )
+    fetched_files = [u for u in requests.read_text().split() if "/releases/" in u]
+    assert (done.returncode == 0) is pinned, done.stderr
+    assert (work / "barhandler-manager.tar.gz").exists() is pinned
+    assert bool(fetched_files) is pinned
+
+
 def test_an_unstaged_installer_verifies_nothing(tmp_path):
     """The installers in git hold the marker where the verifier goes; run as
     the verifier, it refuses even a validly signed manifest."""

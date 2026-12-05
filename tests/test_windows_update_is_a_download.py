@@ -300,3 +300,33 @@ def test_an_installer_download_is_refused_at_once_while_an_update_runs(monkeypat
 
     assert err.value.status_code == 409
     assert err.value.detail["code"] == "update_in_progress"
+
+
+def test_a_verified_release_is_recorded_as_the_pending_install(monkeypatch, tmp_path):
+    """The update checker learns which verified manifest is about to be
+    installed, so that version raises the rollback floor on its first start;
+    an unverified file records nothing."""
+    from src.services.update_check import UpdateChecker
+
+    _installer_route(monkeypatch, tmp_path)
+    state = tmp_path / "update_state.json"
+    request = _request()
+    request.app.state.update_checker = UpdateChecker(current_version="2.3.0", state_path=state)
+
+    serve_release(
+        monkeypatch, {system_routes.WIN_INSTALLER_NAME: _INSTALLER},
+        served={system_routes.WIN_INSTALLER_NAME: b"MZ tampered bytes!!!!!!!!!!"},
+    )
+    with pytest.raises(HTTPException):
+        asyncio.run(system_routes._verified_release_file(request, system_routes.WIN_INSTALLER_NAME))
+    assert not (tmp_path / "update_pending.json").exists()
+
+    serve_release(monkeypatch, {system_routes.WIN_INSTALLER_NAME: _INSTALLER})
+    _, manifest, _ = asyncio.run(system_routes._verified_release_file(request, system_routes.WIN_INSTALLER_NAME))
+    assert UpdateChecker(current_version="3.0.0", state_path=state).last_sequence == 100
+
+    # The pin handed to the installer is the hash of the manifest bytes served.
+    import hashlib
+    from src.services import release_download, update_check
+    served, _sig = asyncio.run(update_check.fetch_signed_manifest("", ""))
+    assert manifest[release_download.MANIFEST_SHA256] == hashlib.sha256(served).hexdigest()

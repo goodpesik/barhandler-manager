@@ -17,7 +17,12 @@ Acceptance rules (every failure raises ReleaseRejected and nothing is used):
 3. the version is strictly newer than the installed one, when the caller
    passes `installed_version` (install/update paths: no downgrade, even with a
    replayed old manifest); a (re)install passes `not_older_than` instead,
-   which also accepts the installed version itself but never an older one;
+   which also accepts the installed version itself but never an older one.
+   One exception, a rollback: a LOWER version is accepted only when the
+   signed manifest carries `"rollback": true` (set by the republish step,
+   never by a normal publish) AND its sequence is strictly higher than the
+   caller's known floor `min_sequence` (a floor of 0 = unknown, no rollback).
+   The single decision is `version_rejection`;
 4. the sequence is not lower than the last accepted one (`min_sequence`), so
    a replayed old manifest cannot freeze a client on an old release;
 5. each downloaded file matches the size and SHA-256 the manifest names.
@@ -257,6 +262,50 @@ def parse_manifest(manifest_bytes: bytes) -> dict:
     return doc
 
 
+def is_rollback(manifest: Mapping) -> bool:
+    """The manifest was signed by the republish step to send clients back."""
+    return manifest.get("rollback") is True
+
+
+def rollback_allowed(manifest: Mapping, installed: str, min_sequence: int) -> bool:
+    """A lower version than `installed` may be taken: the manifest is a
+    signed rollback and its sequence is strictly above the known floor."""
+    return (
+        is_rollback(manifest)
+        and is_newer(installed, manifest["version"])
+        and min_sequence > 0
+        and manifest["sequence"] > min_sequence
+    )
+
+
+def version_rejection(
+    manifest: Mapping,
+    *,
+    installed_version: Optional[str] = None,
+    not_older_than: Optional[str] = None,
+    min_sequence: int = 0,
+) -> Optional[str]:
+    """Why `manifest` may not be installed (rules 3 and 4), or None when it
+    may. The one place every install/update path decides on version and
+    sequence."""
+    version, sequence = manifest["version"], manifest["sequence"]
+    if sequence < min_sequence:
+        return f"manifest sequence {sequence} is lower than the last accepted {min_sequence}"
+    if installed_version is not None and not is_newer(version, installed_version) \
+            and not rollback_allowed(manifest, installed_version, min_sequence):
+        return f"manifest version {version} is not newer than installed {installed_version}"
+    if not_older_than is not None and is_newer(not_older_than, version) \
+            and not rollback_allowed(manifest, not_older_than, min_sequence):
+        return f"manifest version {version} is older than installed {not_older_than}"
+    return None
+
+
+def manifest_digest(manifest_bytes: bytes) -> str:
+    """SHA-256 (lowercase hex) of the exact manifest bytes: what a caller
+    pins with `expected_sha256` / `--expect-sha256`."""
+    return hashlib.sha256(manifest_bytes).hexdigest()
+
+
 def verify_manifest(
     manifest_bytes: bytes,
     sig_bytes: bytes,
@@ -267,34 +316,34 @@ def verify_manifest(
     installed_version: Optional[str] = None,
     not_older_than: Optional[str] = None,
     min_sequence: int = 0,
+    expected_sha256: Optional[str] = None,
 ) -> dict:
     """Apply every acceptance rule; return the parsed manifest. Raises
-    ReleaseRejected (already logged at warning) on the first failure."""
+    ReleaseRejected (already logged at warning) on the first failure.
+    With `expected_sha256` (the manager pins the manifest it decided to
+    install) any other manifest bytes are refused before anything else."""
     try:
+        if expected_sha256 is not None \
+                and manifest_digest(manifest_bytes) != expected_sha256.strip().lower():
+            raise ReleaseRejected("manifest is not the one the manager verified (sha256 differs)")
         key_id = verify_signature(keys, manifest_bytes, sig_bytes)
         doc = parse_manifest(manifest_bytes)
         if doc.get("product") != product or doc.get("channel") != channel:
             raise ReleaseRejected(
                 f"manifest is for {doc.get('product')!r}/{doc.get('channel')!r}, expected {product!r}/{channel!r}",
             )
-        if installed_version is not None and not is_newer(doc["version"], installed_version):
-            raise ReleaseRejected(
-                f"manifest version {doc['version']} is not newer than installed {installed_version}",
-            )
-        if not_older_than is not None and is_newer(not_older_than, doc["version"]):
-            raise ReleaseRejected(
-                f"manifest version {doc['version']} is older than installed {not_older_than}",
-            )
-        if doc["sequence"] < min_sequence:
-            raise ReleaseRejected(
-                f"manifest sequence {doc['sequence']} is lower than the last accepted {min_sequence}",
-            )
+        reason = version_rejection(
+            doc, installed_version=installed_version,
+            not_older_than=not_older_than, min_sequence=min_sequence,
+        )
+        if reason is not None:
+            raise ReleaseRejected(reason)
     except ReleaseRejected as e:
         logger.warning("release manifest rejected: %s", e)
         raise
     logger.info(
-        "release manifest verified: version=%s sequence=%s key=%s",
-        doc["version"], doc["sequence"], key_id,
+        "release manifest verified: version=%s sequence=%s key=%s rollback=%s",
+        doc["version"], doc["sequence"], key_id, is_rollback(doc),
     )
     return doc
 
@@ -378,6 +427,7 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--installed", default=None, help="accept only a version newer than this")
     parser.add_argument("--not-older-than", default=None, help="accept this version or a newer one (reinstall)")
     parser.add_argument("--min-sequence", type=int, default=0)
+    parser.add_argument("--expect-sha256", default=None, help="accept only manifest bytes with this SHA-256")
     parser.add_argument("--file", type=Path, default=None)
     parser.add_argument("--name", default=None, help="file name in the manifest (default: basename of --file)")
     args = parser.parse_args(argv)
@@ -387,7 +437,7 @@ def main(argv: Optional[list] = None) -> int:
             args.manifest.read_bytes(), args.sig.read_bytes(), load_keys_file(args.keys),
             channel=args.channel, installed_version=args.installed,
             not_older_than=args.not_older_than,
-            min_sequence=args.min_sequence,
+            min_sequence=args.min_sequence, expected_sha256=args.expect_sha256,
         )
         if args.file is not None:
             name = args.name or args.file.name

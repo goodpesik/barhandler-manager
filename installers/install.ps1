@@ -96,9 +96,13 @@ function Write-ReleaseVerifier([string]$Dir) {
 # Verify = the verifier command (python, its arguments). Floor = installed
 # version or '': an older release is refused, the same one may be reinstalled.
 # BHM_MIN_SEQUENCE (set by the manager when it starts an update) = the last
-# manifest sequence it accepted: an older signed manifest is refused too.
+# manifest sequence it accepted: an older signed manifest is refused too, and
+# only a manifest signed as a rollback above it may be an older version.
+# BHM_EXPECT_MANIFEST_SHA256 (also set by the manager) pins the exact manifest
+# it verified: any other manifest bytes are refused before a file is
+# downloaded. Unset (a manual run) = no pin.
 # Copied into update.ps1 as is, so it uses nothing but its parameters and
-# that variable.
+# those variables.
 function Get-VerifiedRelease {
     param([string[]]$Verify, [string]$Base, [string]$Channel, [string]$Name, [string]$Dir, [string]$Floor)
     # The verifier logs to stderr; under 'Stop' Windows PowerShell 5.1 turns
@@ -109,6 +113,7 @@ function Get-VerifiedRelease {
     $floorArgs = @()
     if ($Floor) { $floorArgs = @('--not-older-than', $Floor) }
     if ("$env:BHM_MIN_SEQUENCE" -match '^[0-9]{1,18}$') { $floorArgs += @('--min-sequence', "$env:BHM_MIN_SEQUENCE") }
+    if ("$env:BHM_EXPECT_MANIFEST_SHA256") { $floorArgs += @('--expect-sha256', "$env:BHM_EXPECT_MANIFEST_SHA256") }
     $manifest = Join-Path $Dir 'manifest.json'
     $sig = Join-Path $Dir 'manifest.json.sig'
     try {

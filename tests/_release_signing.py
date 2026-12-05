@@ -51,14 +51,15 @@ class Key:
         return json.dumps({"key_id": key_id, "sig": base64.b64encode(sign(self.seed, message)).decode()}).encode()
 
 
-def manifest_bytes(version="3.0.0", sequence=100, channel="stable", product="device-handler", files=None) -> bytes:
+def manifest_bytes(version="3.0.0", sequence=100, channel="stable", product="device-handler", files=None,
+                   **extra) -> bytes:
     if files is None:
         files = {"install.sh": {"path": f"releases/{version}/install.sh", "size": 5, "sha256": hashlib.sha256(b"hello").hexdigest()}}
     return json.dumps({
         "schema": 1, "product": product, "channel": channel, "version": version,
         "sequence": sequence, "published_at": "2026-12-20T10:00:00Z",
         "notes_url": f"https://downloads.example/device-handler/releases/{version}/notes.html",
-        "files": files,
+        "files": files, **extra,
     }).encode()
 
 
@@ -68,8 +69,21 @@ def verified_stub(folder, body: bytes = b"verified release bytes"):
     async def _verified(_request, name):
         path = folder / name
         path.write_bytes(body)
-        return path, "3.0.0", {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+        manifest = {"version": "3.0.0", "sequence": 100, "manifest_sha256": "ab" * 32}
+        return path, manifest, {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
     return _verified
+
+
+def decided_manifest_stub(monkeypatch, version="3.0.0") -> None:
+    """Stand in for release_download.verified_manifest when the installed
+    update helper does the download itself: the route still decides (and
+    pins) the manifest first."""
+    from src.services import release_download
+
+    async def _decided(_installed, *, min_sequence=0):
+        return {"version": version, "sequence": 100, release_download.MANIFEST_SHA256: "ab" * 32}
+
+    monkeypatch.setattr(release_download, "verified_manifest", _decided)
 
 
 def serve_release(monkeypatch, files: dict, *, version="3.0.0", trusted=True, served=None) -> list:

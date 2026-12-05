@@ -42,7 +42,12 @@ release_download() {
 # and RELEASE_FLOOR (installed version, or empty: an older release is
 # refused, the same one may be reinstalled). BHM_MIN_SEQUENCE, set by the
 # manager when it starts an update, is the last manifest sequence it
-# accepted: an older signed manifest is refused too. Non-zero = nothing to use.
+# accepted: an older signed manifest is refused too, and only a manifest
+# signed as a rollback with a sequence above it may be an older version.
+# BHM_EXPECT_MANIFEST_SHA256, also set by the manager, pins the exact
+# manifest it verified: any other manifest bytes are refused before a file
+# is downloaded. Unset (a manual run) = no pin.
+# Non-zero = nothing to use.
 fetch_verified() {
     local name="$1" dir="$2" version
     local floor=()
@@ -53,6 +58,9 @@ fetch_verified() {
         '' | *[!0-9]*) ;;
         *) floor+=(--min-sequence "$BHM_MIN_SEQUENCE") ;;
     esac
+    if [ -n "${BHM_EXPECT_MANIFEST_SHA256:-}" ]; then
+        floor+=(--expect-sha256 "$BHM_EXPECT_MANIFEST_SHA256")
+    fi
     if ! release_download "$RELEASE_BASE/$RELEASE_CHANNEL/manifest.json" "$dir/manifest.json" \
         || ! release_download "$RELEASE_BASE/$RELEASE_CHANNEL/manifest.json.sig" "$dir/manifest.json.sig"; then
         echo "release manifest could not be downloaded from $RELEASE_BASE" >&2

@@ -79,11 +79,21 @@ def build_manifest(
         "channel": channel,
         "version": version,
         "sequence": sequence,
-        "published_at": published_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "published_at": published_at or _utc_now(),
         "notes_url": f"{downloads_base.rstrip('/')}/releases/{version}/notes.html",
         "files": files,
     }
+    return serialize_manifest(doc)
+
+
+def serialize_manifest(doc: Mapping) -> bytes:
+    """The exact bytes that get signed and published (clients never
+    re-serialise)."""
     return (json.dumps(doc, indent=2, sort_keys=False) + "\n").encode("utf-8")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def key_id_for(public_key: bytes, keys: Mapping[str, str]) -> str:
@@ -113,6 +123,29 @@ def sign_release(
     for path in sorted(p for p in dist.iterdir() if p.is_file()):
         (out / f"{path.name}.sig").write_bytes(sig_document(key_id, sign(path.read_bytes())))
     self_check(dist, out, keys, manifest_kwargs.get("channel", release_verify.CHANNEL))
+
+
+def resign_manifest(
+    manifest: bytes, signature: bytes, sequence: int,
+    sign: Signer, public_key: bytes, keys: Mapping[str, str], *,
+    channel: str = release_verify.CHANNEL, published_at: Optional[str] = None,
+) -> tuple[bytes, bytes]:
+    """Rollback: the already published manifest of an earlier version, signed
+    again with a NEW, higher sequence. The old signature must verify first
+    (only a manifest we published is ever re-signed); version, files and
+    hashes stay as they were. The new manifest carries `"rollback": true`,
+    the only thing that lets a client take a LOWER version than it runs
+    (a normal publish never sets it). Returns (manifest bytes, signature
+    document)."""
+    key_id = key_id_for(public_key, keys)
+    doc = release_verify.verify_manifest(manifest, signature, keys, channel=channel)
+    if sequence <= doc["sequence"]:
+        raise SigningRefused(f"new sequence {sequence} is not higher than the old {doc['sequence']}")
+    doc = {**doc, "sequence": sequence, "published_at": published_at or _utc_now(), "rollback": True}
+    new_manifest = serialize_manifest(doc)
+    new_signature = sig_document(key_id, sign(new_manifest))
+    release_verify.verify_manifest(new_manifest, new_signature, keys, channel=channel, min_sequence=sequence)
+    return new_manifest, new_signature
 
 
 def self_check(dist: Path, out: Path, keys: Mapping[str, str], channel: str) -> None:
