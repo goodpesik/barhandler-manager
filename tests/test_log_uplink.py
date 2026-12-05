@@ -671,6 +671,17 @@ async def test_a_renewed_token_replaces_the_old_one_and_is_saved():
 
 
 @pytest.mark.asyncio
+async def test_a_token_renewed_after_expiry_is_sent_back_in_a_new_handshake():
+    sio = _NamespaceDropClient(namespaces={"/managers": "sid"}, fail=False)
+    c = _client_with(sio)
+    c._cfg["uplink_token"] = "expired"
+    await c._on_uplink_token({"uplink_token": "fresh", "expires_at": "2027-01-04T00:00:00.000Z"})
+    assert sio.sent == []
+    await c._on_uplink_token({"uplink_token": "fresh-2", "rehandshake": True})
+    assert [(e, d["uplink_token"]) for e, d in sio.sent] == [("handshake", "fresh-2")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("data", [{"uplink_token": 'a"b\nuplink: x'}, {"uplink_token": ""}, {"uplink_token": 5}, "v2-x", None])
 async def test_a_malformed_renewed_token_is_ignored(data):
     c = _client_with(_NamespaceDropClient(namespaces={"/managers": "sid"}, fail=False))

@@ -529,7 +529,9 @@ class LogUplinkClient:
         """PET-1731 — the logs server renewed the token of this verified
         connection (tokens now expire). Keep it in place of the old one: in
         memory at once, in config.yaml through the saver. Anything that is not
-        a well-formed token is ignored with a warning."""
+        a well-formed token is ignored with a warning. With `rehandshake` the
+        token replaced one that had expired: the connection is not accepted
+        until the handshake is sent again with the new token."""
         token = data.get("uplink_token") if isinstance(data, dict) else None
         if not isinstance(token, str) or not _TOKEN_RE.match(token):
             self._log.warning("uplink: ignoring a malformed renewed token from the logs server")
@@ -537,6 +539,12 @@ class LogUplinkClient:
         self._cfg["uplink_token"] = token
         expires_at = data.get("expires_at")
         until = expires_at[:40] if isinstance(expires_at, str) else "unknown"
+        self._save_renewed_token(token, until)
+        if data.get("rehandshake") is True and self.connected:
+            self._log.info("uplink: sending the handshake again with the renewed token")
+            await self._send_handshake()
+
+    def _save_renewed_token(self, token: str, until: str) -> None:
         if self._token_saver is None:
             self._log.warning(f"uplink: token renewed until {until}, kept in memory only (no saver)")
             return
