@@ -1209,3 +1209,57 @@ def test_a_terminal_registered_again_elsewhere_is_said_at_warn(tmp_path: Path, c
     ))
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 1 and "default merchant None -> 'M2'" in warnings[0]
+
+
+def test_registering_again_where_payments_go_differently_is_kept(tmp_path: Path) -> None:
+    """A manual re-registration with a new address and default merchant is
+    kept on the registration, on disk too, until acknowledged."""
+    path = tmp_path / "terminals.json"
+    registry = TerminalRegistry(path=path)
+    registry.remember_descriptors([_descriptor()])
+    registry.register(TerminalRegistrationRequest(
+        id="abc123", kind=TerminalKind.mono_pos, default_merchant_id="M1",
+    ))
+    registry.remember_descriptors([_descriptor(host="10.0.0.77")])
+
+    reg = registry.register(TerminalRegistrationRequest(
+        id="abc123", kind=TerminalKind.mono_pos, default_merchant_id="M2",
+    ))
+
+    stored = json.loads(path.read_text())["terminals"][0]["registered_again"]
+    assert stored["changes"] == [
+        {"field": "address", "from": "10.0.0.42:3000", "to": "10.0.0.77:3000"},
+        {"field": "default_merchant_id", "from": "M1", "to": "M2"},
+    ]
+    assert stored["at"]
+    reloaded = TerminalRegistry(path=path)
+    reloaded.load()
+    assert reloaded.get_registration("abc123").registered_again == reg.registered_again
+
+
+def test_registering_again_with_nothing_changed_keeps_what_was_kept(tmp_path: Path) -> None:
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    registry.remember_descriptors([_descriptor()])
+    request = TerminalRegistrationRequest(
+        id="abc123", kind=TerminalKind.mono_pos, default_merchant_id="M1",
+    )
+    assert registry.register(request).registered_again is None
+    assert registry.register(request).registered_again is None
+
+    changed = registry.register(request.model_copy(update={"default_merchant_id": "M2"}))
+    again = registry.register(request.model_copy(update={"default_merchant_id": "M2"}))
+    assert again.registered_again == changed.registered_again is not None
+
+
+def test_acknowledging_clears_the_kept_change_once(tmp_path: Path) -> None:
+    path = tmp_path / "terminals.json"
+    registry = TerminalRegistry(path=path)
+    registry.remember_descriptors([_descriptor()])
+    registry.register(TerminalRegistrationRequest(id="abc123", default_merchant_id="M1"))
+    registry.register(TerminalRegistrationRequest(id="abc123", default_merchant_id="M2"))
+
+    assert registry.acknowledge_registered_again("abc123") is True
+    assert registry.acknowledge_registered_again("abc123") is False
+    assert json.loads(path.read_text())["terminals"][0]["registered_again"] is None
+    with pytest.raises(UnknownTerminal):
+        registry.acknowledge_registered_again("nobody")

@@ -122,6 +122,29 @@ class MerchantBinding(BaseModel):
 PREVIOUS_HOSTS_KEPT = 8
 
 
+class RegistrationChange(BaseModel):
+    """One setting a manual re-registration changed. `field` is
+    "address", "protocol" or "default_merchant_id"; `from` / `to` are the
+    values before and after (null when there was none)."""
+
+    model_config = ConfigDict(
+        validate_by_name=True, validate_by_alias=True, serialize_by_alias=True,
+    )
+
+    field: str
+    from_: Optional[str] = Field(default=None, alias="from")
+    to: Optional[str] = None
+
+
+class RegisteredAgain(BaseModel):
+    """A terminal registered again by hand with a changed address,
+    protocol or default merchant, kept until someone acknowledges it.
+    `at` is ISO-8601 UTC."""
+
+    at: str
+    changes: list[RegistrationChange]
+
+
 class TerminalRegistration(BaseModel):
     """Operator-saved binding: descriptor + per-merchant defaults."""
 
@@ -145,6 +168,10 @@ class TerminalRegistration(BaseModel):
     # (PET-1759). A registration added by hand at one of them, without a
     # serial number, is the same device registered twice, and the device
     # list says so. Bounded by `PREVIOUS_HOSTS_KEPT`.
+    registered_again: Optional[RegisteredAgain] = None
+    # ^ Set when the terminal is registered again by hand where card
+    # payments go differently; a later such re-registration replaces it,
+    # POST /terminal/{id}/registered-again/ack clears it.
     merchants: list[MerchantBinding] = Field(default_factory=list)
     # ^ Snapshot of what's on the terminal at registration time, with
     # operator-set nicknames preserved across reboots. The route layer
