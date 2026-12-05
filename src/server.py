@@ -29,6 +29,7 @@ from src.routes import (
     version,
 )
 from src.services.local_host_guard import LocalHostOnly
+from src.services.origin_guard import REFUSAL_DETAIL as ORIGIN_REFUSAL, OriginPolicy
 from src.services.busy import BusyTracker, guard_critical
 from src.services.station_settings import StationSettings
 from src.services.offline_offer import OfflineOffer, offer_product
@@ -327,8 +328,9 @@ def create_app(config: dict) -> FastAPI:
     import logging as _logging
     import re as _re
     _cors_logger = _logging.getLogger("src.cors")
-    _cors_origins_set = set(cors_origins)
-    _cors_regex_compiled = _re.compile(cors_origin_regex) if cors_origin_regex else None
+    # The same list decides the CORS answer below and the server-side
+    # refusal of every acting route (verify_origin), so the two never differ.
+    origin_policy = OriginPolicy(cors_origins, cors_origin_regex)
     _cors_logger.info(
         "CORS allowed_origins=%s allowed_regex=%r",
         cors_origins, cors_origin_regex,
@@ -424,11 +426,7 @@ def create_app(config: dict) -> FastAPI:
             is_preflight
             and request.headers.get("access-control-request-private-network") == "true"
         )
-        allowed = origin is not None and (
-            origin in _cors_origins_set
-            or (_cors_regex_compiled is not None
-                and _cors_regex_compiled.match(origin) is not None)
-        )
+        allowed = origin_policy.listed(origin)
 
         # Private Network Access (PNA, Chrome 117+) — fetches from a
         # "public" origin to a "private" target (anything in 127/8)
@@ -498,6 +496,21 @@ def create_app(config: dict) -> FastAPI:
         if key != api_key:
             raise HTTPException(status_code=401, detail="Invalid API key")
 
+    async def verify_origin(request: Request) -> None:
+        # CORS is enforced by the browser; this refuses on the server, before
+        # the route runs, a page that is not on the list. It covers the
+        # offline register routes too, which the manager forwards to the
+        # offline service: that service refuses a foreign Origin itself, and
+        # the forwarded call carries none, so the check has to stand here.
+        origin = request.headers.get("origin")
+        if origin_policy.allows(origin, request.headers.get("host")):
+            return
+        origin_policy.log_refusal(origin, request.method, route_template(request.scope.get("route")))
+        raise HTTPException(status_code=403, detail=ORIGIN_REFUSAL)
+
+    # Every acting route: a page on the list (or no page at all), then the key.
+    acting = [Depends(verify_origin), Depends(verify_key)]
+
     @app.exception_handler(RequestValidationError)
     async def body_refused(request: Request, exc: RequestValidationError) -> JSONResponse:
         # Runs before the API key is checked, so it logs nothing the caller
@@ -530,17 +543,17 @@ def create_app(config: dict) -> FastAPI:
     app.include_router(health.router)
     app.include_router(version.router)
     app.include_router(dashboard.router)
-    app.include_router(devices.router, prefix="/devices", dependencies=[Depends(verify_key)])
-    app.include_router(print_routes.router, prefix="/print", dependencies=[Depends(verify_key), Depends(guard_critical("/print"))])
-    app.include_router(fiscal_it.router, prefix="/fiscal/it", dependencies=[Depends(verify_key), Depends(guard_critical("/fiscal/it"))])
-    app.include_router(drawer.router, prefix="/drawer", dependencies=[Depends(verify_key), Depends(guard_critical("/drawer"))])
-    app.include_router(terminal.router, prefix="/terminal", dependencies=[Depends(verify_key), Depends(guard_critical("/terminal"))])
-    app.include_router(system.router, prefix="/system", dependencies=[Depends(verify_key)])
+    app.include_router(devices.router, prefix="/devices", dependencies=acting)
+    app.include_router(print_routes.router, prefix="/print", dependencies=[*acting, Depends(guard_critical("/print"))])
+    app.include_router(fiscal_it.router, prefix="/fiscal/it", dependencies=[*acting, Depends(guard_critical("/fiscal/it"))])
+    app.include_router(drawer.router, prefix="/drawer", dependencies=[*acting, Depends(guard_critical("/drawer"))])
+    app.include_router(terminal.router, prefix="/terminal", dependencies=[*acting, Depends(guard_critical("/terminal"))])
+    app.include_router(system.router, prefix="/system", dependencies=acting)
     # PET-972 — Petshandler offline mode: activation, state, switching off.
-    app.include_router(offline.router, prefix="/offline", dependencies=[Depends(verify_key)])
+    app.include_router(offline.router, prefix="/offline", dependencies=acting)
     # PET-1087 — this station: its identifier, its work journal, the device
     # settings the app keeps here.
-    app.include_router(station.router, prefix="/station", dependencies=[Depends(verify_key)])
+    app.include_router(station.router, prefix="/station", dependencies=acting)
 
     # Added last, so it is the outermost layer: a request whose Host header
     # does not name this machine (DNS rebinding) is refused before CORS, the
