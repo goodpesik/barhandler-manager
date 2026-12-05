@@ -72,7 +72,8 @@ update.
 ## Release channels (stable, beta)
 
 - Versions: `X.Y.Z` (stable) and the pre-release `X.Y.Z-beta.N` (beta).
-  Order follows semver: `2.3.0-beta.1 < 2.3.0-beta.2 < 2.3.0 < 2.3.1`. A
+  Order follows semver: `2.3.0-beta.1 < 2.3.0-beta.2 < 2.3.0 < 2.3.1`;
+  build metadata of a local VERSION (`2.3.0+dev`) is ignored for ordering. A
   manifest is accepted only when its version kind matches its channel:
   `beta/manifest.json` carries only `X.Y.Z-beta.N`, `stable/manifest.json`
   only `X.Y.Z`.
@@ -87,8 +88,8 @@ update.
 - One sequence floor for both channels. Sequences are the signing time
   (Unix seconds), so they grow across channels, and the floor never has to
   be reset when a machine changes channel. The manifest of the other
-  channel that is older than the floor is refused (warning in the log)
-  until that channel publishes again. Consequences: beta -> stable moves to
+  channel that is older than the floor is refused (warning in the log,
+  once per manifest, not on every poll) until that channel publishes again. Consequences: beta -> stable moves to
   the next stable release (`X.Y.Z` is newer than `X.Y.Z-beta.N` and is
   signed later); stable -> beta never takes a beta older than the installed
   version; going back from a beta to an OLDER stable needs a rollback or a
@@ -186,7 +187,7 @@ round-trip — just read the same fields off the same response.
 | Field | Type | Meaning |
 |---|---|---|
 | `version` | string | The version the manager is currently running. Read from the `VERSION` file written by `update.sh`. |
-| `latest_version` | string \| null | The `version` of the last accepted manifest. `null` on a fresh boot before the first poll completes, or while the storage is unreachable or every manifest is rejected. |
+| `latest_version` | string \| null | The `version` of the last accepted manifest; the running version when that manifest is older than it and not a signed rollback (a beta machine that reads only an older stable). `null` on a fresh boot before the first poll completes, or while the storage is unreachable or every manifest is rejected. |
 | `has_update` | boolean | `true` iff `latest_version > version` (X.Y.Z compare). Always `false` when `latest_version` is `null` — absence of confirmation is treated as "no update", not "unknown". |
 | `release_url` | string \| null | The manifest's `notes_url`: the release notes page. Open in a new tab for changelog. |
 | `release_published_at` | string \| null | ISO 8601 `published_at` from the manifest. |

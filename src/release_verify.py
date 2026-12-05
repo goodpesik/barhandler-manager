@@ -231,15 +231,16 @@ def is_prerelease(version: str) -> bool:
 
 def parse_version(s: str) -> tuple[int, int, int, int, int]:
     """A sort key with semver precedence: X.Y.Z-beta.N < X.Y.Z-beta.N+1 <
-    X.Y.Z. X.Y.Z -> (X, Y, Z, 1, 0); X.Y.Z-beta.N -> (X, Y, Z, 0, N). Any
-    other suffix ranks below every beta of that X.Y.Z, and anything without
-    X.Y.Z -> all zeros, so a malformed local VERSION can never claim to be
-    newer than a release."""
+    X.Y.Z. X.Y.Z -> (X, Y, Z, 1, 0); X.Y.Z-beta.N -> (X, Y, Z, 0, N). Build
+    metadata (`+...`) is ignored for ordering, as in semver: 2.3.0+dev ranks
+    as 2.3.0. Any other suffix ranks below every beta of that X.Y.Z, and
+    anything without X.Y.Z -> all zeros, so a malformed local VERSION can
+    never claim to be newer than a release."""
     m = _VERSION_RE.match((s or "").strip())
     if not m:
         return (0, 0, 0, 0, 0)
     core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    suffix = m.group(4)
+    suffix = m.group(4).split("+", 1)[0]
     if not suffix:
         return (*core, 1, 0)
     beta = _BETA_SUFFIX_RE.fullmatch(suffix)

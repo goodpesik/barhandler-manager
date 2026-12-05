@@ -111,7 +111,7 @@ fetch_verified() {
     local name="$1" dir="$2" version
     local floor=(--channel "$RELEASE_CHANNEL")
     if [ -n "${RELEASE_FLOOR:-}" ]; then
-        floor=(--not-older-than "$RELEASE_FLOOR")
+        floor+=(--not-older-than "$RELEASE_FLOOR")
     fi
     case "${BHM_MIN_SEQUENCE:-}" in
         '' | *[!0-9]*) ;;

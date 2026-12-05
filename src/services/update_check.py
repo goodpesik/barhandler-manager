@@ -342,6 +342,9 @@ class UpdateChecker:
         self.release_url: Optional[str] = None
         self.release_published_at: Optional[str] = None
         self.checked_at: Optional[str] = None
+        # channel -> sequence of the last manifest refused as older than the
+        # floor, so a stale manifest is reported once, not on every poll.
+        self._stale_noted: dict = {}
         self._stop = asyncio.Event()
 
     @property
@@ -373,21 +376,43 @@ class UpdateChecker:
             "checked_at": self.checked_at,
         }
 
-    def verify(self, manifest_bytes: bytes, sig_bytes: bytes, channel: Optional[str] = None) -> dict:
+    def verify(
+        self, manifest_bytes: bytes, sig_bytes: bytes, channel: Optional[str] = None,
+        min_sequence: Optional[int] = None,
+    ) -> dict:
         """Pure CPU work, safe for a worker thread: the acceptance rules of
-        release_verify for `channel` (default: the followed one) against the
-        last accepted sequence."""
+        release_verify for `channel` (default: the followed one) against
+        `min_sequence` (default: the last accepted sequence)."""
         return release_verify.verify_manifest(
-            manifest_bytes, sig_bytes, self._keys,
-            channel=channel or self.channel, min_sequence=self.last_sequence,
+            manifest_bytes, sig_bytes, self._keys, channel=channel or self.channel,
+            min_sequence=self.last_sequence if min_sequence is None else min_sequence,
         )
 
+    def _below_floor(self, channel: str, manifest: Mapping) -> bool:
+        """True when `manifest` is older than the sequence floor. Reported at
+        warning once per channel and manifest sequence: on a beta machine the
+        stable manifest stays below the floor until the next stable release,
+        and the hourly poll must not repeat that every time."""
+        reason = release_verify.version_rejection(manifest, min_sequence=self.last_sequence)
+        if reason is None:
+            self._stale_noted.pop(channel, None)
+            return False
+        if self._stale_noted.get(channel) != manifest["sequence"]:
+            self._stale_noted[channel] = manifest["sequence"]
+            logger.warning("update check: %s manifest skipped: %s", channel, reason)
+        return True
+
     def apply(self, manifest: dict) -> None:
-        """Adopt an accepted manifest and persist its sequence."""
+        """Adopt an accepted manifest and persist its sequence. A manifest
+        older than the running version that is not a signed rollback (a beta
+        machine whose other channel holds only an older stable) raises the
+        floor but is not reported as the latest release: latest_version then
+        stays the running version."""
+        older = not self._is_rollback_offer(manifest) and is_newer(self.current_version, manifest["version"])
         self.verified_manifest = manifest
-        self.latest_version = manifest["version"]
-        self.release_url = manifest.get("notes_url")
-        self.release_published_at = manifest.get("published_at")
+        self.latest_version = self.current_version if older else manifest["version"]
+        self.release_url = None if older else manifest.get("notes_url")
+        self.release_published_at = None if older else manifest.get("published_at")
         self.checked_at = datetime.now(timezone.utc).isoformat()
         if self._is_rollback_offer(manifest):
             # The floor stays where it is until the rollback is installed:
@@ -431,9 +456,13 @@ class UpdateChecker:
             if fetched is None:
                 continue
             try:
-                accepted.append(await loop.run_in_executor(None, self.verify, *fetched, channel))
+                # The floor is checked below, so a stale manifest is
+                # reported once instead of on every poll.
+                manifest = await loop.run_in_executor(None, self.verify, *fetched, channel, 0)
             except ReleaseRejected:
                 continue  # already logged with its reason by release_verify
+            if not self._below_floor(channel, manifest):
+                accepted.append(manifest)
         manifest = pick_manifest(accepted, self.current_version, self.last_sequence)
         if manifest is not None:
             self.apply(manifest)

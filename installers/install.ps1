@@ -144,7 +144,7 @@ function Get-VerifiedRelease {
     $py = $Verify[0]
     $pyArgs = @($Verify | Select-Object -Skip 1)
     $floorArgs = @('--channel', $Channel)
-    if ($Floor) { $floorArgs = @('--not-older-than', $Floor) }
+    if ($Floor) { $floorArgs += @('--not-older-than', $Floor) }
     if ("$env:BHM_MIN_SEQUENCE" -match '^[0-9]{1,18}$') { $floorArgs += @('--min-sequence', "$env:BHM_MIN_SEQUENCE") }
     if ("$env:BHM_EXPECT_MANIFEST_SHA256") { $floorArgs += @('--expect-sha256', "$env:BHM_EXPECT_MANIFEST_SHA256") }
     $manifest = Join-Path $Dir 'manifest.json'

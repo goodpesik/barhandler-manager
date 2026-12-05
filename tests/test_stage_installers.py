@@ -81,9 +81,10 @@ def test_staged_installers_embed_the_shipped_verifier_and_keys_byte_for_byte(tmp
     assert embedded["keys"] + "\n" == KEYS
 
 
-def _fetch(tmp_path: Path, key: Key, base: str, **env) -> tuple[subprocess.CompletedProcess, Path]:
-    """Run the staged fetch_verified for the archive as an installer does;
-    returns the run and the archive path it would hand on."""
+def _fetch(tmp_path: Path, key: Key, base: str, floor: str = "", **env) -> tuple[subprocess.CompletedProcess, Path]:
+    """Run the staged fetch_verified for the archive as an installer does
+    (`floor` = the installed version, RELEASE_FLOOR); returns the run and the
+    archive path it would hand on."""
     work = tmp_path / "work"
     work.mkdir()
     done = _bash(
@@ -91,7 +92,7 @@ def _fetch(tmp_path: Path, key: Key, base: str, **env) -> tuple[subprocess.Compl
 mkdir '{work}/verify'
 write_release_verifier '{work}/verify'
 RELEASE_VERIFY=('{sys.executable}' -I '{work}/verify/release_verify.py' --keys '{work}/verify/release_keys.py')
-RELEASE_FLOOR=""
+RELEASE_FLOOR='{floor}'
 fetch_verified barhandler-manager.tar.gz '{work}'
 """,
         BHM_DOWNLOADS_BASE=base, **env,
@@ -316,6 +317,10 @@ def test_powershell_installer_passes_the_sequence_floor_to_the_verifier():
     for bad in ("", "4a", "1; rm", "1" * 19):
         assert not re.fullmatch(guard, bad), bad
     assert re.search(r"--manifest \$manifest --sig \$sig @floorArgs", body)
+    # The channel set first must survive the floor: every later line appends.
+    assigned = [x.strip() for x in body.splitlines() if re.search(r"\$floorArgs \+?= ", x)]
+    assert assigned[0] == "$floorArgs = @('--channel', $Channel)"
+    assert all("$floorArgs += @(" in x for x in assigned[1:]) and len(assigned) == 4
 
 
 def _serve_beta(root: Path, key: Key, body: bytes, version="3.0.0-beta.1") -> str:
@@ -332,14 +337,21 @@ def _serve_beta(root: Path, key: Key, body: bytes, version="3.0.0-beta.1") -> st
     return root.as_uri()
 
 
-@pytest.mark.parametrize("channel_env,fetched", [("beta", True), ("", False), ("nightly", False)])
-def test_installer_reads_and_verifies_the_beta_manifest_only_on_the_beta_channel(tmp_path, channel_env, fetched):
+@pytest.mark.parametrize("channel_env,floor,fetched", [
+    ("beta", "", True),
+    ("beta", "3.0.0-beta.1", True),    # an update over an install: channel AND floor reach the verifier
+    ("beta", "3.0.0-beta.2", False),   # the floor still holds on beta
+    ("", "", False),
+    ("nightly", "", False),
+])
+def test_installer_reads_and_verifies_the_beta_manifest_only_on_the_beta_channel(tmp_path, channel_env, floor, fetched):
     """A stable-staged installer on BHM_CHANNEL=beta reads beta/ and asks
-    the verifier for the beta channel; without it (or with an unknown name,
-    which means stable) it reads stable/, where nothing is published here."""
+    the verifier for the beta channel, with the installed version as floor
+    when there is one; without it (or with an unknown name, which means
+    stable) it reads stable/, where nothing is published here."""
     key = Key()
     base = _serve_beta(tmp_path / "srv", key, b"beta archive")
-    done, got = _fetch(tmp_path, key, base, BHM_CHANNEL=channel_env)
+    done, got = _fetch(tmp_path, key, base, floor=floor, BHM_CHANNEL=channel_env)
     assert (done.returncode == 0) is fetched, done.stderr
     assert got.exists() is fetched
 

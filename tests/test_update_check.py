@@ -24,6 +24,9 @@ def test_parse_version_orders_betas_below_their_release():
     assert _parse_version("garbage") == (0, 0, 0, 0, 0)
     assert is_newer("2.3.0", "2.3.0-beta.2")
     assert not is_newer("2.3.0-beta.2", "2.3.0")
+    # Build metadata is ignored for ordering (semver).
+    assert _parse_version("2.3.0+dev") == _parse_version("2.3.0")
+    assert _parse_version("2.3.0-beta.2+dev") == _parse_version("2.3.0-beta.2")
 
 
 def test_is_newer():
@@ -232,3 +235,42 @@ def test_beta_machine_reads_beta_and_stable_and_takes_the_highest(tmp_path, inst
         if channel == "beta":
             assert (c.latest_version, c.has_update) == (expected, True)
     assert asked == ["beta", "stable", "stable"]  # a stable machine never reads beta
+
+
+def test_older_stable_on_a_beta_machine_is_not_reported_as_latest(tmp_path):
+    """Beta 2.3.0-beta.2 installed, the beta manifest unreachable, stable
+    holds 2.2.1 signed later: its sequence raises the floor, but the latest
+    release shown stays the running version."""
+    key = Key()
+    stable = manifest_bytes(version="2.2.1", sequence=600)
+
+    async def fetch(channel):
+        return (stable, key.sig_doc(stable)) if channel == "stable" else None
+
+    c = UpdateChecker(current_version="2.3.0-beta.2", keys=key.table(),
+                      state_path=tmp_path / "s.json", channel="beta")
+    c._fetch = fetch
+    asyncio.run(c.check_once())
+    assert (c.latest_version, c.has_update, c.release_url) == ("2.3.0-beta.2", False, None)
+    assert c.last_sequence == 600
+
+
+def test_a_manifest_below_the_floor_is_reported_once_per_sequence(tmp_path, caplog):
+    key, state = Key(), tmp_path / "s.json"
+    state.write_text('{"sequence": 700}', encoding="utf-8")
+    served = {"stable": manifest_bytes(version="2.3.0", sequence=600)}
+
+    async def fetch(channel):
+        m = served.get(channel)
+        return (m, key.sig_doc(m)) if m else None
+
+    c = UpdateChecker(current_version="2.4.0-beta.1", keys=key.table(), state_path=state, channel="beta")
+    c._fetch = fetch
+    caplog.set_level("WARNING", logger="update_check")
+    for _ in range(3):
+        asyncio.run(c.check_once())
+    served["stable"] = manifest_bytes(version="2.3.1", sequence=650)
+    asyncio.run(c.check_once())
+    skipped = [r for r in caplog.records if "manifest skipped" in r.getMessage()]
+    assert len(skipped) == 2
+    assert c.latest_version is None and c.last_sequence == 700
