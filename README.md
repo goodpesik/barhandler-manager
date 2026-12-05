@@ -171,7 +171,7 @@ server:
 ```
 
 - **`api_key`** — статичний handshake-токен; не секрет в класичному сенсі, просто щоб сторонній процес на хості не відкрив скриньку випадково.
-- **`cors_origin_regex`** — за замовчуванням пускає субдомени barhandler.com / petshandler.com / fitstudiocrm.com / fitshandler.com, localhost і лише наші власні сайти Firebase Hosting (за точною назвою); інші сайти `.web.app` / `.firebaseapp.com` відхиляються. Запити, у яких заголовок Host не localhost / 127.0.0.1 / [::1], відхиляються з кодом 403.
+- **`cors_origin_regex`** — за замовчуванням пускає лише адреси адмінок продуктів (work.petshandler.com, app.petshandler.com, work.barhandler.com, work.fitshandler.com, app.fitshandler.com, work.fitstudiocrm.com, app.fitstudiocrm.com), localhost і лише наші власні сайти Firebase Hosting (за точною назвою); інші сайти `.web.app` / `.firebaseapp.com` відхиляються. Запити, у яких заголовок Host не localhost / 127.0.0.1 / [::1], відхиляються з кодом 403. Цей самий перелік перевіряється і на сервері: запит, що виконує дію (зокрема до реєстраторів офлайн-сервісу), зі сторінки поза переліком відхиляється з кодом 403 ще до виконання; запит без заголовка Origin (програма на цьому комп'ютері) і сторінка самого менеджера приймаються.
 
 Ширина паперу, drawer pin, code page — налаштовуються через UI веб-додатку і зберігаються у `printers.json`.
 
@@ -404,7 +404,7 @@ server:
 ```
 
 - **`api_key`** — static handshake token; not a secret in the traditional sense, just prevents random processes on the host from accidentally opening the drawer.
-- **`cors_origin_regex`** — by default allows subdomains of barhandler.com / petshandler.com / fitstudiocrm.com / fitshandler.com, localhost, and only our own Firebase Hosting sites (by exact name); any other `.web.app` / `.firebaseapp.com` site is refused. Requests whose Host header is not localhost / 127.0.0.1 / [::1] are refused with 403.
+- **`cors_origin_regex`** — by default allows only the products' admin addresses (work.petshandler.com, app.petshandler.com, work.barhandler.com, work.fitshandler.com, app.fitshandler.com, work.fitstudiocrm.com, app.fitstudiocrm.com), localhost, and only our own Firebase Hosting sites (by exact name); any other `.web.app` / `.firebaseapp.com` site is refused. Requests whose Host header is not localhost / 127.0.0.1 / [::1] are refused with 403. The same list is also checked on the server: an acting request (including the offline service's register routes) from a page outside the list is refused with 403 before it runs; a request with no Origin header (a program on this machine) and the manager's own page are accepted.
 
 Paper width, drawer pin, code page — configured through the web app UI and stored in `printers.json`.
 

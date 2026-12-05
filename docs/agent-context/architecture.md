@@ -177,7 +177,7 @@ Frontend should `switch` on `result.status`:
 ## CORS + PNA
 
 `src/server.py` has TWO middlewares:
-1. `CORSMiddleware` (Starlette) — gates on `allow_origins` + `allow_origin_regex`. Default regex covers Firebase Hosting (`*.web.app`/`*.firebaseapp.com`), per-tenant subdomains of `barhandler.com`/`petshandler.com`/`fitstudiocrm.com`, `localhost` (any port, any scheme including `capacitor://`).
+1. `CORSMiddleware` (Starlette) — gates on `allow_origins` + `allow_origin_regex`. Default regex covers Firebase Hosting (`*.web.app`/`*.firebaseapp.com`), the exact product admin hosts (`OUR_PRODUCT_HOSTS`), `localhost` (any port, any scheme including `capacitor://`).
 2. `cors_and_pna` (ours, `@app.middleware("http")`) — short-circuits Chrome 117+ Private Network Access preflight (`Access-Control-Request-Private-Network: true`). Starlette returns 400 on these by default with no opt-in; we answer them directly with `Access-Control-Allow-Private-Network: true` plus the standard CORS echo headers, gated on the same origin allow-list. See [troubleshooting.md → "PWA can't reach localhost manager"](./troubleshooting.md#pwa-cant-reach-localhost-manager).
 
 `allow_credentials=False` — we auth via custom `X-Api-Key` header, not cookies, so credentials gain nothing and break stricter clients (Android Chrome) when combined with `allow_headers=["*"]`.

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -23,6 +24,7 @@ from fastapi.testclient import TestClient
 
 from src.constants import DEFAULT_API_KEY
 from src.server import create_app
+from src.routes import offline as offline_routes
 from src.services import offline_secrets, offline_service, offline_state
 
 KEY = {"X-Api-Key": DEFAULT_API_KEY}
@@ -1436,6 +1438,79 @@ def test_every_register_route_of_the_service_is_passed_on(client_for, method, pa
     r = c.request(method, f"/offline/fiscal{path}", headers=KEY, json={} if method == "POST" else None)
     assert r.status_code == 200, r.text
     assert svc.fiscal_calls[-1][:2] == (method, path)
+
+
+#: Every route the manager forwards to the offline service: each register
+#: route with each method it takes (built from the manager's own list, so a
+#: route added there is covered here too), and the sync.
+FORWARDED = [
+    (method, "/offline/fiscal" + re.sub(re.escape(offline_routes._REGISTER_ID), "r-1", pattern))
+    for pattern, methods in offline_routes._FISCAL_ROUTES
+    for method in sorted(methods)
+] + [("POST", "/offline/sync")]
+
+OUR_PAGE = "https://work.petshandler.com"
+
+
+def test_the_forwarded_list_names_every_register_route_and_method():
+    assert len(FORWARDED) == 21
+    assert ("POST", "/offline/fiscal/registers/r-1/registration/submit") in FORWARDED
+    assert ("DELETE", "/offline/fiscal/registers/r-1") in FORWARDED
+
+
+def _forwarded(svc):
+    return len(svc.fiscal_calls) + svc.synced
+
+
+def _activated(client_for):
+    svc = FakeService(0, sync_answer={"ran": "ok"})
+    c = client_for(svc)
+    assert c.post("/offline/activate", json=PAYLOAD, headers=KEY).status_code == 200
+    return svc, c
+
+
+def _call(c, method, path, headers):
+    return c.request(method, path, headers=headers, json={} if method in ("POST", "PUT", "PATCH") else None)
+
+
+@pytest.mark.parametrize("method, path", FORWARDED)
+@pytest.mark.parametrize(
+    "headers, status",
+    [
+        # A page that is not on the list, the key in hand.
+        ({**KEY, "Origin": "https://evil.example"}, 403),
+        # A page that took the manager's name through its own DNS (rebinding).
+        ({**KEY, "Origin": OUR_PAGE, "Host": "rebind.attacker.example"}, 403),
+        # Our own page without the key.
+        ({"Origin": OUR_PAGE}, 401),
+    ],
+    ids=["foreign-origin", "foreign-host", "no-key"],
+)
+def test_a_forwarded_route_refuses_before_anything_is_forwarded(client_for, method, path, headers, status):
+    svc, c = _activated(client_for)
+    r = _call(c, method, path, headers)
+    assert r.status_code == status, r.text
+    assert _forwarded(svc) == 0
+
+
+@pytest.mark.parametrize("method, path", FORWARDED)
+@pytest.mark.parametrize("origin", [OUR_PAGE, "http://localhost:9999", None], ids=["product", "dashboard", "no-origin"])
+def test_a_forwarded_route_lets_our_pages_through(client_for, method, path, origin):
+    svc, c = _activated(client_for)
+    headers = {**KEY, **({"Origin": origin, "Host": "localhost:9999"} if origin else {})}
+    r = _call(c, method, path, headers)
+    assert r.status_code == 200, r.text
+    assert _forwarded(svc) == 1
+
+
+def test_the_managers_own_page_on_ipv6_loopback_is_its_own_origin(client_for):
+    """[::1] is not on the CORS list, but a page served by the manager itself is."""
+    svc, c = _activated(client_for)
+    ok = c.get("/offline/fiscal", headers={**KEY, "Origin": "http://[::1]:9999", "Host": "[::1]:9999"})
+    assert ok.status_code == 200, ok.text
+    other_port = c.get("/offline/fiscal", headers={**KEY, "Origin": "http://[::1]:8000", "Host": "[::1]:9999"})
+    assert other_port.status_code == 403
+    assert _forwarded(svc) == 1
 
 
 def test_an_uploaded_key_goes_to_the_folder_of_the_till_it_is_for(both_for, home):
