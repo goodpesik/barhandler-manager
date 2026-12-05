@@ -94,13 +94,20 @@ write_update_helper() {
         cat <<'BHM_UPDATE_BODY'
 RELEASE_VERIFY=("$INSTALL_DIR/.venv/bin/python" -I "$INSTALL_DIR/src/release_verify.py")
 RELEASE_FLOOR="$(tr -d '[:space:]' < "$INSTALL_DIR/VERSION" 2>/dev/null || true)"
-# Temp folder: TMPDIR, then Termux's $PREFIX/tmp (Termux has no /tmp and
-# the service context may have no TMPDIR), then /tmp, then the app folder.
-TMP_ROOT="${TMPDIR:-}"
-[ -d "$TMP_ROOT" ] || TMP_ROOT="${PREFIX:+$PREFIX/tmp}"
-[ -d "$TMP_ROOT" ] || TMP_ROOT=/tmp
-[ -d "$TMP_ROOT" ] || TMP_ROOT="$INSTALL_DIR"
-TMP="$(mktemp -d "$TMP_ROOT/bhm-update.XXXXXX")" || exit 1
+# Temp folder: the first of TMPDIR, Termux's $PREFIX/tmp (Termux has no /tmp
+# and the service context may have no TMPDIR), /tmp and the app folder where
+# a folder can actually be created (one that exists but is not writable is
+# skipped).
+TMP=""
+for TMP_ROOT in "${TMPDIR:-}" "${PREFIX:+$PREFIX/tmp}" /tmp "$INSTALL_DIR"; do
+    [ -n "$TMP_ROOT" ] && [ -d "$TMP_ROOT" ] || continue
+    TMP="$(mktemp -d "$TMP_ROOT/bhm-update.XXXXXX" 2>/dev/null)" && break
+    TMP=""
+done
+if [ -z "$TMP" ]; then
+    echo "✗ update: no writable temp folder — nothing changed" >&2
+    exit 1
+fi
 trap 'rm -rf "$TMP"' EXIT
 if ! fetch_verified "$INSTALLER" "$TMP"; then
     echo "✗ update: no verified installer (reason above) — nothing changed" >&2

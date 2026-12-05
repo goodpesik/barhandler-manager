@@ -8,6 +8,7 @@ copy only."""
 
 import hashlib
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -242,3 +243,46 @@ def test_update_helper_finds_a_temp_folder_without_tmpdir(tmp_path):
     )
     assert done.returncode == 0, done.stderr
     assert Path(ran.read_text().strip()).parent.parent == prefix / "tmp"
+
+
+def test_update_helper_skips_a_temp_folder_it_cannot_write(tmp_path):
+    """TMPDIR exists but is read-only: the helper falls through to the next
+    candidate ($PREFIX/tmp here) instead of giving up."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes into a read-only folder")
+    key = Key()
+    ran = tmp_path / "ran"
+    installer = f'#!/bin/bash\necho "$0" > "{ran}"\n'.encode()
+    base = _serve(tmp_path / "srv", key, {"install.sh": installer}, {"install.sh": installer})
+    install_dir = _script_install(tmp_path, key)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    prefix = tmp_path / "usr"
+    (prefix / "tmp").mkdir(parents=True)
+    try:
+        done = subprocess.run(
+            ["bash", str(install_dir / "update.sh")], capture_output=True, text=True, timeout=60,
+            env={"PATH": "/usr/bin:/bin", "BHM_DOWNLOADS_BASE": base,
+                 "TMPDIR": str(locked), "PREFIX": str(prefix)},
+        )
+    finally:
+        locked.chmod(0o700)
+    assert done.returncode == 0, done.stderr
+    assert Path(ran.read_text().strip()).parent.parent == prefix / "tmp"
+
+
+def test_powershell_installer_passes_the_sequence_floor_to_the_verifier():
+    """PowerShell cannot run here: check that Get-VerifiedRelease (copied into
+    update.ps1 as is) adds --min-sequence from BHM_MIN_SEQUENCE, only for a
+    plain number, and hands those arguments to the verifier."""
+    ps1 = (REPO / "installers" / "install.ps1").read_text(encoding="utf-8")
+    body = ps1[ps1.index("function Get-VerifiedRelease {"):]
+    body = body[:body.index("\n}\n")]
+    line = next(x for x in body.splitlines() if "--min-sequence" in x)
+    assert "$floorArgs += @('--min-sequence', \"$env:BHM_MIN_SEQUENCE\")" in line
+    guard = re.search(r"-match '([^']+)'", line).group(1)
+    assert re.fullmatch(guard, "42")
+    for bad in ("", "4a", "1; rm", "1" * 19):
+        assert not re.fullmatch(guard, bad), bad
+    assert re.search(r"--manifest \$manifest --sig \$sig @floorArgs", body)
