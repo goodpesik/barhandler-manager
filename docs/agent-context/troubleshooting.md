@@ -93,7 +93,7 @@ Same curl but **add** `-H "Access-Control-Request-Private-Network: true"`. If TH
 
 **Fix:** Add to `cors_origin_regex` in `src/server.py`. Current regex covers:
 - Any Firebase Hosting subdomain (`*.web.app` / `*.firebaseapp.com`)
-- `*.barhandler.com` / `*.petshandler.com` / `*.fitstudiocrm.com` (apex + any subdomain depth)
+- the exact product admin hosts in `OUR_PRODUCT_HOSTS` (src/server.py); no other subdomain of our domains
 - `http(s)?://localhost(:port)?` + `capacitor://localhost`
 
 If a new tenant gets a different apex domain, add an analogous regex branch.

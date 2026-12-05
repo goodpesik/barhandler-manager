@@ -52,6 +52,19 @@ OUR_FIREBASE_SITES = (
     "barhandler-production",
 )
 
+# Custom-domain hosts our admin apps are served from (all live in DNS and
+# serve the admin app). Every client of a product works on the same host;
+# there are no per-client subdomains, so only these exact hosts are listed.
+OUR_PRODUCT_HOSTS = (
+    "work.petshandler.com",
+    "app.petshandler.com",
+    "work.barhandler.com",
+    "work.fitshandler.com",
+    "app.fitshandler.com",
+    "work.fitstudiocrm.com",
+    "app.fitstudiocrm.com",
+)
+
 logger = logging.getLogger(__name__)
 
 API_KEY_HEADER = APIKeyHeader(name="X-Api-Key", auto_error=False)
@@ -266,21 +279,21 @@ def create_app(config: dict) -> FastAPI:
         "http://localhost:4115",      # bar-handler-app dev server
         "http://localhost:4200",      # generic Angular default
         "http://localhost:8080",
-        "https://barhandler.com",
     ]
     # Default regex covers:
     #  - the Firebase Hosting sites our admin apps are deployed to, by exact
     #    name (default `.web.app` and `.firebaseapp.com` URLs). Any other
     #    Firebase site is refused: anyone can publish one there for free, and
     #    the API key below ships in public code, so it cannot be the only gate.
-    #  - our own domains barhandler.com / petshandler.com / fitstudiocrm.com /
-    #    fitshandler.com — apex domains AND any subdomain depth
+    #  - the exact admin hosts of our products (OUR_PRODUCT_HOSTS); any other
+    #    subdomain of our domains is refused
     #  - localhost / 127.0.0.1 on any port via http or https (dev servers, the
     #    offline till, Capacitor Android wrappers on `https://localhost`)
     #  - capacitor://localhost (Capacitor 4+ native bridge)
     # Operators can still override with their own cors_origin_regex in
     # config.yaml.
     firebase_sites = "|".join(re.escape(site) for site in OUR_FIREBASE_SITES)
+    product_hosts = "|".join(re.escape(host) for host in OUR_PRODUCT_HOSTS)
     cors_origin_regex = config["server"].get("cors_origin_regex") or (
         r"^("
         r"https?://localhost(:\d+)?"
@@ -290,12 +303,7 @@ def create_app(config: dict) -> FastAPI:
         r"|https?://127\.0\.0\.1(:\d+)?"
         r"|capacitor://localhost"
         rf"|https://({firebase_sites})\.(web\.app|firebaseapp\.com)"
-        r"|https://([a-zA-Z0-9-]+\.)*barhandler\.com"
-        r"|https://([a-zA-Z0-9-]+\.)*petshandler\.com"
-        r"|https://([a-zA-Z0-9-]+\.)*fitstudiocrm\.com"
-        # FC-798 — the Fit admin app moved to fitshandler.com
-        # (app.fitshandler.com); fitstudiocrm.com stays for old links.
-        r"|https://([a-zA-Z0-9-]+\.)*fitshandler\.com"
+        rf"|https://({product_hosts})"
         r")$"
     )
     # NB: `allow_credentials=True` + `allow_headers=["*"]` is invalid
