@@ -103,6 +103,19 @@ def test_the_uplink_token_survives_a_rewrite_and_reads_back(tmp_path, monkeypatc
     assert load_config(path)["uplink"]["uplink_token"] == "tok_-1"
 
 
+def test_a_renewed_token_is_written_to_config_and_live_state(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text(_BASE_CONFIG, encoding="utf-8")
+    monkeypatch.setattr(system, "_CONFIG_PATH", path)
+
+    class State:
+        config = {"uplink": {"enabled": True, "tenant_id": "app_x", "uplink_token": "old"}}
+
+    system.renewed_token_saver(State)("v2-new")
+    assert State.config["uplink"]["uplink_token"] == "v2-new"
+    assert load_config(path)["uplink"]["uplink_token"] == "v2-new"
+
+
 @pytest.mark.parametrize("presented, tenant_id, expected", [
     ("new", "app_other", "new"),   # a token sent with the toggle wins
     ("", "app_x", ""),             # an empty one clears

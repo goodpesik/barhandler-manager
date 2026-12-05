@@ -36,6 +36,8 @@ bhm.pid
 # Per-install identifier — generated at first uplink start, NOT a secret
 # but unique per machine and shouldn't be committed.
 install_id.txt
+# PET-1731 — per-install secret the logs server binds the install to.
+install_secret.txt
 
 # Артефакти локальної збірки PyInstaller. Потрапили в коміт 709eef9 разом із
 # 28-мегабайтним бінарником — саме те, чого в репо бути не має.

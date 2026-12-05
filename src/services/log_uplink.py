@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import platform as _platform
+import re
+import secrets
 import uuid
 from collections import deque
 from datetime import datetime, timezone
@@ -24,6 +27,12 @@ from typing import Any, Awaitable, Callable, Optional, Protocol
 
 MAX_LINE_BYTES = 4096
 BUFFER_LIMIT = 2000
+
+# PET-1731 — the shape of a token the logs server may hand over on renewal:
+# the same alphabet the local API accepts (base64url and the v2 "v2-kid-exp-mac").
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# PET-1731 — the install secret: 32 random bytes as base64url (43 characters).
+_INSTALL_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 
 
 class _Emitter(Protocol):
@@ -171,7 +180,11 @@ class LogUplinkClient:
         self._log = log or logging.getLogger("uplink")
         self._diagnostics_cb: Optional[Callable[[str, str, dict], Awaitable[dict]]] = None
         self._install_id: str = ""
+        self._install_secret: str = ""
         self._version: str = ""
+        # PET-1731 — stores a token the logs server renewed; set by whoever
+        # owns config.yaml. Without it a renewal lives only until restart.
+        self._token_saver: Optional[Callable[[str], None]] = None
         self._tasks: set[asyncio.Task] = set()
         # PET-1157 — the loop the uplink was started on. A log line written
         # from a worker thread has no running loop of its own, and the scan of
@@ -187,6 +200,7 @@ class LogUplinkClient:
         self._sio.on("connect", self._on_connect, namespace="/managers")
         self._sio.on("disconnect", self._on_disconnect, namespace="/managers")
         self._sio.on("diagnostic", self._on_diagnostic, namespace="/managers")
+        self._sio.on("uplink_token", self._on_uplink_token, namespace="/managers")
 
     @property
     def connected(self) -> bool:
@@ -317,8 +331,15 @@ class LogUplinkClient:
         awaitable returning the result dict (including cmd_id)."""
         self._diagnostics_cb = cb
 
-    async def start(self, install_id: str, version: str) -> None:
+    def set_token_saver(self, saver: Callable[[str], None]) -> None:
+        """PET-1731 — how a token renewed by the logs server gets into
+        config.yaml. Raises on a failed write; the client keeps the new token
+        in memory and says so."""
+        self._token_saver = saver
+
+    async def start(self, install_id: str, version: str, install_secret: str = "") -> None:
         self._install_id = install_id
+        self._install_secret = install_secret
         self._version = version
         # PET-1157 — taken here and not in `__init__`: the client is built
         # before the loop runs, and it is THIS loop that the worker threads
@@ -497,7 +518,42 @@ class LogUplinkClient:
         token = self._cfg.get("uplink_token", "")
         if token:
             handshake["uplink_token"] = token
+        # PET-1731 — proves the connection comes from this machine: the logs
+        # server binds the install_id to it, so an account that only knows the
+        # install_id cannot take the install over. Never logged.
+        if self._install_secret:
+            handshake["install_secret"] = self._install_secret
         await self._safe_emit("handshake", handshake)
+
+    async def _on_uplink_token(self, data: Any) -> None:
+        """PET-1731 — the logs server renewed the token of this verified
+        connection (tokens now expire). Keep it in place of the old one: in
+        memory at once, in config.yaml through the saver. Anything that is not
+        a well-formed token is ignored with a warning. With `rehandshake` the
+        token replaced one that had expired: the connection is not accepted
+        until the handshake is sent again with the new token."""
+        token = data.get("uplink_token") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not _TOKEN_RE.match(token):
+            self._log.warning("uplink: ignoring a malformed renewed token from the logs server")
+            return
+        self._cfg["uplink_token"] = token
+        expires_at = data.get("expires_at")
+        until = expires_at[:40] if isinstance(expires_at, str) else "unknown"
+        self._save_renewed_token(token, until)
+        if data.get("rehandshake") is True and self.connected:
+            self._log.info("uplink: sending the handshake again with the renewed token")
+            await self._send_handshake()
+
+    def _save_renewed_token(self, token: str, until: str) -> None:
+        if self._token_saver is None:
+            self._log.warning(f"uplink: token renewed until {until}, kept in memory only (no saver)")
+            return
+        try:
+            self._token_saver(token)
+        except Exception as e:  # noqa: BLE001
+            self._log.warning(f"uplink: token renewed until {until}, but saving it failed: {e!r}")
+            return
+        self._log.info(f"uplink: token renewed by the logs server, valid until {until}")
 
     async def _on_disconnect(self) -> None:
         self._log.warning("uplink disconnected")
@@ -551,6 +607,25 @@ class LogUplinkClient:
                 f"uplink: the event {event_type!r} had no event loop to go "
                 "through and was dropped",
             )
+
+
+def get_or_create_install_secret(secret_path: Path) -> str:
+    """PET-1731 — the random secret born on this machine's first run, next to
+    install_id.txt. The logs server binds the install_id to it. Readable by
+    the owner only where the OS supports it. A malformed file is replaced
+    (the logs server then needs the binding released by an admin)."""
+    log = logging.getLogger("uplink")
+    if secret_path.exists():
+        saved = secret_path.read_text(encoding="utf-8").strip()
+        if _INSTALL_SECRET_RE.match(saved):
+            return saved
+        log.warning("uplink: the install secret file is malformed, creating a new one")
+    new_secret = secrets.token_urlsafe(32)
+    fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(new_secret)
+    log.info("uplink: install secret created")
+    return new_secret
 
 
 def get_or_create_install_id(install_id_path: Path) -> str:

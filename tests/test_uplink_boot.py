@@ -59,7 +59,10 @@ def built(monkeypatch):
         def set_diagnostics_callback(self, cb):
             pass
 
-        async def start(self, install_id, version):
+        def set_token_saver(self, saver):
+            pass
+
+        async def start(self, install_id, version, install_secret=""):
             pass
 
         async def stop(self):
