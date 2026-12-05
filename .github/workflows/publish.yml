@@ -1,14 +1,23 @@
 # Release pipeline.
 #
-# `production` is release-only; every push to it (typically a merge
-# from `main` via PR) cuts a new GitHub Release with the source
-# tarball, source zip, and the three installers as downloadable
-# assets — that's what install.sh / install.ps1 fetch from the
-# /releases/latest/download/ path.
+# `production` is release-only; every push to it (the merge of the
+# main -> production PR, reviewed by a code owner) publishes the version in
+# VERSION. CI never pushes to `production`: VERSION is bumped in that PR, and
+# test.yml (`version-bump`) refuses a PR whose VERSION is not above the latest
+# v* tag.
 #
-# Version comes from VERSION at the repo root. Bump it in the PR
-# that lands the release; CI tags the commit with v<X.Y.Z> after
-# publishing.
+# Builds go to our storage: prefix device-handler/ of the Spaces bucket
+# SPACES_BUCKET, served at DOWNLOADS_BASE. Clients follow only the signed
+# manifest (scripts/release_manifest.py, key DH_SIGNING_KEY) and read builds
+# from the immutable releases/<version>/ path it names.
+#
+# Every job that touches a secret runs in the Environment `release`
+# (owner approval, deployments only from `production`): the three build jobs
+# wait for one approval together, publish-storage for a second one.
+#
+# GITHUB_RELEASE: "bridge" also publishes a GitHub Release with the legacy
+# asset names, so 2.x installs (which read GitHub) find the bridge release;
+# "off" = tag only. Set to "off" for 3.x.
 
 name: publish
 
@@ -16,120 +25,91 @@ on:
   push:
     branches: [production]
 
-permissions:
-  contents: write  # create releases + push tags
+permissions: {}
+
+concurrency:
+  group: device-handler-release
+  cancel-in-progress: false
+
+env:
+  GITHUB_RELEASE: "bridge"
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      github_release: ${{ steps.version.outputs.github_release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          fetch-depth: 0  # full history so we can read prior tags + commit messages
+          fetch-depth: 0  # prior tags + commit messages for the notes
+          persist-credentials: false
 
-      - name: Resolve version
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Check the version
         id: version
         run: |
-          FILE_VERSION=$(tr -d '[:space:]' < VERSION 2>/dev/null || echo "")
-          LATEST_TAG=$(git tag --sort=-v:refname | head -n1 | sed 's/^v//')
-
-          # Auto-bump patch from latest tag
-          if [ -n "$LATEST_TAG" ]; then
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$LATEST_TAG"
-            AUTO_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
-          else
-            AUTO_VERSION="0.1.0"
-          fi
-
-          # Use VERSION file if it's higher (manual minor/major bump),
-          # otherwise use auto-bumped patch.
-          if [ -n "$FILE_VERSION" ] && [ "$(printf '%s\n' "$FILE_VERSION" "$AUTO_VERSION" | sort -V | tail -n1)" = "$FILE_VERSION" ] \
-             && [ "$FILE_VERSION" != "$AUTO_VERSION" ]; then
-            VERSION="$FILE_VERSION"
-          else
-            VERSION="$AUTO_VERSION"
-          fi
-
-          # Fail if tag already exists (shouldn't happen with auto-bump)
-          if git rev-parse "v${VERSION}" >/dev/null 2>&1; then
-            echo "::error::tag v${VERSION} already exists"
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::VERSION must be X.Y.Z, got '$VERSION'"
             exit 1
           fi
-
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION"    >> "$GITHUB_OUTPUT"
-          echo "Releasing v$VERSION (file=$FILE_VERSION, auto=$AUTO_VERSION, latest_tag=$LATEST_TAG)"
-
-      - name: Sync VERSION file and version strings
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          echo "$VERSION" > VERSION
-          sed -i "s/version=\"[0-9]*\.[0-9]*\.[0-9]*\"/version=\"$VERSION\"/g" src/server.py || true
-          sed -i "s/\"version\": \"[0-9]*\.[0-9]*\.[0-9]*\"/\"version\": \"$VERSION\"/g" src/routes/health.py || true
-          if git diff --quiet; then
-            echo "No version files to update"
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add VERSION src/server.py src/routes/health.py
-            git commit -m "chore: bump version to $VERSION [skip ci]"
-            git push origin HEAD:production
+          LATEST_TAG=$(git tag --list 'v*' --sort=-v:refname | head -n1 | sed 's/^v//')
+          if [ -n "$LATEST_TAG" ]; then
+            HIGHEST=$(printf '%s\n%s\n' "$LATEST_TAG" "$VERSION" | sort -V | tail -n1)
+            if [ "$LATEST_TAG" = "$VERSION" ] || [ "$HIGHEST" != "$VERSION" ]; then
+              echo "::error::VERSION $VERSION is not above the latest tag v$LATEST_TAG; bump it in the main -> production PR"
+              exit 1
+            fi
           fi
+          case "$GITHUB_RELEASE" in
+            bridge) GH_RELEASE=true ;;
+            off) GH_RELEASE=false ;;
+            *) echo "::error::GITHUB_RELEASE must be bridge or off"; exit 1 ;;
+          esac
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "github_release=$GH_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$VERSION (latest tag: ${LATEST_TAG:-none}, GitHub Release: $GH_RELEASE)"
 
       - name: Build source archives
         run: |
-          mkdir -p dist
-          VERSION="${{ steps.version.outputs.version }}"
-          tar --exclude='./dist' \
-              --exclude='./.git' \
+          mkdir -p "$RUNNER_TEMP/dist"
+          tar --exclude='./.git' \
               --exclude='./.venv' \
               --exclude='./__pycache__' \
               --exclude='*.pyc' \
               --exclude='./printers.json' \
               --exclude='./terminals.json' \
-              -czf "dist/barhandler-manager-${VERSION}.tar.gz" .
-          zip -rq "dist/barhandler-manager-${VERSION}.zip" . \
-              -x 'dist/*' '.git/*' '.venv/*' '*.pyc' '__pycache__/*' \
+              -czf "$RUNNER_TEMP/dist/barhandler-manager.tar.gz" .
+          zip -rq "$RUNNER_TEMP/dist/barhandler-manager.zip" . \
+              -x '.git/*' '.venv/*' '*.pyc' '__pycache__/*' \
               'printers.json' 'terminals.json'
-          # Unversioned copies: the install scripts download these from
-          # /releases/latest/download/.
-          cp "dist/barhandler-manager-${VERSION}.tar.gz" dist/barhandler-manager.tar.gz
-          cp "dist/barhandler-manager-${VERSION}.zip" dist/barhandler-manager.zip
 
-      - name: Stage installers as named assets
-        run: |
-          cp installers/install.sh         dist/install.sh
-          cp installers/install-android.sh dist/install-android.sh
-          # strip any leading UTF-8 BOM so `irm ... | iex` parses on Windows PowerShell 5.1
-          python3 -c "import sys; d=open('installers/install.ps1','rb').read(); open('dist/install.ps1','wb').write(d[3:] if d[:3]==b'\xef\xbb\xbf' else d)"
-          chmod +x dist/install.sh dist/install-android.sh
+      # Verifier, key table and download address go into the installers here.
+      - name: Stage installers
+        run: python scripts/stage_installers.py --out "$RUNNER_TEMP/dist"
 
-      - name: Generate release notes
+      - name: Release notes
         env:
-          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # From the last PUBLISHED release, not the newest tag: a release whose
-          # build failed stays a draft with its tag pushed, and counting from
-          # that tag would leave its commits out of every public note.
-          PREV_TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
-          if [ -z "$PREV_TAG" ]; then
-            echo "::warning::no published release found through gh — the notes start from the newest tag"
-            PREV_TAG=$(git tag --sort=-creatordate | head -n1)
-          fi
-          if [ -z "$PREV_TAG" ]; then
-            RANGE=HEAD
-          else
-            RANGE="${PREV_TAG}..HEAD"
-          fi
+          mkdir -p "$RUNNER_TEMP/notes"
+          # Only published releases are tagged, so the newest v* tag is the
+          # previous release.
+          PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | head -n1)
+          if [ -z "$PREV_TAG" ]; then RANGE=HEAD; else RANGE="${PREV_TAG}..HEAD"; fi
+          BASE="$(python -c 'from src.release_verify import DOWNLOADS_BASE; print(DOWNLOADS_BASE)')/stable"
           {
-            # The human-curated story of the release comes first: the
-            # CHANGELOG.md [Unreleased] block and the block of this version
-            # (the PR that bumps VERSION moves the entries there).
             if [ -f CHANGELOG.md ]; then
-              awk -v ver="${{ steps.version.outputs.version }}" '
+              awk -v ver="$VERSION" '
                 /^## \[/ { flag = (index($0, "## [Unreleased]") == 1 || index($0, "## [" ver "]") == 1); next }
                 flag' CHANGELOG.md
               echo
@@ -140,87 +120,91 @@ jobs:
             echo
             echo "## Install"
             echo
-            echo "**macOS — .pkg installer (signed + notarized, double-click and follow the wizard)**"
+            echo "**macOS - .pkg installer (signed + notarized)**"
             echo
-            echo "- Apple Silicon: device-handler-silicon.pkg"
-            echo "- Intel: device-handler-intel.pkg"
+            echo "- Apple Silicon: $BASE/device-handler-silicon.pkg"
+            echo "- Intel: $BASE/device-handler-intel.pkg"
             echo
-            echo "**macOS / Linux / Raspberry Pi — script**"
+            echo "**Windows installer:** $BASE/device-handler-setup.exe"
+            echo
+            echo "**macOS / Linux / Raspberry Pi - script**"
             echo '```bash'
-            echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh | bash"
+            echo "curl -fsSL $BASE/install.sh | bash"
             echo '```'
             echo
-            echo "**Windows**"
+            echo "**Windows - script**"
             echo '```powershell'
-            echo "irm https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.ps1 | iex"
+            echo "irm $BASE/install.ps1 | iex"
             echo '```'
             echo
             echo "**Android (Termux)**"
             echo '```bash'
-            echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install-android.sh | bash"
+            echo "curl -fsSL $BASE/install-android.sh | bash"
             echo '```'
-          } > dist/notes.md
+          } > "$RUNNER_TEMP/notes/notes.md"
+          python3 - "$RUNNER_TEMP/notes/notes.md" "$RUNNER_TEMP/notes/notes.html" "$VERSION" <<'PY'
+          import html, sys
+          src, out, version = sys.argv[1:]
+          body = html.escape(open(src, encoding="utf-8").read())
+          page = (
+              '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+              '<meta name="viewport" content="width=device-width, initial-scale=1">'
+              f"<title>Device Handler {version}</title></head>\n"
+              f'<body><h1>Device Handler {version}</h1>\n<pre style="white-space: pre-wrap">{body}</pre></body></html>\n'
+          )
+          open(out, "w", encoding="utf-8").write(page)
+          PY
 
-      - name: Tag the commit
-        run: |
-          git tag "${{ steps.version.outputs.tag }}"
-          git push origin "${{ steps.version.outputs.tag }}"
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: ${{ steps.version.outputs.tag }}
-          body_path: dist/notes.md
-          # A DRAFT until every installer is attached (`publish-release`
-          # below). Installed managers ask /releases/latest for an update and
-          # the install scripts download from it; a published release whose
-          # Windows or macOS build was still running (or had failed) offered
-          # them a version with no installer behind it.
-          draft: true
-          prerelease: false
-          files: |
-            dist/barhandler-manager-${{ steps.version.outputs.version }}.tar.gz
-            dist/barhandler-manager-${{ steps.version.outputs.version }}.zip
-            dist/barhandler-manager.tar.gz
-            dist/barhandler-manager.zip
-            dist/install.sh
-            dist/install-android.sh
-            dist/install.ps1
+          name: release-files-source
+          path: ${{ runner.temp }}/dist/
+          retention-days: 1
+          if-no-files-found: error
 
-  # Gate the Windows exe on a green test run. The source release above is
-  # unaffected (ships as before); this only ADDS bhm.exe to it.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes/
+          retention-days: 1
+          if-no-files-found: error
+
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: pytest tests/ -q
 
-  # Build the Windows exe on a Windows runner and attach it to the release
-  # created above (same vX.Y.Z tag → stable /releases/latest/download/bhm.exe).
   build-windows-exe:
-    needs: [release, test]
+    needs: [prepare, test]
     runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
     env:
-      # PET-971 — read access to the offline service and app repos; unset =
+      # PET-971 - read access to the offline service and app repos; unset =
       # no offline runtime in this build.
       OFFLINE_REPO_TOKEN: ${{ secrets.OFFLINE_REPO_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.release.outputs.tag }}   # the freshly-cut release tag
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - name: Install deps + PyInstaller + libusb
         run: pip install -r requirements.txt -r requirements-build.txt
       - name: Build exe
         run: pyinstaller --noconfirm bhm.spec
-      # PET-971 — the Petshandler offline runtime, only when its secrets are set.
+      # PET-971 - the Petshandler offline runtime, only when its secrets are set.
       - name: Offline runtime
         if: ${{ env.OFFLINE_REPO_TOKEN != '' }}
         uses: ./.github/actions/offline-runtime
@@ -229,8 +213,8 @@ jobs:
           out: offline-runtime/petshandler
           token: ${{ env.OFFLINE_REPO_TOKEN }}
           app-env: ${{ secrets.PETSHANDLER_APP_ENV }}
-      # FC-798 — the FitStudioCRM offline runtime beside it, once its repos
-      # exist and the repository variable FIT_OFFLINE_ENABLED is 'true'.
+      # FC-798 - the FitStudioCRM offline runtime beside it, while the
+      # repository variable FIT_OFFLINE_ENABLED is 'true'.
       - name: FitStudioCRM offline runtime
         if: ${{ env.OFFLINE_REPO_TOKEN != '' && vars.FIT_OFFLINE_ENABLED == 'true' }}
         uses: ./.github/actions/offline-runtime
@@ -244,85 +228,65 @@ jobs:
           app-repo: goodpesik/fitstudiocrm-app
       - name: Build installer (Inno Setup)
         shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           choco install innosetup -y --no-progress
           $exe = (Resolve-Path dist\bhm.exe).Path
           $out = (Resolve-Path dist).Path
           $offline = @()
           if (Test-Path offline-runtime) { $offline = @("/DOfflineDir=$((Resolve-Path offline-runtime).Path)") }
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=${{ needs.release.outputs.version }} "/DExePath=$exe" "/O$out" @offline installers\barhandler-setup.iss
-      # Нові імена активів — device-handler-*, бо продукт називається Handler
-      # Device Manager. Старі (bhm.exe, barhandler-setup.exe) лишаються КОПІЯМИ
-      # того самого файлу: кнопка «Оновити» у копіях, уже встановлених у полі,
-      # тягне /releases/latest/download/barhandler-setup.exe своїм власним
-      # кодом (src/routes/system.py у ТІЙ версії). Прибрати старі імена можна
-      # буде тоді, коли в полі не лишиться інсталяцій, старших за цей реліз.
-      - name: Stage renamed copies (new names + legacy aliases)
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$env:VERSION" "/DExePath=$exe" "/O$out" @offline installers\barhandler-setup.iss
+      # Release names; the legacy names (bhm.exe, barhandler-setup.exe) are
+      # made only for the bridge GitHub Release, from these files.
+      - name: Stage release names
         shell: pwsh
         run: |
-          Copy-Item dist\bhm.exe dist\device-handler.exe
-          Copy-Item dist\barhandler-setup.exe dist\device-handler-setup.exe
+          New-Item -ItemType Directory -Force release-out | Out-Null
+          Copy-Item dist\bhm.exe release-out\device-handler.exe
+          Copy-Item dist\barhandler-setup.exe release-out\device-handler-setup.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files-windows
+          path: release-out/
+          retention-days: 1
+          if-no-files-found: error
 
-      # `gh release upload`, like the macOS jobs: the release is still a draft
-      # here, and it is found by its tag only through the API that sees drafts.
-      - name: Attach exe + installer to the release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "${{ needs.release.outputs.tag }}" \
-            dist/device-handler.exe \
-            dist/device-handler-setup.exe \
-            dist/bhm.exe \
-            dist/barhandler-setup.exe --clobber --repo "${{ github.repository }}"
-
-  # Build the macOS .app on mac runners, wrap it in a .pkg installer and attach
-  # it to the same release. TWO artifacts, not one: PyInstaller freezes for the
-  # architecture it runs on, so Apple Silicon and Intel each need their own
-  # build. universal2 is not an option here — it needs a universal Python and
-  # universal wheels for every dependency, and libusb does not play along.
-  #
-  # Signing + notarization happen inside scripts/mac_sign_and_package.sh when
-  # the MAC_* secrets are present; see docs/macos-signing.md.
+  # Two builds, not one: PyInstaller freezes for the architecture it runs on,
+  # and universal2 needs universal wheels for every dependency (libusb does not
+  # have them). Signing + notarization: scripts/mac_sign_and_package.sh, see
+  # docs/macos-signing.md.
   build-macos-app:
-    needs: [release, test]
+    needs: [prepare, test]
+    environment: release
+    permissions:
+      contents: read
     strategy:
       fail-fast: false   # an Intel hiccup must not withhold the Silicon build
       matrix:
         include:
           - runner: macos-15
             arch: silicon
-          # macos-13 знято з Actions у грудні 2025 — офіційна заміна для
-          # x86_64 це macos-15-intel (знайдено ревʼю: на macos-13 джоба просто
-          # не знайшла б раннера, і Intel-збірки не було б ніколи).
+          # macos-13 was retired in December 2025; macos-15-intel is the
+          # official x86_64 replacement.
           - runner: macos-15-intel
             arch: intel
     runs-on: ${{ matrix.runner }}
     env:
-      # PET-971 — read access to the offline service and app repos; unset =
-      # no offline runtime in this build.
       OFFLINE_REPO_TOKEN: ${{ secrets.OFFLINE_REPO_TOKEN }}
-    # Тверда межа: підпис, який чекає на вікно авторизації, або нотаризація,
-    # що зависла в черзі Apple, не мають тримати CI годинами. Реліз v0.5.0
-    # простояв 2+ години саме так.
+    # A signing prompt or a notarization stuck in Apple's queue must not hold
+    # CI for hours (v0.5.0 waited 2+ hours).
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.release.outputs.tag }}   # the freshly-cut release tag
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      # README обіцяє підписану й пронотаризовану збірку БЕЗ застережень, а сам
-      # скрипт свідомо вміє ad-hoc, щоб не валити форки. На РЕЛІЗНОМУ каналі
-      # така поблажливість означала б тихо випущений пакет із «unidentified
-      # developer» при README, який каже протилежне. Тому тут секрети
-      # обовʼязкові (знайдено ревʼю).
-      # Перевіряємо ВСІ ПʼЯТЬ, а не два: підпис включає пара
-      # MAC_CERT_P12_BASE64 + MAC_CERT_PASSWORD, а нотаризацію — всі три
-      # MAC_NOTARY_*. Знайдено ревʼю: із перевіркою двох забутий
-      # MAC_CERT_PASSWORD пропускав джобу далі, скрипт тихо падав в ad-hoc, і
-      # реліз виходив із «unidentified developer» при README, що обіцяє інше.
+      # The release channel never ships an ad-hoc signed package: all five
+      # secrets are required (the pair enables signing, the three MAC_NOTARY_*
+      # enable notarization).
       - name: Require signing secrets on the release channel
         env:
           MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
@@ -338,14 +302,13 @@ jobs:
           [ -n "$MAC_NOTARY_PASSWORD" ] || missing="$missing MAC_NOTARY_PASSWORD"
           [ -n "$MAC_NOTARY_TEAM_ID" ] || missing="$missing MAC_NOTARY_TEAM_ID"
           if [ -n "$missing" ]; then
-            echo "::error::релізна мак-збірка без підпису не виходить; немає секретів:$missing (див. docs/macos-signing.md)"
+            echo "::error::the release macOS build is never unsigned; missing secrets:$missing (see docs/macos-signing.md)"
             exit 1
           fi
       - name: Install deps + PyInstaller + libusb
         run: pip install -r requirements.txt -r requirements-build.txt
       - name: Build .app
         run: pyinstaller --noconfirm bhm.spec
-      # PET-971 — the Petshandler offline runtime inside the .app, signed with it.
       - name: Offline runtime
         if: ${{ env.OFFLINE_REPO_TOKEN != '' }}
         uses: ./.github/actions/offline-runtime
@@ -354,7 +317,6 @@ jobs:
           out: "dist/Device Handler.app/Contents/Resources/offline-runtime/petshandler"
           token: ${{ env.OFFLINE_REPO_TOKEN }}
           app-env: ${{ secrets.PETSHANDLER_APP_ENV }}
-      # FC-798 — the FitStudioCRM offline runtime beside it, signed with the app.
       - name: FitStudioCRM offline runtime
         if: ${{ env.OFFLINE_REPO_TOKEN != '' && vars.FIT_OFFLINE_ENABLED == 'true' }}
         uses: ./.github/actions/offline-runtime
@@ -366,10 +328,9 @@ jobs:
           app-env-required: "true"
           service-repo: goodpesik/fitstudiocrm-offline
           app-repo: goodpesik/fitstudiocrm-app
-      # `xcrun stapler` fetches the ticket over HTTP/3 (UDP 443), and on
-      # GitHub-hosted runners that connection drops since 2026-10-12 (Error 68,
-      # actions/runner-images#14924). Blocking outgoing UDP 443 for this job
-      # makes it fall back to plain HTTPS over TCP, which works.
+      # `xcrun stapler` fetches the ticket over HTTP/3 (UDP 443), which drops
+      # on GitHub-hosted runners since 2026-10-12 (actions/runner-images#14924);
+      # blocking outgoing UDP 443 makes it fall back to HTTPS over TCP.
       - name: Force TCP for Apple's ticket service
         run: |
           echo "block return out quick proto udp from any to any port 443" | sudo pfctl -f -
@@ -382,31 +343,111 @@ jobs:
           MAC_NOTARY_PASSWORD: ${{ secrets.MAC_NOTARY_PASSWORD }}
           MAC_NOTARY_TEAM_ID: ${{ secrets.MAC_NOTARY_TEAM_ID }}
         run: |
+          mkdir -p release-out
           bash scripts/mac_sign_and_package.sh \
             "dist/Device Handler.app" \
-            "dist/device-handler-${{ matrix.arch }}.pkg"
-      # Не action-gh-release: дві джоби матриці пишуть в ОДИН реліз паралельно,
-      # а той екшн оновлює реліз цілком (в історії є гонка «Existing releases
-      # are no longer updated»). `gh release upload` додає конкретний файл —
-      # незалежні виклики не заважають одне одному. Знайдено ревʼю.
-      - name: Attach .pkg to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "${{ needs.release.outputs.tag }}" \
-            "dist/device-handler-${{ matrix.arch }}.pkg" --clobber
+            "release-out/device-handler-${{ matrix.arch }}.pkg"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files-macos-${{ matrix.arch }}
+          path: release-out/
+          retention-days: 1
+          if-no-files-found: error
 
-  # The release goes public only now, with every installer on it. Until then it
-  # is a draft: /releases/latest (the in-app update check, the install
-  # scripts) keeps pointing at the previous version. A failed build leaves the
-  # draft as it is — nothing half-built is ever offered.
-  publish-release:
-    needs: [release, build-windows-exe, build-macos-app]
+  # Signs the release and puts it in our storage. Order and checks: see
+  # scripts/release_storage.py (versioned files first, public re-download
+  # verified, channel manifest last). Writes only under device-handler/.
+  publish-storage:
+    needs: [prepare, build-windows-exe, build-macos-app]
     runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SPACES_BUCKET: ${{ vars.SPACES_BUCKET }}
+      SPACES_REGION: ${{ vars.SPACES_REGION }}
+      DOWNLOADS_BASE: ${{ vars.DOWNLOADS_BASE }}
+      # DO Spaces does not take the default CRC checksums of AWS CLI >= 2.23.
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
     steps:
-      - name: Publish the release
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install the signer's only dependency
+        run: pip install cryptography
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-files-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+      - name: Build and sign the manifest
         env:
-          GH_TOKEN: ${{ github.token }}
+          DH_SIGNING_KEY: ${{ secrets.DH_SIGNING_KEY }}
         run: |
-          gh release edit "${{ needs.release.outputs.tag }}" \
-            --repo "${{ github.repository }}" --draft=false --latest
+          python scripts/release_manifest.py --dist "$RUNNER_TEMP/dist" \
+            --out "$RUNNER_TEMP/signed" --version "$VERSION"
+      - name: Upload to storage
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SPACES_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET }}
+        run: |
+          python scripts/release_storage.py publish --version "$VERSION" \
+            --dist "$RUNNER_TEMP/dist" --signed "$RUNNER_TEMP/signed" \
+            --notes "$RUNNER_TEMP/notes/notes.html"
+      - name: Keep the last 10 versions
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SPACES_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET }}
+        run: python scripts/release_storage.py prune --keep 10 --protect "$VERSION"
+
+  # Tags the published commit; in bridge mode also the GitHub Release that
+  # 2.x installs read (legacy names, unversioned + versioned archives, the
+  # staged installers that already point to our storage). No secrets.
+  finalize:
+    needs: [prepare, publish-storage]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Tag only
+        if: ${{ needs.prepare.outputs.github_release != 'true' }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: ${{ needs.prepare.outputs.github_release == 'true' }}
+        with:
+          pattern: release-files-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: ${{ needs.prepare.outputs.github_release == 'true' }}
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+      - name: GitHub Release (bridge)
+        if: ${{ needs.prepare.outputs.github_release == 'true' }}
+        working-directory: ${{ runner.temp }}/dist
+        run: |
+          # Legacy names: the update button of installed 2.x copies downloads
+          # these from /releases/latest/download/ with its own code.
+          cp device-handler.exe bhm.exe
+          cp device-handler-setup.exe barhandler-setup.exe
+          cp barhandler-manager.tar.gz "barhandler-manager-$VERSION.tar.gz"
+          cp barhandler-manager.zip "barhandler-manager-$VERSION.zip"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file "$RUNNER_TEMP/notes/notes.md" --latest \
+            ./*
