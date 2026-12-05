@@ -142,7 +142,13 @@ round-trip — just read the same fields off the same response.
    installed one (except a signed rollback above `BHM_MIN_SEQUENCE`), and
    when the manager starts them it passes its last accepted sequence
    (`BHM_MIN_SEQUENCE`), which they also enforce. Run by hand without
-   `BHM_MIN_SEQUENCE`, they never take a rollback. Limit:
+   `BHM_MIN_SEQUENCE`, they never take a rollback. The manager also passes
+   the SHA-256 of the exact manifest it verified for this update
+   (`BHM_EXPECT_MANIFEST_SHA256`, also when only `update.sh` /
+   `update.ps1` runs); they refuse any other manifest before a release file
+   is downloaded, so a stale or replayed manifest served during the update
+   is not installed. Run by hand, without the variable, nothing is pinned.
+   Limit:
    a fresh install has no stored version or sequence, so it accepts any
    validly signed manifest of the channel, including an older one replayed
    by someone who can intercept its TLS connection; manifests carry no

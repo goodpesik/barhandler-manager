@@ -304,23 +304,34 @@ def _not_verified(name: str, e: ReleaseRejected) -> HTTPException:
     )
 
 
-async def _verified_release_file(request: Any, name: str) -> tuple[Path, str, dict]:
-    """Download (or reuse) release file `name` and return it with the release
-    version and its manifest entry, only after a manifest fetched now passed
+async def _decided_manifest(request: Any, name: str) -> dict:
+    """The manifest fetched now that passed every acceptance rule for this
+    installation: the release the update will install. Otherwise 502 (see
+    _not_verified, `name` is what the refusal names)."""
+    try:
+        return await release_download.verified_manifest(
+            installed_version(), min_sequence=_accepted_sequence(request),
+        )
+    except ReleaseRejected as e:
+        raise _not_verified(name, e) from None
+
+
+async def _verified_release_file(request: Any, name: str) -> tuple[Path, dict, dict]:
+    """Download (or reuse) release file `name` and return it with the verified
+    manifest and the file's entry, only after a manifest fetched now passed
     every acceptance rule and the file matched it. Otherwise 502: nothing is
     run or offered, and the reason goes to the manager log and update.log.
     The caller checks the file against the entry again right before use."""
-    current = installed_version()
+    manifest = await _decided_manifest(request, name)
     try:
-        manifest = await release_download.verified_manifest(
-            current, min_sequence=_accepted_sequence(request),
-        )
         path = await release_download.verified_file(manifest, name, _UPDATE_CACHE)
     except ReleaseRejected as e:
         raise _not_verified(name, e) from None
-    logger.info("update file verified: %s of version %s (installed %s)", name, manifest["version"], current)
+    logger.info(
+        "update file verified: %s of version %s (installed %s)", name, manifest["version"], installed_version(),
+    )
     _note_install_started(request, manifest)
-    return path, manifest["version"], manifest["files"][name]
+    return path, manifest, manifest["files"][name]
 
 
 def _update_is_interactive() -> bool:
@@ -411,11 +422,10 @@ async def _start_update(request: Request) -> dict:
     # Guard: whatever will be run is downloaded and verified against the
     # signed manifest BEFORE any process starts; a failure answers 502.
     verified: Optional[Path] = None
-    target_version: Optional[str] = None
     expected_sha256: Optional[str] = None
     payload = _update_payload_name()
     if payload is not None:
-        verified, target_version, entry = await _verified_release_file(request, payload)
+        verified, manifest, entry = await _verified_release_file(request, payload)
         # The download can take minutes: ask again right before the restart.
         busy = busy_refusal(request)
         if busy is not None:
@@ -426,6 +436,12 @@ async def _start_update(request: Request) -> dict:
         except ReleaseRejected as e:
             raise _not_verified(payload, e) from None
         expected_sha256 = entry["sha256"]
+    else:
+        # The installed helper fetches the release itself; it is pinned below
+        # to the manifest decided here.
+        manifest = await _decided_manifest(request, "release manifest")
+        _note_install_started(request, manifest)
+    target_version = manifest["version"]
 
     argv, desc = _build_update_argv(verified, expected_sha256=expected_sha256)
 
@@ -484,6 +500,9 @@ async def _start_update(request: Request) -> dict:
         popen_kwargs["env"] = {
             **popen_kwargs.get("env", os.environ),
             "BHM_MIN_SEQUENCE": str(_accepted_sequence(request)),
+            # Pin: the installer and helpers take only these manifest bytes,
+            # so a stale or replayed manifest served meanwhile is refused.
+            "BHM_EXPECT_MANIFEST_SHA256": manifest[release_download.MANIFEST_SHA256],
         }
 
         # BH-174 — на вінді дескриптор лога дитині НЕ віддаємо (вище стоїть
@@ -589,7 +608,8 @@ async def download_installer(request: Request) -> StreamingResponse:
     # refused at once instead of a request that hangs until the lock frees.
     _refuse_while_updating("installer download")
     async with _update_lock:
-        path, version, entry = await _verified_release_file(request, WIN_INSTALLER_NAME)
+        path, manifest, entry = await _verified_release_file(request, WIN_INSTALLER_NAME)
+        version = manifest["version"]
         # Served from the very handle that was hashed: a file swapped under
         # the name afterwards does not change what the person gets.
         try:

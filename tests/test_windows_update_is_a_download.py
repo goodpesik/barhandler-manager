@@ -322,5 +322,11 @@ def test_a_verified_release_is_recorded_as_the_pending_install(monkeypatch, tmp_
     assert not (tmp_path / "update_pending.json").exists()
 
     serve_release(monkeypatch, {system_routes.WIN_INSTALLER_NAME: _INSTALLER})
-    asyncio.run(system_routes._verified_release_file(request, system_routes.WIN_INSTALLER_NAME))
+    _, manifest, _ = asyncio.run(system_routes._verified_release_file(request, system_routes.WIN_INSTALLER_NAME))
     assert UpdateChecker(current_version="3.0.0", state_path=state).last_sequence == 100
+
+    # The pin handed to the installer is the hash of the manifest bytes served.
+    import hashlib
+    from src.services import release_download, update_check
+    served, _sig = asyncio.run(update_check.fetch_signed_manifest("", ""))
+    assert manifest[release_download.MANIFEST_SHA256] == hashlib.sha256(served).hexdigest()

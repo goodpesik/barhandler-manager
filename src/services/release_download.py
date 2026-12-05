@@ -40,6 +40,9 @@ from src.services import update_check
 
 logger = logging.getLogger("release_download")
 
+# Key of verified_manifest's result holding the SHA-256 of the manifest bytes.
+MANIFEST_SHA256 = "manifest_sha256"
+
 _DOWNLOAD_TIMEOUT_SECONDS = 30 * 60
 _CHUNK_BYTES = 1024 * 1024
 # Do not follow a symbolic link when opening (absent on Windows, where
@@ -60,7 +63,8 @@ async def verified_manifest(
     channel: str = release_verify.CHANNEL,
 ) -> dict:
     """A freshly downloaded manifest that passed every acceptance rule for
-    installing over `installed_version`."""
+    installing over `installed_version`, with the SHA-256 of its exact bytes
+    under MANIFEST_SHA256."""
     if keys is None:
         from src.release_keys import TRUSTED_KEYS as keys
     fetched = await update_check.fetch_signed_manifest(downloads_base, channel)
@@ -72,7 +76,10 @@ async def verified_manifest(
         release_verify.verify_manifest, *fetched, keys,
         channel=channel, installed_version=installed_version, min_sequence=min_sequence,
     )
-    return await asyncio.get_running_loop().run_in_executor(None, check)
+    manifest = await asyncio.get_running_loop().run_in_executor(None, check)
+    # Not a signed field: the digest of the bytes just verified, which the
+    # update route pins for the installer (BHM_EXPECT_MANIFEST_SHA256).
+    return {**manifest, MANIFEST_SHA256: release_verify.manifest_digest(fetched[0])}
 
 
 def _refuse_symlink(path: Path) -> None:

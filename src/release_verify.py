@@ -300,6 +300,12 @@ def version_rejection(
     return None
 
 
+def manifest_digest(manifest_bytes: bytes) -> str:
+    """SHA-256 (lowercase hex) of the exact manifest bytes: what a caller
+    pins with `expected_sha256` / `--expect-sha256`."""
+    return hashlib.sha256(manifest_bytes).hexdigest()
+
+
 def verify_manifest(
     manifest_bytes: bytes,
     sig_bytes: bytes,
@@ -310,10 +316,16 @@ def verify_manifest(
     installed_version: Optional[str] = None,
     not_older_than: Optional[str] = None,
     min_sequence: int = 0,
+    expected_sha256: Optional[str] = None,
 ) -> dict:
     """Apply every acceptance rule; return the parsed manifest. Raises
-    ReleaseRejected (already logged at warning) on the first failure."""
+    ReleaseRejected (already logged at warning) on the first failure.
+    With `expected_sha256` (the manager pins the manifest it decided to
+    install) any other manifest bytes are refused before anything else."""
     try:
+        if expected_sha256 is not None \
+                and manifest_digest(manifest_bytes) != expected_sha256.strip().lower():
+            raise ReleaseRejected("manifest is not the one the manager verified (sha256 differs)")
         key_id = verify_signature(keys, manifest_bytes, sig_bytes)
         doc = parse_manifest(manifest_bytes)
         if doc.get("product") != product or doc.get("channel") != channel:
@@ -415,6 +427,7 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--installed", default=None, help="accept only a version newer than this")
     parser.add_argument("--not-older-than", default=None, help="accept this version or a newer one (reinstall)")
     parser.add_argument("--min-sequence", type=int, default=0)
+    parser.add_argument("--expect-sha256", default=None, help="accept only manifest bytes with this SHA-256")
     parser.add_argument("--file", type=Path, default=None)
     parser.add_argument("--name", default=None, help="file name in the manifest (default: basename of --file)")
     args = parser.parse_args(argv)
@@ -424,7 +437,7 @@ def main(argv: Optional[list] = None) -> int:
             args.manifest.read_bytes(), args.sig.read_bytes(), load_keys_file(args.keys),
             channel=args.channel, installed_version=args.installed,
             not_older_than=args.not_older_than,
-            min_sequence=args.min_sequence,
+            min_sequence=args.min_sequence, expected_sha256=args.expect_sha256,
         )
         if args.file is not None:
             name = args.name or args.file.name

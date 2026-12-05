@@ -31,9 +31,13 @@ def _win_argv() -> tuple[list, str]:
 
 
 def _helper_installed(monkeypatch, tmp_path) -> None:
-    """The installer-written update.ps1 is present, so nothing is downloaded."""
+    """The installer-written update.ps1 is present, so only the manifest is
+    decided here and the helper downloads the release."""
+    from tests._release_signing import decided_manifest_stub
+
     (tmp_path / "update.ps1").write_text("# helper", encoding="utf-8")
     monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
+    decided_manifest_stub(monkeypatch)
 
 
 def test_non_windows_is_untouched():
@@ -118,7 +122,7 @@ def test_the_manifest_hash_reaches_the_update_command(monkeypatch):
         pass
 
     async def _verified(_request, _name):
-        return _VERIFIED_PS1, "3.0.0", {"sha256": _MANIFEST_SHA256, "size": 1}
+        return _VERIFIED_PS1, {"version": "3.0.0"}, {"sha256": _MANIFEST_SHA256, "size": 1}
 
     async def _recheck(*_a):
         return None
@@ -149,8 +153,16 @@ def test_every_powershell_single_quote_in_a_path_is_doubled(quote):
 
 def test_the_update_process_gets_the_last_accepted_sequence(monkeypatch, tmp_path):
     """The installer and update helpers refuse a manifest older than the one
-    the manager accepted last; they learn it from BHM_MIN_SEQUENCE."""
+    the manager accepted last; they learn it from BHM_MIN_SEQUENCE. They are
+    pinned to the exact manifest the manager verified for this update
+    through BHM_EXPECT_MANIFEST_SHA256."""
     from types import SimpleNamespace
+
+    asked: list = []
+
+    async def _decided(installed, *, min_sequence):
+        asked.append(min_sequence)
+        return {"version": "3.0.0", "sequence": 100, "manifest_sha256": "cd" * 32}
 
     spawned: list = []
 
@@ -167,10 +179,13 @@ def test_the_update_process_gets_the_last_accepted_sequence(monkeypatch, tmp_pat
     monkeypatch.setattr(system_routes, "FROZEN", False)
     (tmp_path / "update.sh").write_text("# helper")
     monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
-    checker = SimpleNamespace(last_sequence=42)
+    monkeypatch.setattr(system_routes.release_download, "verified_manifest", _decided)
+    checker = SimpleNamespace(last_sequence=42, note_install_started=lambda m: None)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(update_checker=checker)))
     asyncio.run(system_routes.trigger_update(request))
+    assert asked == [42]
     assert spawned and spawned[0]["env"]["BHM_MIN_SEQUENCE"] == "42"
+    assert spawned[0]["env"]["BHM_EXPECT_MANIFEST_SHA256"] == "cd" * 32
 
 
 # --- ознака для тих, хто викликає endpoint ---------------------------------
@@ -235,8 +250,9 @@ def test_the_endpoint_returns_the_flag(monkeypatch, tmp_path):
     monkeypatch.setattr(system_routes, "_mac_host_arch", lambda: "silicon")
     monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
 
-    from tests._release_signing import verified_stub
+    from tests._release_signing import decided_manifest_stub, verified_stub
     monkeypatch.setattr(system_routes, "_verified_release_file", verified_stub(tmp_path))
+    decided_manifest_stub(monkeypatch)
     (tmp_path / "update.sh").write_text("# helper")
     monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
 
