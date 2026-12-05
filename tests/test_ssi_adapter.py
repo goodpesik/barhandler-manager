@@ -143,7 +143,7 @@ async def test_list_merchants_parses_detailed_response() -> None:
             "params": {
                 "merchantCount": 2,
                 "merchantList": [
-                    {"merchantId": "M1", "terminalId": "T1", "merchantName": "ФОП Левинець"},
+                    {"merchantId": "M1", "terminalId": "T1", "merchantName": "ФОП Тестовий"},
                     {"merchantId": "M2", "terminalId": "T1", "merchantName": "ТОВ Smile Bar"},
                 ],
             },
@@ -152,7 +152,7 @@ async def test_list_merchants_parses_detailed_response() -> None:
         adapter = SSITerminalAdapter(_registration(mock.port))
         merchants = await adapter.list_merchants()
         assert [m.merchant_id for m in merchants] == ["M1", "M2"]
-        assert merchants[0].merchant_name == "ФОП Левинець"
+        assert merchants[0].merchant_name == "ФОП Тестовий"
 
 
 @pytest.mark.asyncio

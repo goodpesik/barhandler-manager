@@ -68,10 +68,10 @@ class FiscalReceiptPayment(BaseModel):
 class FiscalReceipt(BaseModel):
     # ---- Header ----
     receipt_type: str = "ФІСКАЛЬНИЙ ЧЕК"   # "ТЕСТОВИЙ ЧЕК" for test mode
-    business_name: str = ""                # "ФОП ЛЕВИНЕЦЬ МАКСИМ СЕРГІЙОВИЧ"
+    business_name: str = ""                # "ФОП ТЕСТОВИЙ ТЕСТ ТЕСТОВИЧ"
     point_name: Optional[str] = None       # "Тестова торгова точка"
     address: Optional[str] = None          # "Україна, м.Київ, вул. Хрещатик, 99"
-    tax_id: Optional[str] = None           # "ІД 3179210933" / EDRPOU
+    tax_id: Optional[str] = None           # "ІД 0000000000" / EDRPOU
     establishment: Optional[str] = None    # custom venue header (receipt_header from settings)
 
     # ---- Items ----
@@ -95,7 +95,7 @@ class FiscalReceipt(BaseModel):
     # ---- Fiscal block ----
     fiscal_number: str = ""                # "TEST_e5rHVICc6weYAQ" — фіскальний номер чека
     fiscal_date: datetime
-    pos_fiscal_number: Optional[str] = None  # "ФН ПРРО 9999993179210933"
+    pos_fiscal_number: Optional[str] = None  # "ФН ПРРО 9999990000000000"
     cashier: Optional[str] = None
     online_mode: bool = True                 # "Режим роботи: Онлайн" / "Офлайн"
 

@@ -383,7 +383,7 @@ def test_merchants_endpoint_returns_list(
 ) -> None:
     _register_default(client_with_terminal, auth_headers, fake_terminal.id)
     fake_merchants = [
-        MerchantInfo("M1", "T1", "ФОП Левинець"),
+        MerchantInfo("M1", "T1", "ФОП Тестовий"),
         MerchantInfo("M2", "T1", "ТОВ Smile Bar"),
     ]
     with patch(
@@ -397,14 +397,14 @@ def test_merchants_endpoint_returns_list(
     body = response.json()
     assert [m["merchant_id"] for m in body["merchants"]] == ["M1", "M2"]
     # Bank-side merchantName carries through; nickname starts blank.
-    assert body["merchants"][0]["merchant_name"] == "ФОП Левинець"
+    assert body["merchants"][0]["merchant_name"] == "ФОП Тестовий"
     assert body["merchants"][0]["nickname"] is None
 
 
 def test_merchants_endpoint_preserves_nicknames_across_refresh(
     client_with_terminal: TestClient, auth_headers: dict, fake_terminal,
 ) -> None:
-    """Operator names "ФОП Левинець" as "Бар"; next GET /merchants
+    """Operator names "ФОП Тестовий" as "Бар"; next GET /merchants
     (refreshing from SSI) must keep that nickname. New bank-side
     merchant appears with no nickname; removed merchant disappears."""
     _register_default(client_with_terminal, auth_headers, fake_terminal.id)
@@ -412,7 +412,7 @@ def test_merchants_endpoint_preserves_nicknames_across_refresh(
     with patch(
         "src.services.terminals.ssi.SSITerminalAdapter.list_merchants",
         new=AsyncMock(return_value=[
-            MerchantInfo("M1", "T1", "ФОП Левинець"),
+            MerchantInfo("M1", "T1", "ФОП Тестовий"),
             MerchantInfo("M2", "T1", "ТОВ Smile Bar"),
         ]),
     ):
@@ -425,7 +425,7 @@ def test_merchants_endpoint_preserves_nicknames_across_refresh(
         f"/terminal/{fake_terminal.id}/merchants",
         headers=auth_headers,
         json={"merchants": [
-            {"merchant_id": "M1", "terminal_id": "T1", "nickname": "Бар", "merchant_name": "ФОП Левинець"},
+            {"merchant_id": "M1", "terminal_id": "T1", "nickname": "Бар", "merchant_name": "ФОП Тестовий"},
             {"merchant_id": "M2", "terminal_id": "T1", "nickname": "Тераса", "merchant_name": "ТОВ Smile Bar"},
         ]},
     )
@@ -435,7 +435,7 @@ def test_merchants_endpoint_preserves_nicknames_across_refresh(
     with patch(
         "src.services.terminals.ssi.SSITerminalAdapter.list_merchants",
         new=AsyncMock(return_value=[
-            MerchantInfo("M1", "T1", "ФОП Левинець"),
+            MerchantInfo("M1", "T1", "ФОП Тестовий"),
             MerchantInfo("M3", "T1", "ФОП Нове"),
         ]),
     ):

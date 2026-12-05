@@ -1,9 +1,9 @@
 {
   "receipt_type": "ТЕСТОВИЙ ЧЕК",
-  "business_name": "ФОП ЛЕВИНЕЦЬ МАКСИМ СЕРГІЙОВИЧ",
+  "business_name": "ФОП ТЕСТОВИЙ ТЕСТ ТЕСТОВИЧ",
   "point_name": "Тестова торгова точка",
   "address": "Україна, м.Київ, вул. Хрещатик, 99",
-  "tax_id": "ІД 3179210933",
+  "tax_id": "ІД 0000000000",
   "establishment": "Тестовий заклад\nУКРАЇНА, М.ЛЬВІВ ГАЛИЦЬКИЙ Р-Н, Площа Ринок, 1",
   "items": [
     {
@@ -28,7 +28,7 @@
   },
   "fiscal_number": "TEST_e5rHVICc6weYAQ",
   "fiscal_date": "2026-04-21T09:15:42",
-  "pos_fiscal_number": "9999993179210933",
+  "pos_fiscal_number": "9999990000000000",
   "online_mode": true,
   "footer": "ДЯКУЄМО ЗА ПОКУПКУ",
   "qr_url": "https://kasa.vchasno.com.ua/check/TEST_e5rHVICc6weYAQ",

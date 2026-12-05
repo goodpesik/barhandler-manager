@@ -887,7 +887,7 @@ def _fiscal_receipt_with_qr():
     from src.models.fiscal_receipt import FiscalReceipt, FiscalReceiptItem
 
     return FiscalReceipt(
-        business_name="ФОП Левинець Максим Сергійович",
+        business_name="ФОП Тестовий Тест Тестович",
         items=[FiscalReceiptItem(
             name="Курточка мембранна утеплена",
             quantity=1, price=3300.0, sum=3300.0, tax_symbol="З",
@@ -1038,7 +1038,7 @@ def test_the_document_name_is_printed_once_and_at_the_bottom():
 
     receipt = FiscalReceipt(
         receipt_type="ФІСКАЛЬНИЙ ЧЕК",
-        business_name="ФОП Левинець Максим Сергійович",
+        business_name="ФОП Тестовий Тест Тестович",
         items=[
             FiscalReceiptItem(
                 name="Курточка мембранна утеплена",
@@ -1070,7 +1070,7 @@ def test_the_document_name_is_printed_once_and_at_the_bottom():
     # Зірочкового банера більше немає взагалі.
     assert "*" * 10 not in printed, "верхній банер у зірочках лишився"
     # А чек тепер починається з назви закладу — жирної й по центру.
-    assert "Левинець" in lines[0], f"перший рядок чека: {lines[0]!r}"
+    assert "Тестовий" in lines[0], f"перший рядок чека: {lines[0]!r}"
     first_text = next(i for i, (kind, _) in enumerate(esc.ops) if kind == "text")
     state = {}
     for kind, payload in esc.ops[:first_text]:

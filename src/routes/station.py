@@ -39,7 +39,7 @@ def station_label() -> str:
         name = socket.gethostname() or ""
     except OSError:
         name = ""
-    # macOS hands out `Maksym-MacBook.local`; the suffix adds nothing.
+    # macOS hands out `Owner-MacBook.local`; the suffix adds nothing.
     return name.removesuffix(".local").strip()
 
 

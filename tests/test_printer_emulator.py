@@ -56,7 +56,7 @@ def test_full_receipt_round_trip_to_png() -> None:
     interp = EscPosInterpreter(on_receipt=cb)
 
     wire = (
-        _raster_line("ФОП ЛЕВИНЕЦЬ", width, bold=True, align="center")
+        _raster_line("ФОП ТЕСТОВИЙ", width, bold=True, align="center")
         + _raster_line("Готівка    100.00 ГРН", width)
         + ESC + b"d" + bytes([6])       # print_and_feed(6)
         + PAPER_FULL_CUT                 # GS V 0
