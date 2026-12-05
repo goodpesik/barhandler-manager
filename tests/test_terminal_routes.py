@@ -1769,3 +1769,31 @@ def test_a_lookup_inside_a_payment_ends_by_the_deadline_grace_included(
 
     assert response.status_code == 503
     assert waited < 0.9
+
+
+def test_registered_again_is_listed_and_cleared_by_ack(
+    client_with_terminal: TestClient, auth_headers: dict, fake_terminal,
+) -> None:
+    client_with_terminal.post("/terminal/discover", headers=auth_headers)
+    for merchant in ("M1", "M2"):
+        client_with_terminal.post(
+            "/terminal/register", headers=auth_headers,
+            json={"id": fake_terminal.id, "default_merchant_id": merchant},
+        )
+    listed = client_with_terminal.get("/terminal", headers=auth_headers).json()
+    assert listed["terminals"][0]["registered_again"]["changes"] == [
+        {"field": "default_merchant_id", "from": "M1", "to": "M2"},
+    ]
+    ack_url = f"/terminal/{fake_terminal.id}/registered-again/ack"
+
+    assert client_with_terminal.post(ack_url).status_code == 401
+    first = client_with_terminal.post(ack_url, headers=auth_headers)
+    second = client_with_terminal.post(ack_url, headers=auth_headers)
+
+    assert (first.status_code, first.json()["cleared"]) == (200, True)
+    assert (second.status_code, second.json()["cleared"]) == (200, False)
+    listed = client_with_terminal.get("/terminal", headers=auth_headers).json()
+    assert listed["terminals"][0]["registered_again"] is None
+    assert client_with_terminal.post(
+        "/terminal/nobody/registered-again/ack", headers=auth_headers,
+    ).status_code == 404

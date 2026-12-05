@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional, Type
 
@@ -23,6 +24,8 @@ from src.devices.station_text import (
 from src.models.terminal import (
     PREVIOUS_HOSTS_KEPT,
     MerchantBinding,
+    RegisteredAgain,
+    RegistrationChange,
     TerminalDescriptor,
     TerminalKind,
     TerminalNetworkAddress,
@@ -155,28 +158,85 @@ def _descriptor_address(descriptor: TerminalDescriptor) -> str:
     return com.port if com is not None else "no address"
 
 
-def _address_of(reg: TerminalRegistration) -> str:
+def _address_of(reg: TerminalRegistration) -> Optional[str]:
+    """Where the terminal is reached: host:port, its COM port, or None."""
     net = reg.descriptor.network
-    return f"{net.host}:{net.port}" if net else "no address"
+    if net is not None:
+        return f"{net.host}:{net.port}"
+    com = reg.descriptor.com
+    return com.port if com is not None else None
 
 
-def _warn_if_rebound(old: TerminalRegistration, new: TerminalRegistration) -> None:
-    """A terminal registered again where card payments go differently (its
-    address, protocol or default merchant) is said at warn: a registration
-    pointed elsewhere makes sales look paid while no money arrives."""
+def _registered_again(
+    old: TerminalRegistration, new: TerminalRegistration,
+) -> Optional[RegisteredAgain]:
+    """What a terminal registered again changed where card payments go
+    (its address, protocol or default merchant), or None when nothing.
+    A registration pointed elsewhere makes sales look paid while no money
+    arrives, so the change is said at warn and kept on the registration
+    until someone acknowledges it."""
     changes = [
-        f"{what} {before!r} -> {after!r}"
-        for what, before, after in (
+        RegistrationChange(field=field, from_=before, to=after)
+        for field, before, after in (
             ("address", _address_of(old), _address_of(new)),
             ("protocol", getattr(old.kind, "value", old.kind), getattr(new.kind, "value", new.kind)),
-            ("default merchant", old.default_merchant_id, new.default_merchant_id),
+            ("default_merchant_id", old.default_merchant_id, new.default_merchant_id),
         )
         if before != after
     ]
-    if changes:
-        logger.warning(
-            "terminal %s registered again: %s", new.descriptor.id, "; ".join(changes),
+    if not changes:
+        return None
+    logger.warning(
+        "terminal %s registered again: %s", new.descriptor.id,
+        "; ".join(
+            f"{c.field.replace('_id', '').replace('_', ' ')} {c.from_!r} -> {c.to!r}"
+            for c in changes
+        ),
+    )
+    return RegisteredAgain(
+        at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        changes=changes,
+    )
+
+
+def _merge_registered_again(
+    first: Optional[RegisteredAgain], second: Optional[RegisteredAgain],
+) -> Optional[RegisteredAgain]:
+    """One note for two unacknowledged re-registrations of one terminal.
+
+    Each field keeps the value from before the earlier change and the
+    value after the later one, so A -> B then B -> C reads A -> C and the
+    first move is not hidden. A field that came back to where it started
+    is left out; when every field did, nothing is kept. `at` is the
+    later of the two."""
+    if first is None or second is None:
+        return first or second
+    earlier, later = sorted((first, second), key=lambda note: note.at)
+    merged: Dict[str, RegistrationChange] = {
+        c.field: c.model_copy() for c in earlier.changes
+    }
+    for c in later.changes:
+        kept = merged.get(c.field)
+        merged[c.field] = (
+            kept.model_copy(update={"to": c.to}) if kept else c.model_copy()
         )
+    changes = [c for c in merged.values() if c.from_ != c.to]
+    if not changes:
+        return None
+    return RegisteredAgain(at=later.at, changes=changes)
+
+
+def _hosts_left_behind(
+    kept: list[str], old_host: Optional[str], new_host: Optional[str],
+) -> list[str]:
+    """`previous_hosts` after a terminal goes from `old_host` to
+    `new_host`: the address it left is added newest last, the one it is
+    at now is not listed, no address twice, bounded by
+    `PREVIOUS_HOSTS_KEPT`."""
+    previous = [h for h in kept if h != new_host]
+    if old_host is not None and old_host != new_host:
+        previous = [h for h in previous if h != old_host] + [old_host]
+    return previous[-PREVIOUS_HOSTS_KEPT:]
 
 
 def _rekey_winner_first(
@@ -299,6 +359,16 @@ def _absorb_losing_registration(
                 f"default merchant {loser.default_merchant_id} (the "
                 f"surviving one is {winner.default_merchant_id})",
             )
+    if loser.registered_again is not None:
+        # Not acknowledged yet on the copy that gives way: the change it
+        # describes is still where card payments go, so it stays shown.
+        winner.registered_again = _merge_registered_again(
+            winner.registered_again, loser.registered_again,
+        )
+        carried.append(
+            f"re-registration from {loser.registered_again.at} not yet "
+            f"acknowledged",
+        )
     if loser.kind != winner.kind:
         # The kind picks the wire adapter, so it is never taken over on
         # a guess — but two readings of one device disagreeing about its
@@ -1143,11 +1213,46 @@ class TerminalRegistry:
             merchants=merchants,
             known_ids=known_ids,
         )
+        if existing is not None:
+            # The address list feeds the serial-less duplicate hint, so a
+            # hand-made address change must not wipe it.
+            reg.previous_hosts = _hosts_left_behind(
+                existing.previous_hosts,
+                existing.descriptor.network.host
+                if existing.descriptor.network else None,
+                descriptor.network.host if descriptor.network else None,
+            )
+            # A re-registration that changes nothing keeps a change not
+            # yet acknowledged; one that changes something is added to it.
+            reg.registered_again = _merge_registered_again(
+                existing.registered_again, _registered_again(existing, reg),
+            )
         registrations[descriptor.id] = reg
         self._commit(registrations, legacy_ids)
-        if existing is not None:
-            _warn_if_rebound(existing, reg)
         return reg
+
+    def acknowledge_registered_again(self, terminal_id: str) -> bool:
+        """Clear the kept re-registration change. True when there was one;
+        acknowledging when nothing is kept changes nothing."""
+        resolved = self._resolve(terminal_id)
+        if resolved is None:
+            raise UnknownTerminal(terminal_id)
+        reg = self._registrations[resolved]
+        if reg.registered_again is None:
+            logger.info(
+                "terminal %s: re-registration acknowledged, nothing was kept",
+                resolved,
+            )
+            return False
+        self._commit(
+            {**self._registrations, resolved: reg.model_copy(update={"registered_again": None})},
+            self._legacy_ids,
+        )
+        logger.info(
+            "terminal %s: re-registration from %s acknowledged and cleared",
+            resolved, reg.registered_again.at,
+        )
+        return True
 
     def update_merchants(
         self, terminal_id: str, merchants: list[MerchantBinding],
@@ -1228,16 +1333,15 @@ class TerminalRegistry:
             raise UnknownTerminal(terminal_id)
         reg = self._registrations[resolved]
         old_host = reg.descriptor.network.host if reg.descriptor.network else None
-        previous = [h for h in reg.previous_hosts if h != found.network.host]
-        if old_host is not None and old_host != found.network.host:
-            previous = [h for h in previous if h != old_host] + [old_host]
         descriptor = reg.descriptor.model_copy(update={
             "network": found.network,
             "label": found.label or reg.descriptor.label,
         })
         moved = reg.model_copy(update={
             "descriptor": descriptor,
-            "previous_hosts": previous[-PREVIOUS_HOSTS_KEPT:],
+            "previous_hosts": _hosts_left_behind(
+                reg.previous_hosts, old_host, found.network.host,
+            ),
         })
         self._commit({**self._registrations, resolved: moved}, self._legacy_ids)
         self.note_serials_seen([found])

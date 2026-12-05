@@ -77,6 +77,7 @@ SAFE_OPERATIONS: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/terminal/{terminal_id}/refresh-address"),
     ("GET", "/terminal/{terminal_id}/info"),
     ("GET", "/terminal/{terminal_id}/merchants"),
+    ("POST", "/terminal/{terminal_id}/registered-again/ack"),
     ("PUT", "/terminal/{terminal_id}/merchants"),
     ("DELETE", "/terminal/{terminal_id}"),
     ("GET", "/terminal/{terminal_id}/last-result"),

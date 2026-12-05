@@ -818,6 +818,21 @@ async def unregister(terminal_id: str, request: Request) -> dict:
     return {"status": "unregistered", "terminal_id": terminal_id}
 
 
+@router.post("/{terminal_id}/registered-again/ack")
+async def acknowledge_registered_again(terminal_id: str, request: Request) -> dict:
+    """Clear the `registered_again` note of a terminal for every browser of
+    this station. Repeating it, or calling it when nothing is kept, is a
+    no-op answered the same way with `cleared: false`."""
+    try:
+        cleared = _registry(request).acknowledge_registered_again(terminal_id)
+    except UnknownTerminal as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "unknown_terminal", "message": str(exc)},
+        )
+    return {"terminal_id": terminal_id, "cleared": cleared}
+
+
 # ---------------------------------------------------------------------------
 # Per-terminal operations
 # ---------------------------------------------------------------------------
