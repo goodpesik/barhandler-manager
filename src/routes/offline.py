@@ -189,7 +189,7 @@ async def sync_now(request: Request) -> dict:
             status_code=409,
             detail={
                 "code": "offline_not_running",
-                "message": "Офлайн-сервіс не запущено на цьому комп'ютері.",
+                "message": "Офлайн-сервіс не запущено на цьому компʼютері.",
             },
         )
     ran = await svc.sync_now()
@@ -252,6 +252,16 @@ async def activate(request: Request) -> dict:
         )
     if payload is None:
         raise HTTPException(status_code=400, detail={"code": "bad_request", "message": "Некоректний запит."})
+    if wanted in PRODUCTS and not offline_state.active_appid(wanted):
+        # PET-1728 — a pairing left behind by a switch-off that could not save
+        # its removal must not come back with the new activation: switching on
+        # starts with no browser paired. Done before anything is activated, so
+        # a removal that cannot be saved leaves offline mode off.
+        try:
+            request.app.state.fiscal_pairings.forget_product(wanted)
+        except fiscal_pairing.PairingRefused as e:
+            log.warning("offline activation (%s) stopped: old browser pairings could not be removed", wanted)
+            raise HTTPException(status_code=e.status, detail=e.detail)
     try:
         public = await asyncio.to_thread(offline_state.activate, payload)
     except offline_state.ActivationError as e:
@@ -672,7 +682,7 @@ async def fiscal(path: str, request: Request) -> Response:
         raise HTTPException(status_code=503, detail={"code": "offline_unavailable", "message": "Ця збірка не підтримує офлайн-режим."})
     if not offline_state.active_appid(product):
         log.warning("offline fiscal: refused, %s offline mode is not on here", product)
-        raise HTTPException(status_code=409, detail={"code": "offline_not_active", "message": "Офлайн-режим на цьому комп'ютері не увімкнено."})
+        raise HTTPException(status_code=409, detail={"code": "offline_not_active", "message": "Офлайн-режим на цьому компʼютері не увімкнено."})
     need = _fiscal_route_need(request.method, path)
     if need is None:
         log.warning("offline fiscal: refused %s %r — not a register route", request.method, path)

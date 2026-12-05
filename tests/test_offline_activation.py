@@ -1807,11 +1807,24 @@ def test_a_fit_copy_that_cannot_be_judged_does_not_refuse_the_switch_off_for_goo
 
 from src.services.fiscal_pairing import verifier_of  # noqa: E402
 
+#: Written out by hand, not read from the manager's table: every route that
+#: signs with the shop's key or removes a register's data. A route moved to
+#: OPEN in the table no longer matches this list and the check below fails.
 PAIRED_ROUTES = [
-    (method, "/offline/fiscal" + re.sub(re.escape(offline_routes._REGISTER_ID), "r-1", pattern))
-    for pattern, methods in offline_routes._FISCAL_ROUTES
-    for method, need in sorted(methods.items())
-    if need == offline_routes.PAIRED
+    ("POST", "/offline/fiscal/lookup"),
+    ("DELETE", "/offline/fiscal/registers/r-1"),
+    ("POST", "/offline/fiscal/registers/r-1/cashier-key/check"),
+    ("POST", "/offline/fiscal/registers/r-1/grant"),
+    ("POST", "/offline/fiscal/registers/r-1/device"),
+    ("POST", "/offline/fiscal/registers/r-1/return-online"),
+    ("POST", "/offline/fiscal/registers/r-1/discard-test-session"),
+    ("POST", "/offline/fiscal/registers/r-1/shift"),
+    ("POST", "/offline/fiscal/registers/r-1/shift/close"),
+    ("POST", "/offline/fiscal/registers/r-1/registration/payer"),
+    ("POST", "/offline/fiscal/registers/r-1/registration/submit"),
+    ("POST", "/offline/fiscal/registers/r-1/registration/receipt"),
+    ("POST", "/offline/fiscal/registers/r-1/registration/refresh"),
+    ("DELETE", "/offline/fiscal/registers/r-1/registration/submissions/r-1"),
 ]
 OPEN_ROUTES = [route for route in FORWARDED if route not in PAIRED_ROUTES and route[1] != "/offline/sync"]
 OWN_PAGE = {"Origin": "http://localhost:9999", "Host": "localhost:9999"}
@@ -1821,10 +1834,14 @@ SECRET = "a" * 43
 def test_every_register_route_is_classified_and_signing_ones_need_a_pairing():
     needs = [need for _, methods in offline_routes._FISCAL_ROUTES for need in methods.values()]
     assert set(needs) == {offline_routes.OPEN, offline_routes.PAIRED}
+    in_the_table = {
+        (method, "/offline/fiscal" + re.sub(re.escape(offline_routes._REGISTER_ID), "r-1", pattern))
+        for pattern, methods in offline_routes._FISCAL_ROUTES
+        for method, need in methods.items()
+        if need == offline_routes.PAIRED
+    }
+    assert in_the_table == set(PAIRED_ROUTES)
     assert len(PAIRED_ROUTES) == 14 and len(OPEN_ROUTES) == 7
-    assert ("POST", "/offline/fiscal/registers/r-1/shift/close") in PAIRED_ROUTES
-    # The lookup signs its request to the tax service with the key.
-    assert ("POST", "/offline/fiscal/lookup") in PAIRED_ROUTES
     assert ("PUT", "/offline/fiscal/registers/r-1") in OPEN_ROUTES
 
 
@@ -1939,6 +1956,52 @@ def test_a_revoke_that_cannot_be_saved_answers_an_error_and_keeps_the_pairing(st
         headers={**KEY, "Origin": OUR_PAGE, "X-Fiscal-Pairing": header},
     )
     assert ok.status_code == 200, ok.text
+    assert _forwarded(svc) == 1
+
+
+def _grant(c, header):
+    return c.post(
+        "/offline/fiscal/registers/r-1/grant", json={},
+        headers={**KEY, "Origin": OUR_PAGE, "X-Fiscal-Pairing": header},
+    )
+
+
+def test_a_switch_off_whose_pairing_removal_cannot_be_saved_still_switches_off_and_warns(
+    strict, client_for, monkeypatch, caplog,
+):
+    svc, c = _activated(client_for)
+    _pair(c)
+    monkeypatch.setattr(c.app.state.fiscal_pairings, "_save", lambda: False)
+    caplog.set_level(logging.WARNING, logger="src.routes.offline")
+    r = c.post("/offline/deactivate", headers=KEY)
+    assert r.status_code == 200, r.text
+    assert offline_state.active_appid("petshandler") is None
+    assert any("browser pairings could not be removed" in m for m in caplog.messages), caplog.messages
+
+
+def test_switching_on_again_drops_a_pairing_a_failed_switch_off_left_behind(strict, client_for, monkeypatch):
+    svc, c = _activated(client_for)
+    header = _pair(c)
+    store = c.app.state.fiscal_pairings
+    real_save, disk_full = store._save, [True]
+    monkeypatch.setattr(store, "_save", lambda: False if disk_full[0] else real_save())
+    assert c.post("/offline/deactivate", headers=KEY).status_code == 200
+    # Still unsaved: switching on is refused and offline mode stays off.
+    refused = c.post("/offline/activate", json=PAYLOAD, headers=KEY)
+    assert refused.status_code == 500 and refused.json()["detail"]["code"] == "fiscal_pairing_save_failed"
+    assert offline_state.active_appid("petshandler") is None
+    disk_full[0] = False
+    assert c.post("/offline/activate", json=PAYLOAD, headers=KEY).status_code == 200
+    r = _grant(c, header)
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "fiscal_pairing_unknown", r.text
+    assert _forwarded(svc) == 0
+
+
+def test_an_activation_sent_again_while_on_keeps_the_pairings(strict, client_for):
+    svc, c = _activated(client_for)
+    header = _pair(c)
+    assert c.post("/offline/activate", json=PAYLOAD, headers=KEY).status_code == 200
+    assert _grant(c, header).status_code == 200
     assert _forwarded(svc) == 1
 
 
