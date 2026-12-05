@@ -452,9 +452,10 @@ def _local_subnets() -> list[ipaddress.IPv4Network]:
 def _sweepable(subnets: list, what: str) -> list:
     """The subnets a sweep may cover: only the shop's own network.
 
-    An interface can sit on a public or carrier-grade NAT (100.64.0.0/10)
-    address, a phone on mobile data for one; its /24 is other people's
-    devices, and a device found there could then be registered by id.
+    An interface can sit on a public address; its /24 is other people's
+    devices, and a device found there could then be registered by id. A
+    mobile hotspot's shared address space (100.64.0.0/10) is local and is
+    swept (`device_address`).
     """
     kept = [sn for sn in subnets if is_local_device_network(sn)]
     for sn in subnets:

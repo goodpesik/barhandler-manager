@@ -40,6 +40,17 @@ def testclient_host_is_local():
 
 
 @pytest.fixture(autouse=True)
+def loopback_devices_allowed():
+    """The emulator round trips register devices at 127.0.0.1, which the
+    manager allows only with the emulator/test opt-in. Tests of the refusal
+    remove it with `monkeypatch.delenv`."""
+    from src.services.device_address import LOOPBACK_OPT_IN_ENV
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setenv(LOOPBACK_OPT_IN_ENV, "1")
+        yield
+
+
+@pytest.fixture(autouse=True)
 def no_lan_sweep_for_moved_terminals():
     """A terminal that fails with nothing sent is looked up in the local
     subnets (PET-1759). The suite opens no sockets on the LAN, so that

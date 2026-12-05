@@ -98,8 +98,8 @@ def refusal_reason(
 ) -> Optional[str]:
     """Why the registration may not move to `candidate`, or None if it may.
 
-    A move is allowed into a private address (`device_address`) in the /24 of the
-    stored address or of a local interface, and into the loopback only from
+    A move is allowed into a local address (`device_address`) in the /24 of
+    the stored address or of a local interface, and into the loopback only from
     a loopback address (a terminal emulator on this machine). A model or
     kind the protocol reports must be the stored one.
     """
@@ -110,9 +110,9 @@ def refusal_reason(
     if host.is_loopback:
         address_allowed = stored_host.is_loopback
     else:
-        # A public or carrier-grade NAT (100.64.0.0/10) address is never a
-        # terminal of the shop's own network, and an answer from there is not
-        # trusted with money: the same rule as a manual registration.
+        # A public address is never a terminal of the shop's own network, and
+        # an answer from there is not trusted with money: the same rule as a
+        # manual registration (a hotspot's 100.64.0.0/10 counts as local).
         neighbourhoods = [ipaddress.ip_network(f"{stored_host}/24", strict=False)]
         neighbourhoods.extend(local_subnets)
         address_allowed = is_local_device_ip(host, allow_loopback=False) and any(
@@ -120,7 +120,7 @@ def refusal_reason(
         )
     if not address_allowed:
         return (
-            "the address is not a private one in the stored address's /24 or "
+            "the address is not a local one in the stored address's /24 or "
             "a local interface /24 (or a loopback reached from a loopback)"
         )
     if not _same_or_unreported(stored.model, candidate.model):

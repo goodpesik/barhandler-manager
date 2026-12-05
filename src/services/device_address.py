@@ -8,12 +8,15 @@ only on an address of the shop's own network:
 
 * IPv4 private ranges (RFC 1918) and IPv4 link-local (169.254.0.0/16, a
   device cabled straight to the computer without DHCP);
+* the IPv4 shared address space (100.64.0.0/10): a mobile hotspot may hand
+  its clients addresses from it, and the terminal and the computer then
+  share that hotspot's network;
 * IPv6 unique local addresses (fc00::/7);
-* the loopback only where the caller allows it (a manager run from source,
-  where the emulators live; see `loopback_allowed`).
+* the loopback only when the manager was started for the emulators or the
+  tests (see `loopback_allowed`).
 
-Public addresses, carrier-grade NAT (100.64.0.0/10), multicast, IPv6
-link-local (needs an interface scope) and everything else are refused.
+Public addresses, multicast, IPv6 link-local (needs an interface scope) and
+everything else are refused.
 
 A host name is resolved once, every address it resolves to must pass, and
 the registration stores the resolved address instead of the name: a name
@@ -29,8 +32,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import os
 import socket
-import sys
 from typing import Callable, Optional, Union
 
 logger = logging.getLogger(__name__)
@@ -44,6 +47,10 @@ PRIVATE_NETWORKS = tuple(
 )
 #: A device without DHCP, cabled straight to this computer.
 LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
+#: Shared address space (RFC 6598): a mobile hotspot's own network.
+SHARED_V4 = ipaddress.ip_network("100.64.0.0/10")
+#: Every IPv4 network a device or a swept subnet may lie in.
+LOCAL_NETWORKS_V4 = PRIVATE_NETWORKS + (SHARED_V4,)
 #: IPv6 unique local addresses.
 UNIQUE_LOCAL_V6 = ipaddress.ip_network("fc00::/7")
 
@@ -58,13 +65,16 @@ class AddressNotLocal(ValueError):
     """The host is not an address of the shop's own network."""
 
 
-def loopback_allowed() -> bool:
-    """The loopback is accepted only from a manager run from source.
+#: Set to "1" only where the manager runs next to the emulators
+#: (`emulator/`, local only) or under the test suite. No installer sets it.
+LOOPBACK_OPT_IN_ENV = "BHM_ALLOW_LOOPBACK_DEVICES"
 
-    The shipped build is frozen; the emulators (`emulator/`, local only, not
-    for production) and the test suite run the manager from source.
-    """
-    return not getattr(sys, "frozen", False)
+
+def loopback_allowed() -> bool:
+    """The loopback is accepted only when the manager was started with the
+    emulator/test opt-in; a production install, frozen or from source,
+    never has it."""
+    return os.environ.get(LOOPBACK_OPT_IN_ENV) == "1"
 
 
 def is_local_device_ip(address: IPAddress, *, allow_loopback: bool) -> bool:
@@ -75,17 +85,19 @@ def is_local_device_ip(address: IPAddress, *, allow_loopback: bool) -> bool:
         return address in UNIQUE_LOCAL_V6
     if address.is_loopback:
         return allow_loopback
-    return address in LINK_LOCAL_V4 or any(address in net for net in PRIVATE_NETWORKS)
+    return address in LINK_LOCAL_V4 or any(address in net for net in LOCAL_NETWORKS_V4)
 
 
-def is_local_device_network(network: IPNetwork) -> bool:
-    """True when a whole subnet lies inside the private ranges (or the
-    loopback), so a sweep of it stays on the shop's own network."""
+def is_local_device_network(
+    network: IPNetwork, *, allow_loopback: Optional[bool] = None,
+) -> bool:
+    """True when a whole subnet lies inside the local ranges (the loopback
+    only with the opt-in), so a sweep of it stays on the shop's own network."""
     if network.is_loopback:
-        return True
+        return loopback_allowed() if allow_loopback is None else allow_loopback
     if isinstance(network, ipaddress.IPv6Network):
         return network.subnet_of(UNIQUE_LOCAL_V6)
-    return any(network.subnet_of(net) for net in PRIVATE_NETWORKS)
+    return any(network.subnet_of(net) for net in LOCAL_NETWORKS_V4)
 
 
 def _literal(host: str) -> Optional[IPAddress]:

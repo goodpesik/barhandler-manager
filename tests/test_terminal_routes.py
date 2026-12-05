@@ -255,7 +255,7 @@ def test_register_manual_keeps_a_kind_named_against_the_scan(
 @pytest.mark.parametrize("url, body, listing, key", [
     ("/terminal/register-manual", {"host": "93.184.216.34", "port": 3000, "kind": "mono_pos"},
      "/terminal", "terminals"),
-    ("/devices/register-manual", {"host": "100.64.3.7", "port": 9100, "kind": "receipt"},
+    ("/devices/register-manual", {"host": "100.128.3.7", "port": 9100, "kind": "receipt"},
      "/devices", "printers"),
 ])
 def test_a_device_off_the_local_network_is_not_registered(
@@ -286,6 +286,42 @@ def test_a_device_named_by_host_name_is_stored_at_the_resolved_address(
     assert response.status_code == 200, response.text
     stored = next(iter(response.json().values()))
     assert stored["descriptor"]["network"]["host"] == "192.168.7.40"
+
+
+@pytest.mark.parametrize("url, body", [
+    ("/terminal/register-manual", {"host": "100.64.3.7", "port": 3000, "kind": "mono_pos"}),
+    ("/devices/register-manual", {"host": "100.64.3.8", "port": 9100, "kind": "receipt"}),
+])
+def test_a_device_on_a_mobile_hotspot_address_is_registered(
+    client: TestClient, auth_headers: dict, url: str, body: dict,
+) -> None:
+    """A tablet's hotspot may hand out 100.64.0.0/10: the terminal and the
+    till then share that hotspot's network."""
+    response = client.post(url, headers=auth_headers, json=body)
+
+    assert response.status_code == 200, response.text
+    stored = next(iter(response.json().values()))
+    assert stored["descriptor"]["network"]["host"] == body["host"]
+
+
+@pytest.mark.parametrize("url, body, listing, key", [
+    ("/terminal/register-manual", {"host": "127.0.0.1", "port": 3000, "kind": "mono_pos"},
+     "/terminal", "terminals"),
+    ("/devices/register-manual", {"host": "127.0.0.1", "port": 9100, "kind": "receipt"},
+     "/devices", "printers"),
+])
+def test_a_loopback_device_is_refused_without_the_emulator_opt_in(
+    client: TestClient, auth_headers: dict, monkeypatch: pytest.MonkeyPatch,
+    url: str, body: dict, listing: str, key: str,
+) -> None:
+    from src.services.device_address import LOOPBACK_OPT_IN_ENV
+    monkeypatch.delenv(LOOPBACK_OPT_IN_ENV, raising=False)
+
+    response = client.post(url, headers=auth_headers, json=body)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "device_address_not_local"
+    assert client.get(listing, headers=auth_headers).json()[key] == []
 
 
 def test_register_manual_rejects_bad_port(
