@@ -1264,3 +1264,53 @@ def test_manager_busy_says_free_without_curl(tmp_path) -> None:
         [bash, str(script)], env={"PATH": str(empty)}, check=False,
     ).returncode
     assert rc == 20, "без curl треба вважати, що менеджер вільний"
+
+
+def test_a_second_update_while_one_is_downloading_is_refused(monkeypatch, tmp_path):
+    """A double click: the second press arrives while the first one is still
+    downloading. It is refused, and exactly one installer starts."""
+    from src.services import release_download
+
+    spawned = _script_install_without_helper(monkeypatch, tmp_path)
+    serve_release(monkeypatch, {"install.sh": _INSTALL_SH})
+    real_download = release_download.download
+    second: list = []
+
+    async def download_and_press_again(url, out, max_bytes):
+        await real_download(url, out, max_bytes)
+        if not second:
+            second.append("pressed")
+            with pytest.raises(HTTPException) as exc:
+                # The cap only ends a hang if the refusal is gone.
+                await asyncio.wait_for(system_routes.trigger_update(_request()), 5)
+            second.append(exc.value.detail["code"])
+
+    monkeypatch.setattr(release_download, "download", download_and_press_again)
+
+    asyncio.run(system_routes.trigger_update(_request()))
+
+    assert second == ["pressed", "update_in_progress"]
+    assert len(spawned) == 1
+
+
+def test_a_file_changed_after_its_check_is_not_started(monkeypatch, tmp_path):
+    """The file is checked again right before the run: bytes swapped in after
+    the download was verified (here, while the busy check runs) start nothing."""
+    spawned = _script_install_without_helper(monkeypatch, tmp_path)
+    serve_release(monkeypatch, {"install.sh": _INSTALL_SH})
+    script = tmp_path / "updates" / "install.sh"
+    checks: list = []
+
+    def busy_and_swap(_request):
+        checks.append(1)
+        if len(checks) == 2:
+            script.write_bytes(b"#!/bin/bash\necho swapped bytes!!\n")
+        return None
+
+    monkeypatch.setattr(system_routes, "busy_refusal", busy_and_swap)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(system_routes.trigger_update(_request()))
+
+    assert exc.value.status_code == 502
+    assert not spawned

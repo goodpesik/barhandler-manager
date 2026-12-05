@@ -137,10 +137,8 @@ def test_the_endpoint_returns_the_flag(monkeypatch, tmp_path):
     monkeypatch.setattr(system_routes, "_mac_host_arch", lambda: "silicon")
     monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
 
-    async def _verified(_request, name):
-        return tmp_path / name, "3.0.0"
-
-    monkeypatch.setattr(system_routes, "_verified_release_file", _verified)
+    from tests._release_signing import verified_stub
+    monkeypatch.setattr(system_routes, "_verified_release_file", verified_stub(tmp_path))
     (tmp_path / "update.sh").write_text("# helper")
     monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
 

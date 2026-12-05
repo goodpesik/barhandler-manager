@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 router = APIRouter()
@@ -77,6 +77,10 @@ WIN_INSTALLER_NAME = "device-handler-setup.exe"
 INSTALLER_ROUTE = "/system/update/installer"
 # Verified release files live in the manager's own data folder.
 _UPDATE_CACHE = APP_DIR / "updates"
+# One update or installer download at a time: both write the same cache, and
+# the file one of them verified must not change before it is used.
+_update_lock = asyncio.Lock()
+_UPDATE_IN_PROGRESS = "Оновлення вже виконується. Дочекайтеся його завершення."
 _UPDATE_NOT_VERIFIED = (
     "Оновлення не встановлено: не вдалося завантажити або перевірити нову версію. "
     "Спробуйте пізніше; якщо помилка повториться, зверніться до служби підтримки."
@@ -242,11 +246,21 @@ def _note_update_log(line: str) -> None:
         pass
 
 
-async def _verified_release_file(request: Any, name: str) -> tuple[Path, str]:
+def _not_verified(name: str, e: ReleaseRejected) -> HTTPException:
+    logger.warning("update refused: %s is not verified (%s)", name, e)
+    _note_update_log(f"update: refused, {name} not verified - {e}")
+    return HTTPException(
+        status_code=502,
+        detail={"code": "update_not_verified", "message": _UPDATE_NOT_VERIFIED},
+    )
+
+
+async def _verified_release_file(request: Any, name: str) -> tuple[Path, str, dict]:
     """Download (or reuse) release file `name` and return it with the release
-    version, only after a manifest fetched now passed every acceptance rule
-    and the file matched it. Otherwise 502: nothing is run or offered, and the
-    reason goes to the manager log and update.log."""
+    version and its manifest entry, only after a manifest fetched now passed
+    every acceptance rule and the file matched it. Otherwise 502: nothing is
+    run or offered, and the reason goes to the manager log and update.log.
+    The caller checks the file against the entry again right before use."""
     current = installed_version()
     try:
         manifest = await release_download.verified_manifest(
@@ -254,14 +268,9 @@ async def _verified_release_file(request: Any, name: str) -> tuple[Path, str]:
         )
         path = await release_download.verified_file(manifest, name, _UPDATE_CACHE)
     except ReleaseRejected as e:
-        logger.warning("update refused: %s is not verified (%s)", name, e)
-        _note_update_log(f"update: refused, {name} not verified - {e}")
-        raise HTTPException(
-            status_code=502,
-            detail={"code": "update_not_verified", "message": _UPDATE_NOT_VERIFIED},
-        ) from None
+        raise _not_verified(name, e) from None
     logger.info("update file verified: %s of version %s (installed %s)", name, manifest["version"], current)
-    return path, manifest["version"]
+    return path, manifest["version"], manifest["files"][name]
 
 
 def _update_is_interactive() -> bool:
@@ -329,17 +338,36 @@ async def trigger_update(request: Request) -> dict:
             "message": "Завантажте інсталятор і запустіть його — менеджер оновиться",
         }
 
+    # A second press while an update (or an installer download) runs would
+    # download into the same cache and start a second installer: refuse it.
+    if _update_lock.locked():
+        logger.warning("update refused: another update or installer download is running")
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "update_in_progress", "message": _UPDATE_IN_PROGRESS},
+        )
+    async with _update_lock:
+        return await _start_update(request)
+
+
+async def _start_update(request: Request) -> dict:
+    """The body of trigger_update, run under _update_lock."""
     # Guard: whatever will be run is downloaded and verified against the
     # signed manifest BEFORE any process starts; a failure answers 502.
     verified: Optional[Path] = None
     target_version: Optional[str] = None
     payload = _update_payload_name()
     if payload is not None:
-        verified, target_version = await _verified_release_file(request, payload)
+        verified, target_version, entry = await _verified_release_file(request, payload)
         # The download can take minutes: ask again right before the restart.
         busy = busy_refusal(request)
         if busy is not None:
             raise HTTPException(status_code=409, detail=busy)
+        # Guard: the file is checked once more right before it is started.
+        try:
+            await release_download.recheck(verified, entry, payload)
+        except ReleaseRejected as e:
+            raise _not_verified(payload, e) from None
 
     argv, desc = _build_update_argv(verified)
 
@@ -449,12 +477,16 @@ async def trigger_update(request: Request) -> dict:
     }
 
 
-# One download of the installer at a time: two clicks share the result.
-_installer_lock = asyncio.Lock()
+def _stream_and_close(handle):
+    try:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            yield chunk
+    finally:
+        handle.close()
 
 
 @router.get("/update/installer")
-async def download_installer(request: Request) -> FileResponse:
+async def download_installer(request: Request) -> StreamingResponse:
     """PET-1736: the Windows installer, served only after it matched a
     manifest that was downloaded and verified for this very request (a cached
     copy is checked again each time, a changed one is downloaded anew).
@@ -468,10 +500,23 @@ async def download_installer(request: Request) -> FileResponse:
                 "message": "Інсталятор для завантаження доступний лише у Windows-версії менеджера.",
             },
         )
-    async with _installer_lock:
-        path, version = await _verified_release_file(request, WIN_INSTALLER_NAME)
+    async with _update_lock:
+        path, version, entry = await _verified_release_file(request, WIN_INSTALLER_NAME)
+        # Served from the very handle that was hashed: a file swapped under
+        # the name afterwards does not change what the person gets.
+        try:
+            handle = await release_download.open_verified(path, entry, WIN_INSTALLER_NAME)
+        except ReleaseRejected as e:
+            raise _not_verified(WIN_INSTALLER_NAME, e) from None
     logger.info("verified installer of version %s offered for download", version)
-    return FileResponse(path, media_type="application/octet-stream", filename=WIN_INSTALLER_NAME)
+    return StreamingResponse(
+        _stream_and_close(handle),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{WIN_INSTALLER_NAME}"',
+            "Content-Length": str(entry["size"]),
+        },
+    )
 
 
 # BH-150 — видалення мак-збірки.

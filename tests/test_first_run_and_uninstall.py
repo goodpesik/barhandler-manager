@@ -262,10 +262,8 @@ async def test_mac_update_message_does_not_promise_a_restart(monkeypatch, tmp_pa
     monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
     monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
 
-    async def _verified(_request, name):
-        return tmp_path / name, "3.0.0"
-
-    monkeypatch.setattr(system_routes, "_verified_release_file", _verified)
+    from tests._release_signing import verified_stub
+    monkeypatch.setattr(system_routes, "_verified_release_file", verified_stub(tmp_path))
     monkeypatch.setattr(
         system_routes.subprocess, "Popen",
         # BH-174 — `poll()` теж: маршрут питає код повернення, щоб мовчазна

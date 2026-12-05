@@ -118,6 +118,12 @@ def _installer_route(monkeypatch, tmp_path):
     return lambda: asyncio.run(system_routes.download_installer(_request()))
 
 
+def _body(response) -> bytes:
+    async def read():
+        return b"".join([chunk async for chunk in response.body_iterator])
+    return asyncio.run(read())
+
+
 def test_an_installer_that_does_not_match_the_manifest_is_never_served(monkeypatch, tmp_path):
     get = _installer_route(monkeypatch, tmp_path)
     serve_release(
@@ -142,7 +148,8 @@ def test_a_changed_cached_installer_is_checked_again_and_replaced(monkeypatch, t
     response = get()
 
     assert downloaded == [system_routes.WIN_INSTALLER_NAME]
-    assert response.path == cached and cached.read_bytes() == _INSTALLER
+    assert cached.read_bytes() == _INSTALLER
+    assert _body(response) == _INSTALLER
 
 
 def test_a_download_larger_than_the_manifest_size_is_cut_off(tmp_path):
@@ -154,7 +161,69 @@ def test_a_download_larger_than_the_manifest_size_is_cut_off(tmp_path):
             yield b"x" * 10
 
     dest = tmp_path / "device-handler-setup.exe.part"
-    asyncio.run(write_capped(chunks(), dest, 30))
+    with dest.open("wb") as out:
+        asyncio.run(write_capped(chunks(), out, 30))
     assert dest.stat().st_size == 30
-    with pytest.raises(ReleaseRejected):
-        asyncio.run(write_capped(chunks(), dest, 29))
+    with dest.open("wb") as out, pytest.raises(ReleaseRejected):
+        asyncio.run(write_capped(chunks(), out, 29))
+
+
+def _manifest_for(name: str, body: bytes) -> dict:
+    import hashlib
+    entry = {"path": f"releases/3.0.0/{name}", "size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+    return {"version": "3.0.0", "files": {name: entry}}
+
+
+def test_a_second_download_cannot_touch_the_bytes_the_first_one_verified(monkeypatch, tmp_path):
+    """Two downloads of the same file at once: the second one starts between
+    the first one's check and its rename, and is served tampered bytes. The
+    first must still store exactly the bytes it checked."""
+    from src.release_verify import ReleaseRejected
+    from src.services import release_download
+
+    name = system_routes.WIN_INSTALLER_NAME
+    manifest = _manifest_for(name, _INSTALLER)
+    folder = tmp_path / "updates"
+    bodies = iter([_INSTALLER, b"MZ tampered bytes!!!!!!!!!!"])
+
+    async def download(_url, out, _max_bytes):
+        out.write(next(bodies))
+
+    real_verify = release_download._verify_written
+    second: list = []
+
+    async def verify_then_race(out, entry, label):
+        await real_verify(out, entry, label)
+        if not second:
+            second.append("started")
+            with pytest.raises(ReleaseRejected):
+                await release_download.verified_file(manifest, name, folder)
+
+    monkeypatch.setattr(release_download, "download", download)
+    monkeypatch.setattr(release_download, "_verify_written", verify_then_race)
+
+    target = asyncio.run(release_download.verified_file(manifest, name, folder))
+
+    assert second == ["started"]
+    assert target.read_bytes() == _INSTALLER
+    assert sorted(p.name for p in folder.iterdir()) == [name], "a part file was left behind"
+
+
+def test_a_cached_file_that_is_a_link_is_never_used(monkeypatch, tmp_path):
+    """A link planted under the cached name would let whoever owns its target
+    swap the file after the check; it is replaced by a real downloaded file."""
+    from src.services import release_download
+
+    name = system_routes.WIN_INSTALLER_NAME
+    elsewhere = tmp_path / "elsewhere.exe"
+    elsewhere.write_bytes(_INSTALLER)
+    folder = tmp_path / "updates"
+    folder.mkdir()
+    (folder / name).symlink_to(elsewhere)
+    downloaded = serve_release(monkeypatch, {name: _INSTALLER})
+
+    target = asyncio.run(release_download.verified_file(_manifest_for(name, _INSTALLER), name, folder))
+
+    assert downloaded == [name]
+    assert not target.is_symlink() and target.read_bytes() == _INSTALLER
+    assert elsewhere.read_bytes() == _INSTALLER
