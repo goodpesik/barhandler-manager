@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -972,7 +972,7 @@ async def set_uplink(payload: UplinkPayload, request: Request) -> dict:
 
     # Runtime toggle — start or stop the LogUplinkClient in place.
     from src.services.log_uplink import (
-        LogUplinkClient, get_or_create_install_id, set_active,
+        LogUplinkClient, get_or_create_install_id, get_or_create_install_secret, set_active,
     )
     from src.services.diagnostics import make_callback
 
@@ -998,9 +998,11 @@ async def set_uplink(payload: UplinkPayload, request: Request) -> dict:
         })
         client.attach_handler_to_root()
         client.set_diagnostics_callback(make_callback(cfg, state))
+        client.set_token_saver(renewed_token_saver(state))
+        install_secret = get_or_create_install_secret(APP_DIR / "install_secret.txt")
         set_active(client)
         state.uplink = client
-        asyncio.create_task(client.start(install_id, version))
+        asyncio.create_task(client.start(install_id, version, install_secret))
     else:
         # One door, one way to close it. This used to stop the client here by
         # hand, which made the dashboard switch a fourth shutdown path beside
@@ -1095,6 +1097,27 @@ def _token_to_keep(presented: Optional[str], tenant_id: str, saved: dict) -> str
     return ""
 
 
+def _save_uplink_token(state: Any, token: str) -> None:
+    """Store a new uplink token in the live config and in config.yaml;
+    nothing else in the block changes. A failed write leaves both as they
+    were and raises the OSError."""
+    cfg = getattr(state, "config", {})
+    uplink = cfg.setdefault("uplink", {})
+    previous = uplink.get("uplink_token", "")
+    uplink["uplink_token"] = token
+    try:
+        persist_uplink_state(uplink)
+    except OSError:
+        uplink["uplink_token"] = previous
+        raise
+
+
+def renewed_token_saver(state: Any) -> Callable[[str], None]:
+    """PET-1731 — the saver a LogUplinkClient uses for a token the logs
+    server renewed (tokens expire after 30 days and are renewed before that)."""
+    return lambda token: _save_uplink_token(state, token)
+
+
 @router.post("/uplink/token")
 async def set_uplink_token(payload: UplinkTokenPayload, request: Request) -> dict:
     """Replace only the saved uplink token; nothing else in the block changes.
@@ -1103,14 +1126,9 @@ async def set_uplink_token(payload: UplinkTokenPayload, request: Request) -> dic
     the logs server re-checks the connection without a reconnect.
     """
     state = request.app.state
-    cfg = getattr(state, "config", {})
-    uplink = cfg.setdefault("uplink", {})
-    previous = uplink.get("uplink_token", "")
-    uplink["uplink_token"] = payload.uplink_token
     try:
-        persist_uplink_state(uplink)
+        _save_uplink_token(state, payload.uplink_token)
     except OSError as exc:
-        uplink["uplink_token"] = previous
         raise HTTPException(
             status_code=500, detail=f"can't write {_CONFIG_PATH}: {exc}",
         ) from exc

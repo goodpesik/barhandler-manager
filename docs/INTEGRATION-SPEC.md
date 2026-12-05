@@ -75,6 +75,14 @@ says whether one is saved). `POST /system/uplink` without `uplink_token`
 keeps the saved token while the tenant is unchanged and clears it when the
 tenant changed. A running connection sends the new token at once.
 
+The token is valid for 30 days. The manager renews it with the logs server
+while it is connected and saves the new one in `config.yaml`; a token that has
+run out (the machine was off longer than that) is issued again by the steps
+above. On its first run the manager creates a random install secret next to
+`install_id.txt`; the logs server binds the install to it, so the install
+cannot be taken over by another account that knows its `install_id`. The
+secret is never returned by the API.
+
 Windows spooler queue check (`POST /devices/{id}/test-print`, `POST /print/label`):
 the queue state is read before the job is sent. A queue that cannot print is
 refused with HTTP 503 and `detail = {code, message}`; nothing is sent to the

@@ -27,6 +27,7 @@ _SRC = Path(__file__).resolve().parent.parent / "src"
 _RUNTIME_FILES = (
     "config.yaml",
     "install_id.txt",
+    "install_secret.txt",
     "printers.json",
     "terminals.json",
     "bhm.log",

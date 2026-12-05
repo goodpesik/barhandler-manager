@@ -209,8 +209,9 @@ def create_app(config: dict) -> FastAPI:
 
         if uplink_cfg.get("enabled"):
             from src.services.log_uplink import (
-                LogUplinkClient, get_or_create_install_id, set_active,
+                LogUplinkClient, get_or_create_install_id, get_or_create_install_secret, set_active,
             )
+            from src.routes.system import renewed_token_saver
             # BH-158 — робочі дані живуть в APP_DIR. Відносний до `__file__`
             # шлях у замороженій збірці вказує в `_MEIPASS`, який стирають на
             # кожному запуску: install_id народжувався б новий щоразу, і
@@ -222,9 +223,12 @@ def create_app(config: dict) -> FastAPI:
             uplink.attach_handler_to_root()
             from src.services.diagnostics import make_callback
             uplink.set_diagnostics_callback(make_callback(config, app.state))
+            # PET-1731 — the logs server renews the token over the socket.
+            uplink.set_token_saver(renewed_token_saver(app.state))
+            install_secret = get_or_create_install_secret(APP_DIR / "install_secret.txt")
             set_active(uplink)
             app.state.uplink = uplink
-            asyncio.create_task(uplink.start(install_id, version))
+            asyncio.create_task(uplink.start(install_id, version, install_secret))
 
         uplink_watch = asyncio.create_task(watch(app.state, config))
 

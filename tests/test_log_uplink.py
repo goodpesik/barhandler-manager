@@ -110,6 +110,8 @@ def _client_with(sio):
     c._log = logging.getLogger("uplink-test")
     c._handler = None
     c._install_id = "i"
+    c._install_secret = ""
+    c._token_saver = None
     c._version = "0"
     c._tasks = set()
     c._diagnostics_cb = None
@@ -636,3 +638,70 @@ async def test_a_new_token_is_sent_at_once_on_a_live_connection_only():
     await c.update_token("tok-3")
     assert sio.sent == []
     assert c._cfg["uplink_token"] == "tok-3"
+
+
+# PET-1731 — the install secret binds the install_id to this machine on the
+# logs server, and the logs server renews the (now expiring) token over the
+# socket.
+
+
+@pytest.mark.asyncio
+async def test_handshake_carries_the_install_secret_only_when_there_is_one():
+    sio = _NamespaceDropClient(namespaces={"/managers": "sid"}, fail=False)
+    c = _client_with(sio)
+    c._install_secret = "s" * 43
+    await c._on_connect()
+    assert sio.sent[0][1]["install_secret"] == "s" * 43
+
+    c._install_secret = ""
+    sio.sent.clear()
+    await c._on_connect()
+    assert "install_secret" not in sio.sent[0][1]
+
+
+@pytest.mark.asyncio
+async def test_a_renewed_token_replaces_the_old_one_and_is_saved():
+    c = _client_with(_NamespaceDropClient(namespaces={"/managers": "sid"}, fail=False))
+    c._cfg["uplink_token"] = "old"
+    saved = []
+    c._token_saver = saved.append
+    await c._on_uplink_token({"uplink_token": "v2-0a1b2c3d-1800000000-" + "m" * 43, "expires_at": "2027-01-04T00:00:00.000Z"})
+    assert c._cfg["uplink_token"] == "v2-0a1b2c3d-1800000000-" + "m" * 43
+    assert saved == [c._cfg["uplink_token"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", [{"uplink_token": 'a"b\nuplink: x'}, {"uplink_token": ""}, {"uplink_token": 5}, "v2-x", None])
+async def test_a_malformed_renewed_token_is_ignored(data):
+    c = _client_with(_NamespaceDropClient(namespaces={"/managers": "sid"}, fail=False))
+    c._cfg["uplink_token"] = "old"
+    saved = []
+    c._token_saver = saved.append
+    await c._on_uplink_token(data)
+    assert c._cfg["uplink_token"] == "old"
+    assert saved == []
+
+
+@pytest.mark.asyncio
+async def test_a_renewed_token_that_cannot_be_saved_is_still_used(caplog):
+    c = _client_with(_NamespaceDropClient(namespaces={"/managers": "sid"}, fail=False))
+
+    def failing(_token):
+        raise OSError("read-only")
+
+    c._token_saver = failing
+    await c._on_uplink_token({"uplink_token": "new"})
+    assert c._cfg["uplink_token"] == "new"
+    assert any("saving it failed" in r.message for r in caplog.records)
+
+
+def test_the_install_secret_is_born_once_and_kept(tmp_path):
+    from src.services.log_uplink import get_or_create_install_secret
+
+    path = tmp_path / "install_secret.txt"
+    first = get_or_create_install_secret(path)
+    assert len(first) == 43
+    assert get_or_create_install_secret(path) == first
+    path.write_text("short", encoding="utf-8")
+    replaced = get_or_create_install_secret(path)
+    assert replaced != "short" and len(replaced) == 43
