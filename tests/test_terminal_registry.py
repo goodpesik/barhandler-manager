@@ -1267,7 +1267,7 @@ def test_acknowledging_clears_the_kept_change_once(tmp_path: Path) -> None:
 
 def test_a_second_change_before_acknowledging_is_added_not_replaced(tmp_path: Path) -> None:
     """A -> B then B -> C reads A -> C, so the first move stays visible;
-    a field back where it started is left out."""
+    a field back where it started stays listed."""
     registry = TerminalRegistry(path=tmp_path / "terminals.json")
     registry.remember_descriptors([_descriptor()])
     registry.register(TerminalRegistrationRequest(id="abc123", default_merchant_id="M1"))
@@ -1279,6 +1279,27 @@ def test_a_second_change_before_acknowledging_is_added_not_replaced(tmp_path: Pa
 
     assert [c.model_dump(by_alias=True) for c in reg.registered_again.changes] == [
         {"field": "address", "from": "10.0.0.42:3000", "to": "10.0.0.99:3000"},
+        {"field": "default_merchant_id", "from": "M1", "to": "M1"},
+    ]
+
+
+def test_an_address_changed_and_changed_back_before_acknowledging_stays_noted(
+    tmp_path: Path,
+) -> None:
+    """A -> B -> A: card payments went to B for a while, so the note stays
+    until acknowledged instead of disappearing."""
+    registry = TerminalRegistry(path=tmp_path / "terminals.json")
+    registry.remember_descriptors([_descriptor()])
+    registry.register(TerminalRegistrationRequest(id="abc123"))
+    registry.remember_descriptors([_descriptor(host="10.0.0.77")])
+    registry.register(TerminalRegistrationRequest(id="abc123"))
+    registry.remember_descriptors([_descriptor()])
+
+    reg = registry.register(TerminalRegistrationRequest(id="abc123"))
+
+    assert reg.registered_again is not None
+    assert [c.model_dump(by_alias=True) for c in reg.registered_again.changes] == [
+        {"field": "address", "from": "10.0.0.42:3000", "to": "10.0.0.42:3000"},
     ]
 
 
