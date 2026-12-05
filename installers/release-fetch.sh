@@ -40,13 +40,19 @@ release_download() {
 # fetch_verified NAME DIR: DIR/NAME of the current release, only after it
 # passed the verifier. Uses RELEASE_VERIFY (the verifier command, an array)
 # and RELEASE_FLOOR (installed version, or empty: an older release is
-# refused, the same one may be reinstalled). Non-zero = nothing to use.
+# refused, the same one may be reinstalled). BHM_MIN_SEQUENCE, set by the
+# manager when it starts an update, is the last manifest sequence it
+# accepted: an older signed manifest is refused too. Non-zero = nothing to use.
 fetch_verified() {
     local name="$1" dir="$2" version
     local floor=()
     if [ -n "${RELEASE_FLOOR:-}" ]; then
         floor=(--not-older-than "$RELEASE_FLOOR")
     fi
+    case "${BHM_MIN_SEQUENCE:-}" in
+        '' | *[!0-9]*) ;;
+        *) floor+=(--min-sequence "$BHM_MIN_SEQUENCE") ;;
+    esac
     if ! release_download "$RELEASE_BASE/$RELEASE_CHANNEL/manifest.json" "$dir/manifest.json" \
         || ! release_download "$RELEASE_BASE/$RELEASE_CHANNEL/manifest.json.sig" "$dir/manifest.json.sig"; then
         echo "release manifest could not be downloaded from $RELEASE_BASE" >&2
@@ -88,7 +94,13 @@ write_update_helper() {
         cat <<'BHM_UPDATE_BODY'
 RELEASE_VERIFY=("$INSTALL_DIR/.venv/bin/python" -I "$INSTALL_DIR/src/release_verify.py")
 RELEASE_FLOOR="$(tr -d '[:space:]' < "$INSTALL_DIR/VERSION" 2>/dev/null || true)"
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/bhm-update.XXXXXX")" || exit 1
+# Temp folder: TMPDIR, then Termux's $PREFIX/tmp (Termux has no /tmp and
+# the service context may have no TMPDIR), then /tmp, then the app folder.
+TMP_ROOT="${TMPDIR:-}"
+[ -d "$TMP_ROOT" ] || TMP_ROOT="${PREFIX:+$PREFIX/tmp}"
+[ -d "$TMP_ROOT" ] || TMP_ROOT=/tmp
+[ -d "$TMP_ROOT" ] || TMP_ROOT="$INSTALL_DIR"
+TMP="$(mktemp -d "$TMP_ROOT/bhm-update.XXXXXX")" || exit 1
 trap 'rm -rf "$TMP"' EXIT
 if ! fetch_verified "$INSTALLER" "$TMP"; then
     echo "✗ update: no verified installer (reason above) — nothing changed" >&2

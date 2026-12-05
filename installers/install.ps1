@@ -10,9 +10,9 @@
     without touching config.yaml or printers.json.
 
     Behavior:
-        not installed         → full install + start
-        installed + running   → no-op (use -Force to upgrade)
-        installed + stopped   → restart the service
+        not installed         -> full install + start
+        installed + running   -> no-op (use -Force to upgrade)
+        installed + stopped   -> restart the service
 
     After a successful install, start.ps1 / stop.ps1 / status.ps1
     land in the install dir for manual control alongside the
@@ -22,7 +22,7 @@
     USB driver requirement: ESC/POS printers on Windows need a
     libusb-compatible driver bound to the printer's USB interface.
     Use Zadig (https://zadig.akeo.ie) to install the WinUSB driver
-    against your printer's "USB Printing Support" interface — Windows'
+    against your printer's "USB Printing Support" interface - Windows'
     own USBPRINT driver isn't libusb-compatible and pyusb can't reach
     it.
 
@@ -34,20 +34,20 @@ param([switch]$Force)
 
 $ErrorActionPreference = 'Stop'
 
-# Console output must be UTF-8 or the box-drawing characters and arrows
-# in the final report show up as â®/â°/â garbage. PowerShell 5.1 ships
-# with $OutputEncoding = ASCII and [Console]::OutputEncoding tied to the
-# OEM codepage (cp866/cp1252) by default; force both to UTF-8 for this
-# session. chcp covers external commands (winget, python) printing into
-# our stream — without it the codepage swap only catches PowerShell's
-# own Write-Host.
+# This file is pure ASCII (scripts/stage_installers.py refuses anything
+# else): it is served without BOM and may run as a file, which Windows
+# PowerShell 5.1 reads in the ANSI code page. Console output is still set
+# to UTF-8 for what external commands (winget, python, pip) print and for
+# non-ASCII paths (user name). PowerShell 5.1 ships with $OutputEncoding =
+# ASCII and [Console]::OutputEncoding tied to the OEM codepage; chcp covers
+# external commands printing into our stream.
 try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
     $OutputEncoding = [System.Text.Encoding]::UTF8
     & chcp.com 65001 | Out-Null
 } catch {
-    # Older terminals (legacy conhost on Server Core) can refuse — non-fatal,
-    # just means the final box may render as ASCII garbage.
+    # Older terminals (legacy conhost on Server Core) can refuse - non-fatal,
+    # only non-ASCII paths may then print garbled.
 }
 
 $InstallDir   = Join-Path $env:USERPROFILE '.barhandler-manager'
@@ -65,9 +65,9 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-function Write-Step($msg) { Write-Host "▸ $msg" -ForegroundColor Cyan }
-function Write-Warn($msg) { Write-Host "⚠ $msg" -ForegroundColor Yellow }
-function Die($msg)        { Write-Host "✗ $msg" -ForegroundColor Red; exit 1 }
+function Write-Step($msg) { Write-Host "> $msg" -ForegroundColor Cyan }
+function Write-Warn($msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
+function Die($msg)        { Write-Host "[x] $msg" -ForegroundColor Red; exit 1 }
 
 # --- verified release download ---------------------------------------
 # Rule: nothing downloaded is unpacked or run before the verifier accepted
@@ -95,7 +95,10 @@ function Write-ReleaseVerifier([string]$Dir) {
 # verifier; $null otherwise (the reason is on the console / in update.log).
 # Verify = the verifier command (python, its arguments). Floor = installed
 # version or '': an older release is refused, the same one may be reinstalled.
-# Copied into update.ps1 as is, so it uses nothing but its parameters.
+# BHM_MIN_SEQUENCE (set by the manager when it starts an update) = the last
+# manifest sequence it accepted: an older signed manifest is refused too.
+# Copied into update.ps1 as is, so it uses nothing but its parameters and
+# that variable.
 function Get-VerifiedRelease {
     param([string[]]$Verify, [string]$Base, [string]$Channel, [string]$Name, [string]$Dir, [string]$Floor)
     # The verifier logs to stderr; under 'Stop' Windows PowerShell 5.1 turns
@@ -105,6 +108,7 @@ function Get-VerifiedRelease {
     $pyArgs = @($Verify | Select-Object -Skip 1)
     $floorArgs = @()
     if ($Floor) { $floorArgs = @('--not-older-than', $Floor) }
+    if ("$env:BHM_MIN_SEQUENCE" -match '^[0-9]{1,18}$') { $floorArgs += @('--min-sequence', "$env:BHM_MIN_SEQUENCE") }
     $manifest = Join-Path $Dir 'manifest.json'
     $sig = Join-Path $Dir 'manifest.json.sig'
     try {
@@ -148,10 +152,10 @@ function Test-Installed {
 if ((Test-Installed) -and (-not $Force)) {
     if (Test-Running) {
         Write-Step "barhandler-manager is already installed and running at http://localhost:9999"
-        Write-Step "    → re-run with -Force to upgrade to the latest release"
+        Write-Step "    -> re-run with -Force to upgrade to the latest release"
         exit 0
     } else {
-        Write-Step "installed but not running — starting it"
+        Write-Step "installed but not running - starting it"
         Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         exit 0
     }
@@ -162,9 +166,9 @@ function Get-PythonExe {
     foreach ($name in 'python3.11', 'python3.12', 'python3.13', 'python3', 'python') {
         $cmd = Get-Command $name -ErrorAction SilentlyContinue
         if (-not $cmd) { continue }
-        # Skip Microsoft Store app-execution-alias stubs — they live in
+        # Skip Microsoft Store app-execution-alias stubs - they live in
         # %LOCALAPPDATA%\Microsoft\WindowsApps and only exist to nag the
-        # user to install Python from the Store ("Python was not found…").
+        # user to install Python from the Store ("Python was not found...").
         # Invoking them dumps that message to stderr and exits non-zero.
         if ($cmd.Source -like '*\WindowsApps\*') { continue }
         $ver = & $cmd.Source --version 2>$null
@@ -177,7 +181,7 @@ function Get-PythonExe {
 
 $python = Get-PythonExe
 if (-not $python) {
-    Write-Step "Python 3.11+ not found — installing via winget"
+    Write-Step "Python 3.11+ not found - installing via winget"
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
         Die "winget not available. Install Python 3.11+ from python.org and re-run."
     }
@@ -210,7 +214,7 @@ $ZipPath = Get-VerifiedRelease -Verify $Verify -Base $ReleaseBase -Channel $Rele
     -Name 'barhandler-manager.zip' -Dir $Tmp -Floor $Floor
 if (-not $ZipPath) {
     Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
-    Die "the release could not be verified (reason above) — nothing was installed or changed"
+    Die "the release could not be verified (reason above) - nothing was installed or changed"
 }
 Expand-Archive -Path $ZipPath -DestinationPath $SrcRoot -Force
 
@@ -224,9 +228,9 @@ foreach ($keep in 'config.yaml', 'printers.json', 'terminals.json') {
 # On an upgrade the old pythonw is still running and holding port 9999.
 # If we don't stop it: (a) Copy-Item below can fail on locked modules,
 # and (b) the freshly-started task can't bind 9999, exits, and the OLD
-# code keeps serving — the update silently does nothing.
+# code keeps serving - the update silently does nothing.
 #
-# Kill the python PROCESS by PID (matched on our own main.py) — NOT
+# Kill the python PROCESS by PID (matched on our own main.py) - NOT
 # Stop-ScheduledTask. When the update is triggered from the dashboard
 # this very script runs (via update.ps1) as a descendant of the
 # manager's Scheduled Task; Stop-ScheduledTask tree-kills the task and
@@ -238,11 +242,11 @@ try {
     foreach ($p in $procs) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
-    # PET-971 — the offline service the manager runs (Node, its own name).
+    # PET-971 - the offline service the manager runs (Node, its own name).
     Stop-Process -Name "device-handler-offline" -Force -ErrorAction SilentlyContinue
 } catch {}
 # Wait for port 9999 to actually free (health stops answering) before we
-# start the new one — up to ~15s for uvicorn's graceful shutdown.
+# start the new one - up to ~15s for uvicorn's graceful shutdown.
 foreach ($i in 1..15) {
     if (-not (Test-Running)) { break }
     Start-Sleep -Seconds 1
@@ -262,7 +266,7 @@ foreach ($keep in 'config.yaml', 'printers.json', 'terminals.json') {
 
 # Seed the default config.yaml on a fresh install. It's excluded from the
 # copy above to protect an existing user config on upgrades, but a
-# first-time install has no backup to restore — without this the manager
+# first-time install has no backup to restore - without this the manager
 # crashes at startup with FileNotFoundError: config.yaml and the service
 # never comes up. printers.json / terminals.json aren't shipped (the app
 # creates them at runtime), so only config.yaml needs seeding.
@@ -312,7 +316,7 @@ $Settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit (New-TimeSpan -Days 365)
 $Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive
 
-# Stop the task first — a *running* task can't be unregistered, and then
+# Stop the task first - a *running* task can't be unregistered, and then
 # Register below hits 0x800700b7 (ERROR_ALREADY_EXISTS) on upgrade. Both the
 # Stop and Unregister are best-effort; -Force on Register is the real
 # guarantee that an existing task is overwritten rather than erroring.
@@ -335,31 +339,31 @@ $StartPs1 = @"
 try {
     `$r = Invoke-WebRequest -Uri 'http://localhost:9999/health' -UseBasicParsing -TimeoutSec 1
     if (`$r.StatusCode -eq 200) {
-        Write-Host '✓ already running at http://localhost:9999' -ForegroundColor Green
+        Write-Host '[ok] already running at http://localhost:9999' -ForegroundColor Green
         exit 0
     }
 } catch {}
-Write-Host '▸ starting Handler Device Manager' -ForegroundColor Cyan
+Write-Host '> starting Handler Device Manager' -ForegroundColor Cyan
 Start-ScheduledTask -TaskName '$TaskName'
 Start-Sleep -Seconds 2
 try {
     `$r = Invoke-WebRequest -Uri 'http://localhost:9999/health' -UseBasicParsing -TimeoutSec 2
-    Write-Host '✓ running at http://localhost:9999' -ForegroundColor Green
+    Write-Host '[ok] running at http://localhost:9999' -ForegroundColor Green
 } catch {
-    Write-Host '⚠ didn''t answer within 2s' -ForegroundColor Yellow
+    Write-Host '[!] didn''t answer within 2s' -ForegroundColor Yellow
 }
 "@
 $StopPs1 = @"
-Write-Host '▸ stopping Handler Device Manager' -ForegroundColor Cyan
+Write-Host '> stopping Handler Device Manager' -ForegroundColor Cyan
 Stop-ScheduledTask -TaskName '$TaskName'
 "@
 $StatusPs1 = @"
 try {
     `$r = Invoke-WebRequest -Uri 'http://localhost:9999/health' -UseBasicParsing -TimeoutSec 1
     `$r.Content
-    Write-Host '`n✓ running' -ForegroundColor Green
+    Write-Host '`n[ok] running' -ForegroundColor Green
 } catch {
-    Write-Host '✗ not reachable on http://localhost:9999' -ForegroundColor Red
+    Write-Host '[x] not reachable on http://localhost:9999' -ForegroundColor Red
 }
 "@
 # update.ps1: downloads install.ps1, verifies it with THIS install's own
@@ -388,14 +392,14 @@ $file = Get-VerifiedRelease -Verify $Verify -Base $ReleaseBase -Channel $Release
     -Name 'install.ps1' -Dir $Tmp -Floor $Floor
 if (-not $file) {
     Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host '✗ update: no verified installer (reason above) — nothing changed' -ForegroundColor Red
+    Write-Host '[x] update: no verified installer (reason above) - nothing changed' -ForegroundColor Red
     exit 1
 }
-# Run the verified bytes as UTF-8 text: as a file without BOM, Windows
-# PowerShell 5.1 would read it in the ANSI code page.
-$code = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($file))
+# Run the verified bytes as UTF-8 text, the same expression the manager
+# uses (_ps_run_as_utf8 in src/routes/system.py): as a file without BOM,
+# Windows PowerShell 5.1 would read it in the ANSI code page.
+$code = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($file)).TrimStart([char]0xFEFF)
 Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
-if ($code.Length -gt 0 -and $code[0] -eq [char]0xFEFF) { $code = $code.Substring(1) }
 & ([scriptblock]::Create($code)) -Force
 '@
 $GetVerifiedReleaseText = "function Get-VerifiedRelease {`n" + ${function:Get-VerifiedRelease}.ToString() + "`n}"
@@ -404,11 +408,11 @@ $UpdatePs1 = $UpdatePs1.Replace('__RELEASE_CHANNEL__', $ReleaseChannel)
 $UpdatePs1 = $UpdatePs1.Replace('__RELEASE_BASE__', $ReleaseDefaultBase)
 $UpdatePs1 = $UpdatePs1.Replace('__GET_VERIFIED_RELEASE__', $GetVerifiedReleaseText)
 
-# Write the .ps1 helpers as UTF-8 *with BOM*. These contain non-ASCII
-# glyphs (✓ ▸ ⚠ ✗); Windows PowerShell 5.1 reads a BOM-less script using
-# the system ANSI codepage (cp1251/cp1252), which mangles those bytes and
-# breaks parsing when the .cmd wrappers launch them via `powershell -File`.
-# The BOM forces the parser to treat them as UTF-8. (`Set-Content
+# Write the .ps1 helpers as UTF-8 *with BOM*. Their text is ASCII, but the
+# install path put into them may not be (user name); Windows PowerShell 5.1
+# reads a BOM-less script using the system ANSI codepage (cp1251/cp1252),
+# which mangles those bytes when the .cmd wrappers launch them via
+# `powershell -File`. The BOM forces the parser to treat them as UTF-8. (`Set-Content
 # -Encoding UTF8` emits a BOM on PS 5.1.)
 Set-Content -Path (Join-Path $InstallDir 'start.ps1')  -Value $StartPs1  -Encoding UTF8
 Set-Content -Path (Join-Path $InstallDir 'stop.ps1')   -Value $StopPs1   -Encoding UTF8
@@ -416,7 +420,7 @@ Set-Content -Path (Join-Path $InstallDir 'status.ps1') -Value $StatusPs1 -Encodi
 Set-Content -Path (Join-Path $InstallDir 'update.ps1') -Value $UpdatePs1 -Encoding UTF8
 
 # .cmd wrappers so double-click works without changing execution policy.
-# Keep these ASCII (no BOM) — a UTF-8 BOM at the top of a .cmd makes
+# Keep these ASCII (no BOM) - a UTF-8 BOM at the top of a .cmd makes
 # cmd.exe choke on the first `@powershell` line.
 Set-Content -Path (Join-Path $InstallDir 'start.cmd') -Value "@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0start.ps1`"" -Encoding Ascii
 Set-Content -Path (Join-Path $InstallDir 'stop.cmd')  -Value "@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0stop.ps1`"" -Encoding Ascii
@@ -425,7 +429,7 @@ Set-Content -Path (Join-Path $InstallDir 'update.cmd') -Value "@powershell -NoPr
 
 # --- smoke test -------------------------------------------------------
 # Cold start imports fastapi/uvicorn/pydantic/zeroconf/aiohttp before the
-# port opens — that's well over 3s on a fresh box, so a single 3s check
+# port opens - that's well over 3s on a fresh box, so a single 3s check
 # false-alarms on a perfectly good install. Poll up to ~30s instead.
 #
 # Match the running version against the VERSION file we just copied in.
@@ -452,30 +456,30 @@ foreach ($i in 1..30) {
     Start-Sleep -Seconds 1
 }
 if ($up) {
-    Write-Step "✓ manager v$ExpectedVersion is up at http://localhost:9999"
+    Write-Step "[ok] manager v$ExpectedVersion is up at http://localhost:9999"
 } else {
-    Write-Warn "manager didn't come up on v$ExpectedVersion within 30s — check $InstallDir\bhm.log"
+    Write-Warn "manager didn't come up on v$ExpectedVersion within 30s - check $InstallDir\bhm.log"
 }
 
 Write-Host @"
 
-╭──────────────────────────────────────────────────────────────╮
-│  Installed under: $InstallDir
-│  Helpers (double-click .cmd or run .ps1):
-│   $InstallDir\start.cmd
-│   $InstallDir\stop.cmd
-│   $InstallDir\status.cmd
-│   $InstallDir\update.cmd    ← fetches the latest release
-│
-│  USB driver:
-│   ESC/POS USB printers need libusb-compatible drivers on
-│   Windows. Use Zadig (https://zadig.akeo.ie) to bind WinUSB
-│   to your printer's 'USB Printing Support' interface — the
-│   stock USBPRINT driver isn't libusb-compatible.
-│
-│  Next steps:
-│   1. Open your POS web app
-│   2. Settings → Integrations → "Use device manager" → toggle ON
-│   3. Click "Discover printers"
-╰──────────────────────────────────────────────────────────────╯
++--------------------------------------------------------------+
+|  Installed under: $InstallDir
+|  Helpers (double-click .cmd or run .ps1):
+|   $InstallDir\start.cmd
+|   $InstallDir\stop.cmd
+|   $InstallDir\status.cmd
+|   $InstallDir\update.cmd    <- fetches the latest release
+|
+|  USB driver:
+|   ESC/POS USB printers need libusb-compatible drivers on
+|   Windows. Use Zadig (https://zadig.akeo.ie) to bind WinUSB
+|   to your printer's 'USB Printing Support' interface - the
+|   stock USBPRINT driver isn't libusb-compatible.
+|
+|  Next steps:
+|   1. Open your POS web app
+|   2. Settings -> Integrations -> "Use device manager" -> toggle ON
+|   3. Click "Discover printers"
++--------------------------------------------------------------+
 "@

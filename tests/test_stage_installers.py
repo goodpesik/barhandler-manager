@@ -80,12 +80,9 @@ def test_staged_installers_embed_the_shipped_verifier_and_keys_byte_for_byte(tmp
     assert embedded["keys"] + "\n" == KEYS
 
 
-@pytest.mark.parametrize("tampered", [False, True])
-def test_installer_hands_on_only_an_archive_that_matches_the_signed_manifest(tmp_path, tampered):
-    key = Key()
-    archive = b"release archive bytes"
-    base = _serve(tmp_path / "srv", key, {"barhandler-manager.tar.gz": archive},
-                  {"barhandler-manager.tar.gz": b"release archive bytez" if tampered else archive})
+def _fetch(tmp_path: Path, key: Key, base: str, **env) -> tuple[subprocess.CompletedProcess, Path]:
+    """Run the staged fetch_verified for the archive as an installer does;
+    returns the run and the archive path it would hand on."""
     work = tmp_path / "work"
     work.mkdir()
     done = _bash(
@@ -96,10 +93,104 @@ RELEASE_VERIFY=('{sys.executable}' -I '{work}/verify/release_verify.py' --keys '
 RELEASE_FLOOR=""
 fetch_verified barhandler-manager.tar.gz '{work}'
 """,
-        BHM_DOWNLOADS_BASE=base,
+        BHM_DOWNLOADS_BASE=base, **env,
     )
+    return done, work / "barhandler-manager.tar.gz"
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_installer_hands_on_only_an_archive_that_matches_the_signed_manifest(tmp_path, tampered):
+    key = Key()
+    archive = b"release archive bytes"
+    base = _serve(tmp_path / "srv", key, {"barhandler-manager.tar.gz": archive},
+                  {"barhandler-manager.tar.gz": b"release archive bytez" if tampered else archive})
+    done, got = _fetch(tmp_path, key, base)
     assert (done.returncode == 0) is not tampered, done.stderr
-    assert (work / "barhandler-manager.tar.gz").exists() is not tampered
+    assert got.exists() is not tampered
+
+
+@pytest.mark.parametrize("tamper", ["manifest", "signature"])
+def test_a_tampered_manifest_or_signature_downloads_and_hands_on_nothing(tmp_path, tamper):
+    key = Key()
+    archive = b"release archive bytes"
+    base = _serve(tmp_path / "srv", key, {"barhandler-manager.tar.gz": archive},
+                  {"barhandler-manager.tar.gz": archive})
+    stable = tmp_path / "srv" / "stable"
+    manifest = (stable / "manifest.json").read_bytes()
+    if tamper == "manifest":
+        (stable / "manifest.json").write_bytes(manifest.replace(b'"sequence": 100', b'"sequence": 900'))
+    else:
+        # Same key id, signed by a key that is not the trusted one.
+        (stable / "manifest.json.sig").write_bytes(Key().sig_doc(manifest))
+    done, got = _fetch(tmp_path, key, base)
+    assert done.returncode != 0
+    assert not got.exists()
+
+
+@pytest.mark.parametrize("min_sequence,accepted", [("100", True), ("101", False), ("", True)])
+def test_the_sequence_floor_from_the_manager_is_enforced(tmp_path, min_sequence, accepted):
+    """The served manifest has sequence 100; BHM_MIN_SEQUENCE is the last
+    one the manager accepted."""
+    key = Key()
+    archive = b"release archive bytes"
+    base = _serve(tmp_path / "srv", key, {"barhandler-manager.tar.gz": archive},
+                  {"barhandler-manager.tar.gz": archive})
+    done, got = _fetch(tmp_path, key, base, BHM_MIN_SEQUENCE=min_sequence)
+    assert (done.returncode == 0) is accepted, done.stderr
+    assert got.exists() is accepted
+
+
+def test_an_unstaged_installer_verifies_nothing(tmp_path):
+    """The installers in git hold the marker where the verifier goes; run as
+    the verifier, it refuses even a validly signed manifest."""
+    ps1 = (REPO / "installers" / "install.ps1").read_text(encoding="utf-8")
+    fetch = (REPO / "installers" / "release-fetch.sh").read_text(encoding="utf-8")
+    unstaged = dict(re.findall(r"\$(verifier|keys) = @'\n(.*?)\n'@", ps1, re.DOTALL))["verifier"]
+    assert unstaged == "@@RELEASE_VERIFY_PY@@"
+    assert "<<'BHM_RELEASE_VERIFY_PY'\n@@RELEASE_VERIFY_PY@@\nBHM_RELEASE_VERIFY_PY" in fetch
+    key = Key()
+    m = manifest_bytes()
+    (tmp_path / "manifest.json").write_bytes(m)
+    (tmp_path / "manifest.json.sig").write_bytes(key.sig_doc(m))
+    (tmp_path / "release_keys.py").write_text(f"TRUSTED_KEYS = {key.table()!r}\n", encoding="utf-8")
+    (tmp_path / "release_verify.py").write_text(unstaged + "\n", encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "-I", str(tmp_path / "release_verify.py"), "--manifest", str(tmp_path / "manifest.json"),
+         "--sig", str(tmp_path / "manifest.json.sig"), "--keys", str(tmp_path / "release_keys.py")],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode != 0
+    assert done.stdout == ""
+
+
+def test_staged_powershell_installer_is_pure_ascii_and_non_ascii_is_refused(tmp_path):
+    """install.ps1 is served without BOM and may run as a file under Windows
+    PowerShell 5.1 (ANSI code page); the update.ps1 it writes is its text."""
+    stager = _stager()
+    stager.stage(tmp_path)
+    assert (tmp_path / "install.ps1").read_bytes().isascii()
+    ps1 = (REPO / "installers" / "install.ps1").read_text(encoding="utf-8")
+    with pytest.raises(stager.StagingRefused):
+        stager.stage_powershell(ps1.replace("Write-Host", "Write-Host \u2014", 1), VERIFIER, KEYS)
+
+
+def _script_install(tmp_path: Path, key: Key) -> Path:
+    """A script install trusting `key`, with the update.sh the staged
+    installer writes."""
+    install_dir = tmp_path / "inst"
+    (install_dir / "src").mkdir(parents=True)
+    (install_dir / "src" / "release_verify.py").write_text(VERIFIER, encoding="utf-8")
+    (install_dir / "src" / "release_keys.py").write_text(f"TRUSTED_KEYS = {key.table()!r}\n", encoding="utf-8")
+    (install_dir / ".venv" / "bin").mkdir(parents=True)
+    (install_dir / ".venv" / "bin" / "python").symlink_to(sys.executable)
+    made = _bash(
+        _fetch_block(key) + f"""
+INSTALL_DIR='{install_dir}'
+write_update_helper "$INSTALL_DIR/update.sh" install.sh '#!/usr/bin/env bash' /usr/local/bin
+""",
+    )
+    assert made.returncode == 0, made.stderr
+    return install_dir
 
 
 @pytest.mark.parametrize("served_ok,installed,runs", [
@@ -113,20 +204,8 @@ def test_update_helper_runs_only_a_verified_installer(tmp_path, served_ok, insta
     installer = f'#!/bin/bash\necho "$@" > "{ran}"\n'.encode()
     base = _serve(tmp_path / "srv", key, {"install.sh": installer},
                   {"install.sh": installer if served_ok else installer + b"echo tampered\n"})
-    install_dir = tmp_path / "inst"
-    (install_dir / "src").mkdir(parents=True)
-    (install_dir / "src" / "release_verify.py").write_text(VERIFIER, encoding="utf-8")
-    (install_dir / "src" / "release_keys.py").write_text(f"TRUSTED_KEYS = {key.table()!r}\n", encoding="utf-8")
-    (install_dir / ".venv" / "bin").mkdir(parents=True)
-    (install_dir / ".venv" / "bin" / "python").symlink_to(sys.executable)
+    install_dir = _script_install(tmp_path, key)
     (install_dir / "VERSION").write_text(installed + "\n")
-    made = _bash(
-        _fetch_block(key) + f"""
-INSTALL_DIR='{install_dir}'
-write_update_helper "$INSTALL_DIR/update.sh" install.sh '#!/usr/bin/env bash' /usr/local/bin
-""",
-    )
-    assert made.returncode == 0, made.stderr
     done = subprocess.run(
         ["bash", str(install_dir / "update.sh")], capture_output=True, text=True, timeout=60,
         env={"PATH": "/usr/bin:/bin", "BHM_DOWNLOADS_BASE": base, "TMPDIR": str(tmp_path)},
@@ -145,3 +224,21 @@ def test_staging_refuses_a_file_that_would_end_its_here_document_early():
     ps1 = (REPO / "installers" / "install.ps1").read_text(encoding="utf-8")
     with pytest.raises(stager.StagingRefused):
         stager.stage_powershell(ps1, VERIFIER, KEYS + "'@\n")
+
+
+def test_update_helper_finds_a_temp_folder_without_tmpdir(tmp_path):
+    """Termux: no /tmp and, in the service context, no TMPDIR; the helper
+    falls back to $PREFIX/tmp."""
+    key = Key()
+    ran = tmp_path / "ran"
+    installer = f'#!/bin/bash\necho "$0" > "{ran}"\n'.encode()
+    base = _serve(tmp_path / "srv", key, {"install.sh": installer}, {"install.sh": installer})
+    install_dir = _script_install(tmp_path, key)
+    prefix = tmp_path / "usr"
+    (prefix / "tmp").mkdir(parents=True)
+    done = subprocess.run(
+        ["bash", str(install_dir / "update.sh")], capture_output=True, text=True, timeout=60,
+        env={"PATH": "/usr/bin:/bin", "BHM_DOWNLOADS_BASE": base, "PREFIX": str(prefix)},
+    )
+    assert done.returncode == 0, done.stderr
+    assert Path(ran.read_text().strip()).parent.parent == prefix / "tmp"

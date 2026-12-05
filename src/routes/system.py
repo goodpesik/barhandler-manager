@@ -161,7 +161,9 @@ def _win_launcher(body: str) -> str:
     `trigger_update`) — замість `DETACHED_PROCESS`, який консоль і забирав.
     """
     script = _win_script_path()
-    script.write_text(body, encoding="utf-8")
+    # With a BOM: Windows PowerShell 5.1 reads a BOM-less script in the ANSI
+    # code page, and the body holds paths that may be non-ASCII (user name).
+    script.write_text(body, encoding="utf-8-sig")
     inner = (
         f'powershell -NoProfile -ExecutionPolicy Bypass -File "{script}"'
         f' >> "{_UPDATE_LOG}" 2>&1'
@@ -181,6 +183,18 @@ def _win_launcher(body: str) -> str:
 def _ps_quote(path: Path) -> str:
     """A PowerShell single-quoted literal of `path` (a quote is doubled)."""
     return "'" + str(path).replace("'", "''") + "'"
+
+
+def _ps_run_as_utf8(path: Path, *args: str) -> str:
+    """PowerShell that runs script `path` from its UTF-8 text (a leading BOM
+    dropped), the way the installer-written update.ps1 runs the verified
+    install.ps1: run as a file without BOM, Windows PowerShell 5.1 would read
+    it in the ANSI code page."""
+    text = (
+        f"[System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes({_ps_quote(path)}))"
+        ".TrimStart([char]0xFEFF)"
+    )
+    return " ".join([f"& ([scriptblock]::Create({text}))", *args])
 
 
 def _update_payload_name() -> Optional[str]:
@@ -212,7 +226,7 @@ def _build_update_argv(verified: Optional[Path] = None) -> tuple[list[str] | str
         if verified is None:
             inner = f"Start-Sleep -Seconds 2; & {_ps_quote(_INSTALL_DIR / 'update.ps1')}"
         else:
-            inner = f"Start-Sleep -Seconds 2; & {_ps_quote(verified)} -Force"
+            inner = f"Start-Sleep -Seconds 2; {_ps_run_as_utf8(verified, '-Force')}"
         return _win_launcher(inner), inner
 
     if IS_MAC_APP_INSTALL:
@@ -423,6 +437,13 @@ async def _start_update(request: Request) -> dict:
                     + os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 ),
             }
+
+        # The installer and the update helpers refuse a signed manifest with
+        # a lower sequence than the one this manager accepted last.
+        popen_kwargs["env"] = {
+            **popen_kwargs.get("env", os.environ),
+            "BHM_MIN_SEQUENCE": str(_accepted_sequence(request)),
+        }
 
         # BH-174 — на вінді дескриптор лога дитині НЕ віддаємо (вище стоїть
         # DEVNULL, а пише в лог сам `cmd`); цей рядок доти перекривав його

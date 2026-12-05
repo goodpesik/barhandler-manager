@@ -75,6 +75,45 @@ def test_the_powershell_text_stays_ascii():
     assert non_ascii == [], f"не-ASCII у команді PowerShell: {non_ascii}"
 
 
+def test_the_verified_installer_runs_from_its_utf8_text_not_as_a_file():
+    """Without update.ps1 the verified install.ps1 runs as a script block
+    built from its UTF-8 bytes: as a BOM-less file, Windows PowerShell 5.1
+    would read it in the ANSI code page."""
+    _argv, cmd = _win_argv()
+    quoted = system_routes._ps_quote(_VERIFIED_PS1)
+    assert (
+        f"& ([scriptblock]::Create([System.Text.Encoding]::UTF8.GetString("
+        f"[System.IO.File]::ReadAllBytes({quoted})).TrimStart([char]0xFEFF))) -Force"
+    ) in cmd
+    assert f"& {quoted}" not in cmd
+
+
+def test_the_update_process_gets_the_last_accepted_sequence(monkeypatch, tmp_path):
+    """The installer and update helpers refuse a manifest older than the one
+    the manager accepted last; they learn it from BHM_MIN_SEQUENCE."""
+    from types import SimpleNamespace
+
+    spawned: list = []
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            spawned.append(kw)
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(system_routes.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
+    monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    monkeypatch.setattr(system_routes, "IS_WIN", False)
+    monkeypatch.setattr(system_routes, "FROZEN", False)
+    (tmp_path / "update.sh").write_text("# helper")
+    monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
+    checker = SimpleNamespace(last_sequence=42)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(update_checker=checker)))
+    asyncio.run(system_routes.trigger_update(request))
+    assert spawned and spawned[0]["env"]["BHM_MIN_SEQUENCE"] == "42"
+
+
 # --- ознака для тих, хто викликає endpoint ---------------------------------
 
 

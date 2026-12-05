@@ -15,9 +15,9 @@ download. The installers in git hold only marker lines; unstaged, they
 install nothing.
 
 Refuses (exit 1, nothing written) when a marker is missing or doubled, when
-an embedded file would end its here-document early, or when a file embedded
-into PowerShell is not ASCII (Windows PowerShell 5.1 reads a script without
-BOM in the ANSI code page).
+an embedded file would end its here-document early, or when the staged
+install.ps1 is not pure ASCII (it is served without BOM, and Windows
+PowerShell 5.1 reads such a script in the ANSI code page).
 """
 
 from __future__ import annotations
@@ -97,14 +97,16 @@ def stage_powershell(
     base: str = release_verify.DOWNLOADS_BASE, channel: str = release_verify.CHANNEL,
 ) -> str:
     for content, label in ((verifier, "release_verify.py"), (keys, "release_keys.py")):
-        if not content.isascii():
-            raise StagingRefused(f"{label} is not ASCII, PowerShell 5.1 would change it")
         _refuse_line(content, label, lambda line: line.startswith("'@"))
     text = installer.removeprefix("﻿")  # served for `irm | iex`, no BOM
     text = _replace_line(text, VERIFY_MARKER, verifier)
     text = _replace_line(text, KEYS_MARKER, keys)
     text = _replace_token(text, BASE_TOKEN, base)
-    return _replace_token(text, CHANNEL_TOKEN, channel)
+    text = _replace_token(text, CHANNEL_TOKEN, channel)
+    if not text.isascii():
+        line = next(n for n, row in enumerate(text.split("\n"), 1) if not row.isascii())
+        raise StagingRefused(f"staged {POWERSHELL_INSTALLER} is not ASCII (line {line}), PowerShell 5.1 would misread it")
+    return text
 
 
 def stage(out: Path, repo: Path = _REPO, keys: Optional[str] = None) -> list[Path]:
