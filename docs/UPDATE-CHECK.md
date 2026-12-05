@@ -105,6 +105,24 @@ round-trip — just read the same fields off the same response.
    the frontend will start failing the next health poll for ~10-30 s.
    When `/health` comes back with the new `version`, dismiss the modal.
 
+   Before anything starts, the manager downloads the manifest again and
+   verifies it for installing (trusted signature, version strictly newer
+   than the installed one, sequence not below the last accepted one), then
+   downloads the file it will run (`device-handler-<arch>.pkg` for the mac
+   app, `install.sh` / `install.ps1` for a script install without its
+   `update.sh` / `update.ps1`) into `<APP_DIR>/updates/` and checks its size
+   and SHA-256. Any failure answers `502` with
+   `detail.code = "update_not_verified"` and a message for the person;
+   nothing is run, and the reason is in the manager log and `update.log`.
+   The busy check (`409`) runs again right before the restart.
+
+   On the Windows app the answer is `{"started": false, "download_url":
+   "/system/update/installer", ...}`. `GET /system/update/installer`
+   (same API key) does the same verification on every request — a cached
+   copy is re-checked and downloaded anew when it no longer matches — and
+   only then returns the installer as an attachment. The dashboard saves
+   it and the person runs it.
+
 ## Suppressing "later" until next release
 
 If the user clicks **Пізніше**, store the dismissed version

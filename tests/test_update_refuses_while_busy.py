@@ -20,6 +20,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 
 from src.routes import system as system_routes
+from tests._release_signing import serve_release
 from src.services.busy import (
     CRITICAL_OPERATIONS,
     SAFE_OPERATIONS,
@@ -57,11 +58,79 @@ def test_an_idle_manager_updates(monkeypatch, tmp_path):
     monkeypatch.setattr(system_routes, "IS_WIN", False)
     monkeypatch.setattr(system_routes, "FROZEN", False)
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    (tmp_path / "update.sh").write_text("# helper")
+    monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
 
     body = asyncio.run(system_routes.trigger_update(_request()))
 
     assert body["status"] == "updating"
     assert spawned, "вільний менеджер мусить оновлюватись"
+
+
+# --- PET-1736: only a verified release file is ever run ---------------------
+
+_INSTALL_SH = b"#!/bin/bash\necho verified installer\n"
+
+
+def _script_install_without_helper(monkeypatch, tmp_path) -> list:
+    """A script install with no update.sh: the update needs install.sh from
+    our storage. Returns the list of spawned argv."""
+    spawned: list = []
+    monkeypatch.setattr(
+        system_routes.subprocess, "Popen",
+        lambda argv, **kw: spawned.append(argv) or SimpleNamespace(poll=lambda: None),
+    )
+    monkeypatch.setattr(system_routes, "IS_WIN", False)
+    monkeypatch.setattr(system_routes, "FROZEN", False)
+    monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
+    monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
+    monkeypatch.setattr(system_routes, "_UPDATE_CACHE", tmp_path / "updates")
+    monkeypatch.setattr(system_routes, "_DEAD_CHILD_GRACE_SECONDS", 0)
+    monkeypatch.setattr(system_routes, "installed_version", lambda *a: "2.3.0")
+    return spawned
+
+
+def test_the_verified_installer_is_what_runs(monkeypatch, tmp_path):
+    spawned = _script_install_without_helper(monkeypatch, tmp_path)
+    serve_release(monkeypatch, {"install.sh": _INSTALL_SH})
+
+    asyncio.run(system_routes.trigger_update(_request()))
+
+    script = tmp_path / "updates" / "install.sh"
+    assert script.read_bytes() == _INSTALL_SH
+    assert spawned and spawned[0][-1].endswith(f"bash {script} --force")
+
+
+@pytest.mark.parametrize("release", [
+    {"trusted": False},       # signed by a key the build does not trust
+    {"version": "2.3.0"},     # not newer than the installed version
+])
+def test_an_unverified_release_starts_nothing(monkeypatch, tmp_path, release):
+    spawned = _script_install_without_helper(monkeypatch, tmp_path)
+    serve_release(monkeypatch, {"install.sh": _INSTALL_SH}, **release)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(system_routes.trigger_update(_request()))
+
+    assert exc.value.status_code == 502
+    assert exc.value.detail["code"] == "update_not_verified"
+    assert not spawned, "an unverified release was started"
+
+
+def test_a_payment_started_during_the_download_still_refuses(monkeypatch, tmp_path):
+    """The download can take minutes; the busy check stands again right
+    before the restart, not only when the button was pressed."""
+    spawned = _script_install_without_helper(monkeypatch, tmp_path)
+    serve_release(monkeypatch, {"install.sh": _INSTALL_SH})
+    answers = iter([None, {"code": "manager_busy", "message": "оплата карткою"}])
+    monkeypatch.setattr(system_routes, "busy_refusal", lambda _request: next(answers))
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(system_routes.trigger_update(_request()))
+
+    assert exc.value.status_code == 409
+    assert not spawned
 
 
 def test_a_card_payment_in_flight_refuses_the_update(monkeypatch, tmp_path):
@@ -1195,3 +1264,53 @@ def test_manager_busy_says_free_without_curl(tmp_path) -> None:
         [bash, str(script)], env={"PATH": str(empty)}, check=False,
     ).returncode
     assert rc == 20, "без curl треба вважати, що менеджер вільний"
+
+
+def test_a_second_update_while_one_is_downloading_is_refused(monkeypatch, tmp_path):
+    """A double click: the second press arrives while the first one is still
+    downloading. It is refused, and exactly one installer starts."""
+    from src.services import release_download
+
+    spawned = _script_install_without_helper(monkeypatch, tmp_path)
+    serve_release(monkeypatch, {"install.sh": _INSTALL_SH})
+    real_download = release_download.download
+    second: list = []
+
+    async def download_and_press_again(url, out, max_bytes):
+        await real_download(url, out, max_bytes)
+        if not second:
+            second.append("pressed")
+            with pytest.raises(HTTPException) as exc:
+                # The cap only ends a hang if the refusal is gone.
+                await asyncio.wait_for(system_routes.trigger_update(_request()), 5)
+            second.append(exc.value.detail["code"])
+
+    monkeypatch.setattr(release_download, "download", download_and_press_again)
+
+    asyncio.run(system_routes.trigger_update(_request()))
+
+    assert second == ["pressed", "update_in_progress"]
+    assert len(spawned) == 1
+
+
+def test_a_file_changed_after_its_check_is_not_started(monkeypatch, tmp_path):
+    """The file is checked again right before the run: bytes swapped in after
+    the download was verified (here, while the busy check runs) start nothing."""
+    spawned = _script_install_without_helper(monkeypatch, tmp_path)
+    serve_release(monkeypatch, {"install.sh": _INSTALL_SH})
+    script = tmp_path / "updates" / "install.sh"
+    checks: list = []
+
+    def busy_and_swap(_request):
+        checks.append(1)
+        if len(checks) == 2:
+            script.write_bytes(b"#!/bin/bash\necho swapped bytes!!\n")
+        return None
+
+    monkeypatch.setattr(system_routes, "busy_refusal", busy_and_swap)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(system_routes.trigger_update(_request()))
+
+    assert exc.value.status_code == 502
+    assert not spawned

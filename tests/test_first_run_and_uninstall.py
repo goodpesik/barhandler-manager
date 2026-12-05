@@ -198,13 +198,14 @@ def test_mac_app_update_downloads_the_pkg_not_the_script(monkeypatch):
     мак-застосунку не оновлювала його ніколи."""
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", True)
     monkeypatch.setattr(system_routes.platform, "machine", lambda: "arm64")
+    pkg = system_routes._UPDATE_CACHE / "device-handler-silicon.pkg"
 
-    argv, cmd = system_routes._build_update_argv()
+    assert system_routes._update_payload_name() == "device-handler-silicon.pkg"
+    argv, cmd = system_routes._build_update_argv(pkg)
 
     assert argv[0] == "bash"
-    assert "device-handler-silicon.pkg" in cmd
-    assert "install.sh" not in cmd, "оновлення знову тягне скриптову інсталяцію"
-    assert cmd.strip().endswith('.pkg"'), "пакет треба відкрити інсталятором"
+    assert "install.sh" not in cmd, "the update pulls the script install again"
+    assert cmd.strip().endswith(f"open {pkg}"), "the verified package must be opened by the installer"
 
 
 def test_mac_app_update_picks_the_machine_architecture(monkeypatch):
@@ -213,9 +214,7 @@ def test_mac_app_update_picks_the_machine_architecture(monkeypatch):
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", True)
     monkeypatch.setattr(system_routes, "_mac_host_arch", lambda: "intel")
 
-    _, cmd = system_routes._build_update_argv()
-
-    assert "device-handler-intel.pkg" in cmd
+    assert system_routes._update_payload_name() == "device-handler-intel.pkg"
 
 
 def _sysctl(monkeypatch, value: str) -> None:
@@ -262,6 +261,9 @@ async def test_mac_update_message_does_not_promise_a_restart(monkeypatch, tmp_pa
     monkeypatch.setattr(system_routes, "_mac_host_arch", lambda: "silicon")
     monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
     monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
+
+    from tests._release_signing import verified_stub
+    monkeypatch.setattr(system_routes, "_verified_release_file", verified_stub(tmp_path))
     monkeypatch.setattr(
         system_routes.subprocess, "Popen",
         # BH-174 — `poll()` теж: маршрут питає код повернення, щоб мовчазна

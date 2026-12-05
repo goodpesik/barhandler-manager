@@ -527,7 +527,6 @@ _HTML_TEMPLATE = r"""<!doctype html>
 <script>
   const API_KEY = "__API_KEY__";
   const HEADERS = { "X-Api-Key": API_KEY, "Content-Type": "application/json" };
-  const GITHUB_REPO = "goodpesik/barhandler-manager";
 
   const $ = (id) => document.getElementById(id);
   let currentVersion = null;
@@ -735,7 +734,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
       update_started: "Оновлення запущено!",
       btn_restarting: "Перезапуск…",
       btn_wizard_open: "Пройдіть майстер…",
-      update_downloading: "Завантажуємо інсталятор. Коли скачається — запустіть його; менеджер оновиться сам.",
+      update_downloading: "Завантажуємо та перевіряємо інсталятор. Це може тривати кілька хвилин.",
+      update_downloaded: "Інсталятор перевірено та збережено. Запустіть його — менеджер оновиться автоматично.",
       update_error: "Помилка оновлення: {err}",
       update_no_recover: "Менеджер не піднявся після оновлення. Останній лог:",
       update_success: "Оновлено до v{cur} ✓",
@@ -927,7 +927,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
       update_started: "Update started!",
       btn_restarting: "Restarting…",
       btn_wizard_open: "Finish the wizard…",
-      update_downloading: "Downloading the installer. Run it once it lands — the manager updates itself from there.",
+      update_downloading: "Downloading and verifying the installer. This may take a few minutes.",
+      update_downloaded: "The installer is verified and saved. Run it and the manager will update itself.",
       update_error: "Update error: {err}",
       update_no_recover: "The manager didn't come back up after the update. Last log:",
       update_success: "Updated to v{cur} ✓",
@@ -998,21 +999,37 @@ _HTML_TEMPLATE = r"""<!doctype html>
       opts.body = JSON.stringify(body);
     }
     const res = await fetch(path, opts);
-    if (!res.ok) {
-      // BH-164 — сервер відповідає відмовами, написаними для ЛЮДИНИ
-      // («зараз іде оплата карткою, спробуйте за хвилину»). Доти ми їх
-      // викидали й показували «/system/update → 409», тобто людина бачила
-      // номер замість причини. Текст беремо з `detail.message`, а на
-      // відповідях без нього лишається старий вигляд.
-      let detail = null;
-      try {
-        const body = await res.json();
-        detail = body && body.detail;
-      } catch (_) {}
-      const text = detail && (detail.message || (typeof detail === "string" ? detail : null));
-      throw new Error(text || path + " → " + res.status);
-    }
+    if (!res.ok) throw new Error(await refusalText(res, path));
     return res.json();
+  }
+
+  // BH-164 — the server answers refusals written for a PERSON ("a card
+  // payment is in progress, try again in a minute"). The text comes from
+  // `detail.message`; answers without one keep the "path → status" form.
+  async function refusalText(res, path) {
+    let detail = null;
+    try {
+      const body = await res.json();
+      detail = body && body.detail;
+    } catch (_) {}
+    const text = detail && (detail.message || (typeof detail === "string" ? detail : null));
+    return text || path + " → " + res.status;
+  }
+
+  // PET-1736 — the Windows installer comes from the manager itself, which
+  // serves it only after checking it against the signed release manifest.
+  // The route needs the API key, so the page fetches it and saves the file.
+  async function saveInstaller(path) {
+    const res = await fetch(path, { headers: HEADERS });
+    if (!res.ok) throw new Error(await refusalText(res, path));
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "device-handler-setup.exe";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   }
 
   // ---- toast ---------------------------------------------------------------
@@ -1166,34 +1183,21 @@ _HTML_TEMPLATE = r"""<!doctype html>
     }
   }
 
-  // ---- version check (GitHub, once per 5 min) ------------------------------
-
-  function semverGt(a, b) {
-    const p = (v) => v.replace(/^v/, "").split(".").map(Number);
-    const [av, bv] = [p(a), p(b)];
-    for (let i = 0; i < 3; i++) {
-      if ((av[i] || 0) > (bv[i] || 0)) return true;
-      if ((av[i] || 0) < (bv[i] || 0)) return false;
-    }
-    return false;
-  }
+  // ---- version check (the manager's own verified check, every 5 min) -------
+  // PET-1736: the manager reads the signed release manifest and reports the
+  // result in /version; the page no longer asks GitHub itself.
 
   async function checkLatestVersion() {
-    if (!currentVersion || currentVersion === "?") return;
     try {
-      const data = await fetch(
-        "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest",
-        { headers: { Accept: "application/vnd.github+json" } }
-      ).then((r) => r.json());
-      const latest = (data.tag_name || "").replace(/^v/, "");
-      if (latest && semverGt(latest, currentVersion)) {
+      const v = await api("GET", "/version", false);
+      if (v && v.has_update && v.latest_version) {
         $("update-msg").textContent =
-          t("update_available", { latest: latest, current: currentVersion });
+          t("update_available", { latest: v.latest_version, current: v.version });
         $("update-strip").className = "update-strip show";
       } else {
         $("update-strip").className = "update-strip";
       }
-    } catch (_) { /* GitHub API недоступний — тихо ігноруємо */ }
+    } catch (_) { /* manager briefly unreachable: keep the strip as it is */ }
   }
 
   // ---- scan ----------------------------------------------------------------
@@ -1654,11 +1658,12 @@ _HTML_TEMPLATE = r"""<!doctype html>
       // and the address never came (it was served at /system/version), so on
       // Windows the button downloaded nothing and waited for a wizard.
       const res = await api("POST", "/system/update", true);
-      // BH-176 — on Windows the BROWSER downloads the installer and the person
-      // runs it: the manager starts nothing there and answers with the address.
+      // BH-176 — on Windows the person runs the installer: the manager starts
+      // nothing there and answers with the address of the verified file.
       if (res.download_url) {
-        window.location.href = res.download_url;
         showToast(t("update_downloading"), "ok", 12000);
+        await saveInstaller(res.download_url);
+        showToast(t("update_downloaded"), "ok", 12000);
         btn.disabled = false;
         btn.textContent = t("btn_update");
         return;

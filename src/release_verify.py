@@ -31,6 +31,7 @@ import binascii
 import hashlib
 import json
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -301,19 +302,27 @@ def file_entry(manifest: dict, name: str) -> dict:
     return entry
 
 
-def verify_file(path: Path, entry: Mapping, name: str = "") -> None:
-    """The file at `path` must have exactly the size and SHA-256 of `entry`."""
+def verify_open_file(f, entry: Mapping, name: str = "") -> None:
+    """The open binary file `f` must have exactly the size and SHA-256 of
+    `entry`. It is read from its start and left at offset 0, so the caller
+    can use these very bytes through the same handle, whatever happens to the
+    file name afterwards."""
     label = name or Path(entry.get("path", "")).name
     try:
-        size = path.stat().st_size
+        size = os.fstat(f.fileno()).st_size
         if size != entry["size"]:
             raise ReleaseRejected(f"{label}: size {size} != manifest {entry['size']}")
+        f.seek(0)
         digest = hashlib.sha256()
-        with path.open("rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                digest.update(chunk)
+        read = 0
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            read += len(chunk)
+            digest.update(chunk)
+        if read != entry["size"]:
+            raise ReleaseRejected(f"{label}: read {read} bytes != manifest {entry['size']}")
         if digest.hexdigest() != entry["sha256"]:
             raise ReleaseRejected(f"{label}: sha256 does not match the manifest")
+        f.seek(0)
     except OSError as e:
         reason = f"{label}: cannot read file ({type(e).__name__})"
         logger.warning("release file rejected: %s", reason)
@@ -322,6 +331,19 @@ def verify_file(path: Path, entry: Mapping, name: str = "") -> None:
         logger.warning("release file rejected: %s", e)
         raise
     logger.info("release file verified: %s (%d bytes)", label, size)
+
+
+def verify_file(path: Path, entry: Mapping, name: str = "") -> None:
+    """The file at `path` must have exactly the size and SHA-256 of `entry`."""
+    label = name or Path(entry.get("path", "")).name
+    try:
+        f = path.open("rb")
+    except OSError as e:
+        reason = f"{label}: cannot read file ({type(e).__name__})"
+        logger.warning("release file rejected: %s", reason)
+        raise ReleaseRejected(reason) from None
+    with f:
+        verify_open_file(f, entry, label)
 
 
 # ---------------------------------------------------------------------------
