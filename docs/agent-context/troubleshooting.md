@@ -200,7 +200,7 @@ launchctl bootout gui/$(id -u)/com.goodpesik.barhandler-manager 2>/dev/null
 pkill -9 -f "$HOME/.barhandler-manager/main.py"
 sleep 2
 lsof -i :9999    # should be empty
-curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/install.sh | bash -s -- --force
+curl -fsSL https://downloads.barhandler.com/device-handler/stable/install.sh | bash -s -- --force
 
 # Termux (lsof -i unsupported; alternatives):
 pgrep -af main.py

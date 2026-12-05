@@ -116,6 +116,16 @@ round-trip — just read the same fields off the same response.
    nothing is run, and the reason is in the manager log and `update.log`.
    The busy check (`409`) runs again right before the restart.
 
+   The script installers (`install.sh`, `install-android.sh`, `install.ps1`)
+   and the `update.sh` / `update.ps1` they write verify the manifest the
+   same way: on an existing install they refuse a version older than the
+   installed one, and when the manager starts them it passes its last
+   accepted sequence (`BHM_MIN_SEQUENCE`), which they also enforce. Limit:
+   a fresh install has no stored version or sequence, so it accepts any
+   validly signed manifest of the channel, including an older one replayed
+   by someone who can intercept its TLS connection; manifests carry no
+   expiry.
+
    On the Windows app the answer is `{"started": false, "download_url":
    "/system/update/installer", ...}`. `GET /system/update/installer`
    (same API key) does the same verification on every request — a cached

@@ -21,12 +21,13 @@ from src.routes import system as system_routes
 # exe's own download-and-open branch was removed in PET-1736: the exe starts
 # nothing, see test_windows_update_is_a_download.py.)
 _VERIFIED_PS1 = Path("C:/ProgramData/Device Handler/updates/install.ps1")
+_MANIFEST_SHA256 = "ab" * 32
 
 
 def _win_argv() -> tuple[list, str]:
     with patch.object(system_routes, "IS_WIN", True), \
          patch.object(system_routes, "FROZEN", False):
-        return system_routes._build_update_argv(_VERIFIED_PS1)
+        return system_routes._build_update_argv(_VERIFIED_PS1, expected_sha256=_MANIFEST_SHA256)
 
 
 def _helper_installed(monkeypatch, tmp_path) -> None:
@@ -73,6 +74,103 @@ def test_the_powershell_text_stays_ascii():
     _argv, cmd = _win_argv()
     non_ascii = sorted({c for c in cmd if ord(c) > 127})
     assert non_ascii == [], f"не-ASCII у команді PowerShell: {non_ascii}"
+
+
+def test_the_verified_installer_runs_from_its_utf8_text_not_as_a_file():
+    """Without update.ps1 the verified install.ps1 runs as a script block
+    built from its UTF-8 bytes: as a BOM-less file, Windows PowerShell 5.1
+    would read it in the ANSI code page."""
+    _argv, cmd = _win_argv()
+    quoted = system_routes._ps_quote(_VERIFIED_PS1)
+    assert f"$bytes = [System.IO.File]::ReadAllBytes({quoted})" in cmd
+    assert (
+        "& ([scriptblock]::Create([System.Text.Encoding]::UTF8.GetString($bytes)"
+        ".TrimStart([char]0xFEFF))) -Force"
+    ) in cmd
+    assert f"& {quoted}" not in cmd
+
+
+def test_the_installer_runs_only_if_the_bytes_read_match_the_manifest_hash():
+    """The file is read once; the SHA-256 of THOSE bytes is compared with the
+    manifest hash before the script block is built, and a mismatch exits."""
+    _argv, cmd = _win_argv()
+    read = cmd.index("$bytes = [System.IO.File]::ReadAllBytes(")
+    hashed = cmd.index("ComputeHash($bytes)")
+    compare = cmd.index(f"if ($actual -ne '{_MANIFEST_SHA256}') {{")
+    create = cmd.index("[scriptblock]::Create(")
+    assert read < hashed < compare < create
+    assert "exit 1 }" in cmd[compare:create]
+
+
+def test_a_verified_installer_without_its_hash_is_not_run():
+    with patch.object(system_routes, "IS_WIN", True), \
+         patch.object(system_routes, "FROZEN", False), \
+         pytest.raises(ValueError):
+        system_routes._build_update_argv(_VERIFIED_PS1)
+
+
+def test_the_manifest_hash_reaches_the_update_command(monkeypatch):
+    """The hash in the command is the one of the manifest entry the file was
+    verified against."""
+    from types import SimpleNamespace
+
+    class _Stop(Exception):
+        pass
+
+    async def _verified(_request, _name):
+        return _VERIFIED_PS1, "3.0.0", {"sha256": _MANIFEST_SHA256, "size": 1}
+
+    async def _recheck(*_a):
+        return None
+
+    built: list = []
+
+    def _build(verified=None, expected_sha256=None):
+        built.append((verified, expected_sha256))
+        raise _Stop
+
+    monkeypatch.setattr(system_routes, "_update_payload_name", lambda: "install.ps1")
+    monkeypatch.setattr(system_routes, "_verified_release_file", _verified)
+    monkeypatch.setattr(system_routes, "busy_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(system_routes.release_download, "recheck", _recheck)
+    monkeypatch.setattr(system_routes, "_build_update_argv", _build)
+    with pytest.raises(_Stop):
+        asyncio.run(system_routes._start_update(SimpleNamespace(app=None)))
+    assert built == [(_VERIFIED_PS1, _MANIFEST_SHA256)]
+
+
+@pytest.mark.parametrize("quote", ["'", "\u2018", "\u2019", "\u201a", "\u201b"])
+def test_every_powershell_single_quote_in_a_path_is_doubled(quote):
+    """PowerShell ends a single-quoted literal at any of these characters, so
+    a profile folder like O\u2019Neil must not break the command."""
+    path = Path(f"C:/Users/O{quote}Neil/AppData/install.ps1")
+    assert system_routes._ps_quote(path) == f"'C:/Users/O{quote}{quote}Neil/AppData/install.ps1'"
+
+
+def test_the_update_process_gets_the_last_accepted_sequence(monkeypatch, tmp_path):
+    """The installer and update helpers refuse a manifest older than the one
+    the manager accepted last; they learn it from BHM_MIN_SEQUENCE."""
+    from types import SimpleNamespace
+
+    spawned: list = []
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            spawned.append(kw)
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(system_routes.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
+    monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    monkeypatch.setattr(system_routes, "IS_WIN", False)
+    monkeypatch.setattr(system_routes, "FROZEN", False)
+    (tmp_path / "update.sh").write_text("# helper")
+    monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
+    checker = SimpleNamespace(last_sequence=42)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(update_checker=checker)))
+    asyncio.run(system_routes.trigger_update(request))
+    assert spawned and spawned[0]["env"]["BHM_MIN_SEQUENCE"] == "42"
 
 
 # --- ознака для тих, хто викликає endpoint ---------------------------------

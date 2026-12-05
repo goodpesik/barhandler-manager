@@ -161,7 +161,9 @@ def _win_launcher(body: str) -> str:
     `trigger_update`) — замість `DETACHED_PROCESS`, який консоль і забирав.
     """
     script = _win_script_path()
-    script.write_text(body, encoding="utf-8")
+    # With a BOM: Windows PowerShell 5.1 reads a BOM-less script in the ANSI
+    # code page, and the body holds paths that may be non-ASCII (user name).
+    script.write_text(body, encoding="utf-8-sig")
     inner = (
         f'powershell -NoProfile -ExecutionPolicy Bypass -File "{script}"'
         f' >> "{_UPDATE_LOG}" 2>&1'
@@ -178,9 +180,40 @@ def _win_launcher(body: str) -> str:
     return f'cmd.exe /c "{inner}"' 
 
 
+# PowerShell reads each of these as a single quote, not only the ASCII one.
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
 def _ps_quote(path: Path) -> str:
-    """A PowerShell single-quoted literal of `path` (a quote is doubled)."""
-    return "'" + str(path).replace("'", "''") + "'"
+    """A PowerShell single-quoted literal of `path`: every character
+    PowerShell takes for a single quote is doubled, so a profile folder like
+    O\u2019Neil cannot end the literal early."""
+    text = str(path)
+    for quote in _PS_SINGLE_QUOTES:
+        text = text.replace(quote, quote * 2)
+    return "'" + text + "'"
+
+
+def _ps_run_verified(path: Path, expected_sha256: str, *args: str) -> str:
+    """PowerShell that reads script `path` once, runs it only if the SHA-256
+    of exactly those bytes is `expected_sha256` (from the verified manifest),
+    and runs it from its UTF-8 text (a leading BOM dropped), the way the
+    installer-written update.ps1 runs the verified install.ps1: run as a file
+    without BOM, Windows PowerShell 5.1 would read it in the ANSI code page.
+    A mismatch (the file changed after the manager checked it) exits 1 and
+    runs nothing."""
+    run = " ".join([
+        "& ([scriptblock]::Create([System.Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF)))",
+        *args,
+    ])
+    return "; ".join([
+        f"$bytes = [System.IO.File]::ReadAllBytes({_ps_quote(path)})",
+        "$actual = [System.BitConverter]::ToString("
+        "[System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '')",
+        f"if ($actual -ne '{expected_sha256}') "
+        "{ Write-Host 'update: the installer changed after verification - nothing was run'; exit 1 }",
+        run,
+    ])
 
 
 def _update_payload_name() -> Optional[str]:
@@ -196,14 +229,18 @@ def _update_payload_name() -> Optional[str]:
     return None if (_INSTALL_DIR / "update.sh").exists() else "install.sh"
 
 
-def _build_update_argv(verified: Optional[Path] = None) -> tuple[list[str] | str, str]:
+def _build_update_argv(
+    verified: Optional[Path] = None, expected_sha256: Optional[str] = None,
+) -> tuple[list[str] | str, str]:
     """Return the (argv, human-readable description) for the update command
     on this OS.
 
     `verified` is the file _update_payload_name() named, already checked
     against the signed manifest (see _verified_release_file); without it only
     the installed helper script runs. Nothing downloaded is executed here
-    unless it went through that check first.
+    unless it went through that check first. On Windows the generated command
+    also re-hashes the bytes it runs against `expected_sha256` (the manifest
+    hash), closing the gap between the last check here and the read there.
 
     The 2-second sleep gives the HTTP response time to reach the browser
     before the manager restarts out from under it.
@@ -212,7 +249,9 @@ def _build_update_argv(verified: Optional[Path] = None) -> tuple[list[str] | str
         if verified is None:
             inner = f"Start-Sleep -Seconds 2; & {_ps_quote(_INSTALL_DIR / 'update.ps1')}"
         else:
-            inner = f"Start-Sleep -Seconds 2; & {_ps_quote(verified)} -Force"
+            if not expected_sha256:
+                raise ValueError("a verified installer runs only with its manifest hash")
+            inner = f"Start-Sleep -Seconds 2; {_ps_run_verified(verified, expected_sha256, '-Force')}"
         return _win_launcher(inner), inner
 
     if IS_MAC_APP_INSTALL:
@@ -362,6 +401,7 @@ async def _start_update(request: Request) -> dict:
     # signed manifest BEFORE any process starts; a failure answers 502.
     verified: Optional[Path] = None
     target_version: Optional[str] = None
+    expected_sha256: Optional[str] = None
     payload = _update_payload_name()
     if payload is not None:
         verified, target_version, entry = await _verified_release_file(request, payload)
@@ -374,8 +414,9 @@ async def _start_update(request: Request) -> dict:
             await release_download.recheck(verified, entry, payload)
         except ReleaseRejected as e:
             raise _not_verified(payload, e) from None
+        expected_sha256 = entry["sha256"]
 
-    argv, desc = _build_update_argv(verified)
+    argv, desc = _build_update_argv(verified, expected_sha256=expected_sha256)
 
     try:
         _INSTALL_DIR.mkdir(parents=True, exist_ok=True)
@@ -423,6 +464,13 @@ async def _start_update(request: Request) -> dict:
                     + os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 ),
             }
+
+        # The installer and the update helpers refuse a signed manifest with
+        # a lower sequence than the one this manager accepted last.
+        popen_kwargs["env"] = {
+            **popen_kwargs.get("env", os.environ),
+            "BHM_MIN_SEQUENCE": str(_accepted_sequence(request)),
+        }
 
         # BH-174 — на вінді дескриптор лога дитині НЕ віддаємо (вище стоїть
         # DEVNULL, а пише в лог сам `cmd`); цей рядок доти перекривав його
