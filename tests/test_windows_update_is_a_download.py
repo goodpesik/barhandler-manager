@@ -227,3 +227,76 @@ def test_a_cached_file_that_is_a_link_is_never_used(monkeypatch, tmp_path):
     assert downloaded == [name]
     assert not target.is_symlink() and target.read_bytes() == _INSTALLER
     assert elsewhere.read_bytes() == _INSTALLER
+
+
+def test_a_cancelled_download_leaves_no_part_file_and_old_ones_are_swept(monkeypatch, tmp_path):
+    """Every part file has a unique name, so one left behind is never reused:
+    a cancelled download removes its own, and part files of downloads that
+    died with the process are swept once they are older than any download."""
+    import os
+    import time
+    from src.services import release_download
+
+    name = system_routes.WIN_INSTALLER_NAME
+    folder = tmp_path / "updates"
+    folder.mkdir()
+    stale = folder / f"{name}.dead.part"
+    stale.write_bytes(b"left by a killed process")
+    old = time.time() - 2 * release_download._STALE_PART_SECONDS
+    os.utime(stale, (old, old))
+    running = folder / f"{name}.running.part"
+    running.write_bytes(b"another download in progress")
+
+    async def cancelled_download(_url, out, _max_bytes):
+        out.write(b"MZ half")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(release_download, "download", cancelled_download)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(release_download.verified_file(_manifest_for(name, _INSTALLER), name, folder))
+
+    assert sorted(p.name for p in folder.iterdir()) == [running.name]
+
+
+def test_the_installer_handle_is_closed_when_the_client_disconnects(monkeypatch, tmp_path):
+    get = _installer_route(monkeypatch, tmp_path)
+    serve_release(monkeypatch, {system_routes.WIN_INSTALLER_NAME: _INSTALLER})
+    response = get()
+    handle = response._handle
+
+    async def receive():
+        await asyncio.get_running_loop().create_future()  # no message until cancelled
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            raise OSError("client went away")
+
+    # A loop that keeps running, like the server's: asyncio.run would close
+    # the stream on exit and hide a handle left open.
+    loop = asyncio.new_event_loop()
+    try:
+        with pytest.raises(Exception):
+            loop.run_until_complete(
+                response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send))
+        # `response` still holds the stream: only an explicit close frees the file.
+        assert handle.closed
+    finally:
+        handle.close()
+        loop.close()
+
+
+def test_an_installer_download_is_refused_at_once_while_an_update_runs(monkeypatch, tmp_path):
+    get = _installer_route(monkeypatch, tmp_path)
+    serve_release(monkeypatch, {system_routes.WIN_INSTALLER_NAME: _INSTALLER})
+
+    async def while_locked():
+        async with system_routes._update_lock:
+            # A bound, not a sleep: a request that waits for the lock never ends.
+            await asyncio.wait_for(system_routes.download_installer(_request()), timeout=5)
+
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(while_locked())
+
+    assert err.value.status_code == 409
+    assert err.value.detail["code"] == "update_in_progress"

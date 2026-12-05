@@ -340,14 +340,20 @@ async def trigger_update(request: Request) -> dict:
 
     # A second press while an update (or an installer download) runs would
     # download into the same cache and start a second installer: refuse it.
+    _refuse_while_updating("update")
+    async with _update_lock:
+        return await _start_update(request)
+
+
+def _refuse_while_updating(what: str) -> None:
+    """409 at once while another update or installer download holds
+    _update_lock. No await stands between this check and the acquire."""
     if _update_lock.locked():
-        logger.warning("update refused: another update or installer download is running")
+        logger.warning("%s refused: another update or installer download is running", what)
         raise HTTPException(
             status_code=409,
             detail={"code": "update_in_progress", "message": _UPDATE_IN_PROGRESS},
         )
-    async with _update_lock:
-        return await _start_update(request)
 
 
 async def _start_update(request: Request) -> dict:
@@ -485,6 +491,23 @@ def _stream_and_close(handle):
         handle.close()
 
 
+class _ClosingStreamingResponse(StreamingResponse):
+    """Closes the served file as soon as the response ends, also when the
+    client disconnects or the request is cancelled. Left to garbage
+    collection, the open handle would block Windows from replacing the cached
+    installer on the next download."""
+
+    def __init__(self, handle, **kwargs):
+        super().__init__(_stream_and_close(handle), **kwargs)
+        self._handle = handle
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._handle.close()
+
+
 @router.get("/update/installer")
 async def download_installer(request: Request) -> StreamingResponse:
     """PET-1736: the Windows installer, served only after it matched a
@@ -500,6 +523,9 @@ async def download_installer(request: Request) -> StreamingResponse:
                 "message": "Інсталятор для завантаження доступний лише у Windows-версії менеджера.",
             },
         )
+    # Same answer as /system/update while another download or update runs:
+    # refused at once instead of a request that hangs until the lock frees.
+    _refuse_while_updating("installer download")
     async with _update_lock:
         path, version, entry = await _verified_release_file(request, WIN_INSTALLER_NAME)
         # Served from the very handle that was hashed: a file swapped under
@@ -509,8 +535,8 @@ async def download_installer(request: Request) -> StreamingResponse:
         except ReleaseRejected as e:
             raise _not_verified(WIN_INSTALLER_NAME, e) from None
     logger.info("verified installer of version %s offered for download", version)
-    return StreamingResponse(
-        _stream_and_close(handle),
+    return _ClosingStreamingResponse(
+        handle,
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f'attachment; filename="{WIN_INSTALLER_NAME}"',

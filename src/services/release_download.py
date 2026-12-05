@@ -29,6 +29,7 @@ import functools
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import BinaryIO, Mapping, Optional
 
@@ -44,6 +45,9 @@ _CHUNK_BYTES = 1024 * 1024
 # _refuse_symlink stands alone).
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_BINARY = getattr(os, "O_BINARY", 0)
+# A part file older than this belongs to no running download (each one ends
+# within _DOWNLOAD_TIMEOUT_SECONDS) and is swept away.
+_STALE_PART_SECONDS = 60 * 60
 
 
 async def verified_manifest(
@@ -172,6 +176,7 @@ async def verified_file(
     entry = release_verify.file_entry(manifest, name)
     target = dest_dir / name
     _prepare_dir(dest_dir)
+    _sweep_stale_parts(dest_dir)
     if target.is_symlink() or target.exists():
         try:
             await recheck(target, entry, name)
@@ -203,7 +208,30 @@ async def verified_file(
         reason = f"{name}: cannot store the download ({type(e).__name__})"
         logger.warning("release file refused: %s", reason)
         raise ReleaseRejected(reason) from None
+    except BaseException:
+        # Cancelled (or any other exit): the unique part file is never reused,
+        # so it must not stay behind.
+        _discard(part)
+        raise
     return target
+
+
+def _sweep_stale_parts(dest_dir: Path) -> None:
+    """Remove part files left by downloads that ended without cleaning up
+    (a killed process); a running download's part file is never this old."""
+    cutoff = time.time() - _STALE_PART_SECONDS
+    try:
+        parts = list(dest_dir.glob("*.part"))
+    except OSError:
+        return
+    for part in parts:
+        try:
+            if not part.is_symlink() and part.stat().st_mtime >= cutoff:
+                continue
+            part.unlink()
+            logger.info("stale part file %s removed", part.name)
+        except OSError:
+            pass  # a leftover part file is never handed out
 
 
 def _discard(part: Optional[Path]) -> None:
