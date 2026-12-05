@@ -84,6 +84,9 @@ steps above. On its first run the manager creates a random install secret next t
 `install_id.txt`; the logs server binds the install to it, so the install
 cannot be taken over by another account that knows its `install_id`. The
 secret is never returned by the API.
+Builds without an install secret, and tokens without an expiry, are
+accepted by the logs server until the release of Device Handler 3.0.0; from
+that release on they are refused.
 
 Windows spooler queue check (`POST /devices/{id}/test-print`, `POST /print/label`):
 the queue state is read before the job is sent. A queue that cannot print is
