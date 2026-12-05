@@ -6,7 +6,9 @@ Source: `<DOWNLOADS_BASE>/<channel>/manifest.json` + `manifest.json.sig`
 (default https://downloads.barhandler.com/device-handler/stable/...). The
 manifest is trusted only after src/release_verify.py accepts it: valid
 ed25519 signature under a key of src/release_keys.py, right product and
-channel, sequence not lower than the last accepted one. The accepted
+channel, sequence not lower than the last accepted one. A signed rollback
+manifest (`"rollback": true`, lower version, sequence above the floor) is
+offered as an update too; see release_verify.version_rejection. The accepted
 sequence is persisted next to the config so a replayed old manifest stays
 rejected after a restart. Verification runs in a thread executor so the
 event loop never blocks on it.
@@ -241,7 +243,17 @@ class UpdateChecker:
     def has_update(self) -> bool:
         if not self.latest_version:
             return False
-        return is_newer(self.latest_version, self.current_version)
+        if self.verified_manifest is None:
+            return is_newer(self.latest_version, self.current_version)
+        # The same decision the install path makes: newer, or a signed
+        # rollback above the floor.
+        return release_verify.version_rejection(
+            self.verified_manifest, installed_version=self.current_version,
+            min_sequence=self.last_sequence,
+        ) is None
+
+    def _is_rollback_offer(self, manifest: dict) -> bool:
+        return release_verify.rollback_allowed(manifest, self.current_version, self.last_sequence)
 
     def snapshot(self) -> dict:
         """Return the cached release info as a dict ready to splice into
@@ -271,6 +283,16 @@ class UpdateChecker:
         self.release_url = manifest.get("notes_url")
         self.release_published_at = manifest.get("published_at")
         self.checked_at = datetime.now(timezone.utc).isoformat()
+        if self._is_rollback_offer(manifest):
+            # The floor stays where it is until the rollback is installed:
+            # the install path needs "sequence strictly above the floor" too.
+            # After the restart on the older version the same manifest is no
+            # longer a rollback offer and raises the floor as usual.
+            logger.info(
+                "rollback offered: current=%s target=%s sequence=%s",
+                self.current_version, manifest["version"], manifest["sequence"],
+            )
+            return
         # The in-memory floor only rises; a failed save is retried on the
         # next accepted manifest so the stored floor catches up.
         self.last_sequence = max(self.last_sequence, manifest["sequence"])

@@ -54,6 +54,9 @@ from src import release_verify  # noqa: E402
 
 logger = logging.getLogger("release_storage")
 
+# The only bucket and prefix this script may write to (owner 05.12): a
+# misconfigured SPACES_BUCKET / DOWNLOADS_BASE is refused before any call.
+EXPECTED_BUCKET = "petshandler"
 PREFIX = "device-handler/"
 RELEASES = PREFIX + "releases/"
 STABLE = PREFIX + "stable/"
@@ -86,6 +89,9 @@ CONTENT_TYPES = {
 _SEGMENT = r"[A-Za-z0-9_-][A-Za-z0-9._-]*"
 _KEY_RE = re.compile(rf"{re.escape(PREFIX)}(?:{_SEGMENT}/)*{_SEGMENT}")
 _STRICT_VERSION_RE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
+# The AWS CLI's text for a key that does not exist (head-object answers 404
+# without a body; NoSuchKey is the S3 error code). Anything else is a failure.
+_MISSING_KEY_RE = re.compile(r"An error occurred \((?:404|NoSuchKey)\) when calling the HeadObject operation")
 
 
 class StorageRefused(Exception):
@@ -132,6 +138,8 @@ class AwsCliStorage:
     def __init__(self, bucket: str, region: str, run: Callable = subprocess.run):
         if not bucket or not region:
             raise StorageRefused("SPACES_BUCKET and SPACES_REGION must be set")
+        if bucket != EXPECTED_BUCKET:
+            raise StorageRefused(f"SPACES_BUCKET is {bucket!r}, only {EXPECTED_BUCKET!r} is allowed")
         self.bucket = bucket
         self.endpoint = f"https://{region}.digitaloceanspaces.com"
         self.region = region
@@ -164,13 +172,16 @@ class AwsCliStorage:
         logger.info("copied %s -> %s", src_key, dst_key)
 
     def get(self, key: str, local: Path) -> bool:
+        """Download `key` to `local`: True; False only when the key does not
+        exist (head-object says 404 / NoSuchKey). Any other error raises."""
         guard_key(key)
-        result = self._aws("s3", "cp", self._url(key), str(local), "--only-show-errors", check=False)
-        if result.returncode == 0:
-            return True
-        if "404" in result.stderr or "Not Found" in result.stderr or "NoSuchKey" in result.stderr:
-            return False
-        raise StorageRefused(f"reading {key} failed: {result.stderr.strip()}")
+        head = self._aws("s3api", "head-object", "--bucket", self.bucket, "--key", key, check=False)
+        if head.returncode != 0:
+            if _MISSING_KEY_RE.search(head.stderr or ""):
+                return False
+            raise StorageRefused(f"reading {key} failed: {(head.stderr or '').strip()}")
+        self._aws("s3", "cp", self._url(key), str(local), "--only-show-errors")
+        return True
 
     def release_versions(self) -> list:
         result = self._aws(
@@ -277,9 +288,16 @@ def publish(
     storage: Storage, version: str, dist: Path, signed: Path, notes: Path, *,
     verify: Callable[[str], object], work: Path,
 ) -> None:
-    current, _ = _channel_version(storage, work)
+    current, current_sequence = _channel_version(storage, work)
     if current is not None and not release_verify.is_newer(version, current):
         raise StorageRefused(f"stable already serves {current}; {version} is not newer")
+    doc = release_verify.parse_manifest((signed / MANIFEST).read_bytes())
+    if release_verify.is_rollback(doc):
+        raise StorageRefused("a normal publish never carries the rollback marker")
+    if doc["sequence"] <= current_sequence:
+        raise StorageRefused(
+            f"new sequence {doc['sequence']} is not higher than stable's {current_sequence}",
+        )
     for upload in versioned_uploads(version, dist, signed, notes):
         storage.put(upload)
     verify(version)
@@ -366,6 +384,9 @@ def main(argv: Optional[list] = None) -> int:
     from src.release_keys import TRUSTED_KEYS
 
     base = os.environ.get("DOWNLOADS_BASE") or release_verify.DOWNLOADS_BASE
+    if not base.rstrip("/").endswith("/" + PREFIX.rstrip("/")):
+        logger.error("release storage step refused: DOWNLOADS_BASE does not end with /%s", PREFIX.rstrip("/"))
+        return 1
     verify = lambda version: verify_public(base, version, TRUSTED_KEYS)  # noqa: E731
     try:
         storage = AwsCliStorage(os.environ.get("SPACES_BUCKET", ""), os.environ.get("SPACES_REGION", ""))

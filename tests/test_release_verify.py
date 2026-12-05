@@ -134,6 +134,23 @@ def test_reinstall_accepts_the_installed_version_but_never_an_older_one():
         rv.verify_manifest(m, sig, key.table(), not_older_than="3.0.1")
 
 
+@pytest.mark.parametrize("installed", [
+    {"installed_version": "3.0.0"}, {"not_older_than": "3.0.0"},
+])
+def test_lower_version_only_with_the_rollback_marker_and_a_higher_sequence(installed):
+    key = Key()
+
+    def check(min_sequence, **extra):
+        m = manifest_bytes(version="2.3.0", sequence=600, **extra)
+        return rv.verify_manifest(m, key.sig_doc(m), key.table(), min_sequence=min_sequence, **installed)
+
+    assert check(500, rollback=True)["version"] == "2.3.0"
+    for min_sequence, extra in ((500, {}), (500, {"rollback": "true"}), (600, {"rollback": True}),
+                                (0, {"rollback": True})):
+        with pytest.raises(ReleaseRejected):
+            check(min_sequence, **extra)
+
+
 @pytest.mark.parametrize("name,path", [
     ("install.sh", "stable/install.sh"),
     ("install.sh", "releases/3.0.0/../2.0.0/install.sh"),

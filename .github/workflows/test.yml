@@ -1,4 +1,4 @@
-# Pytest on every push and PR. Fast - no real hardware touched; the
+# Pytest on pushes to and PRs into main / production. Fast - no real hardware touched; the
 # fixtures stub USB / LAN / BT discovery and the FastAPI TestClient
 # runs the app in-process.
 #
@@ -10,7 +10,9 @@ name: test
 on:
   push:
     branches: [main, production]
+  # PRs into main and production only: no CI on any other branch (int).
   pull_request:
+    branches: [main, production]
 
 permissions:
   contents: read

@@ -83,6 +83,21 @@ def test_accepted_manifest_sets_release_and_persists_sequence(tmp_path):
     assert restarted.latest_version is None
 
 
+def test_signed_rollback_is_offered_and_the_floor_waits_for_the_install(tmp_path):
+    key, state = Key(), tmp_path / "update_state.json"
+    state.write_text('{"sequence": 500}', encoding="utf-8")
+    m = manifest_bytes(version="2.2.0", sequence=600, rollback=True)
+    c = _checker(key, state, (m, key.sig_doc(m)))
+    asyncio.run(c.check_once())
+    assert c.has_update is True
+    assert c.last_sequence == 500  # the install path still sees 600 > floor
+
+    plain = manifest_bytes(version="2.2.0", sequence=600)
+    c = _checker(key, state, (plain, key.sig_doc(plain)))
+    asyncio.run(c.check_once())
+    assert c.has_update is False
+
+
 def test_rejected_manifest_leaves_no_update(tmp_path):
     key, attacker = Key(), Key()
     m = manifest_bytes(version="9.0.0")

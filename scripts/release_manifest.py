@@ -133,12 +133,15 @@ def resign_manifest(
     """Rollback: the already published manifest of an earlier version, signed
     again with a NEW, higher sequence. The old signature must verify first
     (only a manifest we published is ever re-signed); version, files and
-    hashes stay as they were. Returns (manifest bytes, signature document)."""
+    hashes stay as they were. The new manifest carries `"rollback": true`,
+    the only thing that lets a client take a LOWER version than it runs
+    (a normal publish never sets it). Returns (manifest bytes, signature
+    document)."""
     key_id = key_id_for(public_key, keys)
     doc = release_verify.verify_manifest(manifest, signature, keys, channel=channel)
     if sequence <= doc["sequence"]:
         raise SigningRefused(f"new sequence {sequence} is not higher than the old {doc['sequence']}")
-    doc = {**doc, "sequence": sequence, "published_at": published_at or _utc_now()}
+    doc = {**doc, "sequence": sequence, "published_at": published_at or _utc_now(), "rollback": True}
     new_manifest = serialize_manifest(doc)
     new_signature = sig_document(key_id, sign(new_manifest))
     release_verify.verify_manifest(new_manifest, new_signature, keys, channel=channel, min_sequence=sequence)

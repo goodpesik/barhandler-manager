@@ -83,14 +83,14 @@ def test_aws_storage_refuses_every_key_outside_its_prefix(tmp_path):
     assert "s3://petshandler/device-handler/releases/2.3.0/" in calls[1]
 
 
-def _release(tmp_path):
+def _release(tmp_path, **manifest_extra):
     dist, signed = tmp_path / "dist", tmp_path / "signed"
     dist.mkdir()
     signed.mkdir()
     for name in ("device-handler-setup.exe", "install.sh", "barhandler-manager.tar.gz"):
         (dist / name).write_bytes(name.encode())
         (signed / f"{name}.sig").write_bytes(b"{}")
-    (signed / "manifest.json").write_bytes(b"manifest")
+    (signed / "manifest.json").write_bytes(manifest_bytes(version="3.0.0", sequence=700, **manifest_extra))
     (signed / "manifest.json.sig").write_bytes(b"sig")
     notes = tmp_path / "notes.html"
     notes.write_bytes(b"<p>notes</p>")
@@ -121,6 +121,20 @@ def test_publish_refuses_a_version_not_newer_than_the_channel(tmp_path):
     assert storage.events == []
 
 
+@pytest.mark.parametrize("stable_sequence,extra", [(700, {}), (100, {"rollback": True})])
+def test_publish_refuses_a_sequence_not_above_stable_or_a_rollback_marker(tmp_path, stable_sequence, extra):
+    storage = FakeStorage({"device-handler/stable/manifest.json": manifest_bytes(version="2.3.0", sequence=stable_sequence)})
+    dist, signed, notes = _release(tmp_path, **extra)
+    with pytest.raises(rs.StorageRefused):
+        rs.publish(storage, "3.0.0", dist, signed, notes, verify=lambda v: None, work=tmp_path)
+    assert storage.events == []
+
+
+def test_aws_storage_refuses_a_bucket_other_than_petshandler():
+    with pytest.raises(rs.StorageRefused):
+        rs.AwsCliStorage("petshandler-backups", "sfo3", run=lambda cmd, **kw: None)
+
+
 def test_prune_keeps_the_newest_ten_and_the_protected_ones():
     versions = [f"2.{minor}.0" for minor in range(1, 14)] + ["3.0.0"]  # 14, semver order != text order
     storage = FakeStorage(versions=versions)
@@ -145,7 +159,9 @@ def test_republish_resigns_the_old_release_with_a_higher_sequence(tmp_path):
 
     doc = rv.verify_manifest(published, storage.objects["device-handler/stable/manifest.json.sig"],
                              key.table(), min_sequence=501)
-    assert (doc["version"], doc["sequence"]) == ("2.3.0", 501)
+    assert (doc["version"], doc["sequence"], doc["rollback"]) == ("2.3.0", 501, True)
+    assert rv.verify_manifest(published, storage.objects["device-handler/stable/manifest.json.sig"],
+                              key.table(), installed_version="3.0.0", min_sequence=500)
     assert doc["files"] == rv.parse_manifest(old)["files"]
     assert storage.objects["device-handler/stable/manifest.json"] == published
     assert storage.objects["device-handler/stable/install.sh"] == b"hello"
@@ -164,3 +180,23 @@ def test_aws_storage_get_treats_only_a_missing_object_as_absent(tmp_path):
         return subprocess.CompletedProcess(cmd, 1, "", "An error occurred (403) Forbidden")
     with pytest.raises(rs.StorageRefused):
         rs.AwsCliStorage("petshandler", "sfo3", run=run).get("device-handler/stable/manifest.json", tmp_path / "m")
+
+
+@pytest.mark.parametrize("stderr,expected", [
+    ("An error occurred (404) when calling the HeadObject operation: Not Found", False),
+    ("An error occurred (NoSuchKey) when calling the HeadObject operation: none", False),
+    ("Could not connect to the endpoint URL: 404 retries left", rs.StorageRefused),
+])
+def test_aws_storage_get_reads_the_missing_key_from_the_head_object_error(tmp_path, stderr, expected):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 254, "", stderr)
+    storage = rs.AwsCliStorage("petshandler", "sfo3", run=run)
+    if expected is False:
+        assert storage.get("device-handler/stable/manifest.json", tmp_path / "m") is False
+    else:
+        with pytest.raises(expected):
+            storage.get("device-handler/stable/manifest.json", tmp_path / "m")
+    assert len(calls) == 1 and "head-object" in calls[0]

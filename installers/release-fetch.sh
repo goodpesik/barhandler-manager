@@ -42,7 +42,9 @@ release_download() {
 # and RELEASE_FLOOR (installed version, or empty: an older release is
 # refused, the same one may be reinstalled). BHM_MIN_SEQUENCE, set by the
 # manager when it starts an update, is the last manifest sequence it
-# accepted: an older signed manifest is refused too. Non-zero = nothing to use.
+# accepted: an older signed manifest is refused too, and only a manifest
+# signed as a rollback with a sequence above it may be an older version.
+# Non-zero = nothing to use.
 fetch_verified() {
     local name="$1" dir="$2" version
     local floor=()

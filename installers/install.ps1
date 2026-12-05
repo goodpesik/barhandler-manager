@@ -96,7 +96,8 @@ function Write-ReleaseVerifier([string]$Dir) {
 # Verify = the verifier command (python, its arguments). Floor = installed
 # version or '': an older release is refused, the same one may be reinstalled.
 # BHM_MIN_SEQUENCE (set by the manager when it starts an update) = the last
-# manifest sequence it accepted: an older signed manifest is refused too.
+# manifest sequence it accepted: an older signed manifest is refused too, and
+# only a manifest signed as a rollback above it may be an older version.
 # Copied into update.ps1 as is, so it uses nothing but its parameters and
 # that variable.
 function Get-VerifiedRelease {

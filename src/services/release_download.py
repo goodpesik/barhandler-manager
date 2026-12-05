@@ -5,7 +5,8 @@ back.
 Order, every time:
 1. download `stable/manifest.json` + `.sig` and verify them with
    release_verify (trusted key, product/channel, version strictly newer than
-   the installed one, sequence not below the last accepted one);
+   the installed one or a signed rollback above the floor, sequence not
+   below the last accepted one);
 2. a cached copy of the file is used only when it still matches the size and
    SHA-256 of THAT manifest; a changed or stale copy is downloaded again;
 3. a download goes to a part file of its own (unique name, created

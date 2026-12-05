@@ -51,14 +51,15 @@ class Key:
         return json.dumps({"key_id": key_id, "sig": base64.b64encode(sign(self.seed, message)).decode()}).encode()
 
 
-def manifest_bytes(version="3.0.0", sequence=100, channel="stable", product="device-handler", files=None) -> bytes:
+def manifest_bytes(version="3.0.0", sequence=100, channel="stable", product="device-handler", files=None,
+                   **extra) -> bytes:
     if files is None:
         files = {"install.sh": {"path": f"releases/{version}/install.sh", "size": 5, "sha256": hashlib.sha256(b"hello").hexdigest()}}
     return json.dumps({
         "schema": 1, "product": product, "channel": channel, "version": version,
         "sequence": sequence, "published_at": "2026-12-20T10:00:00Z",
         "notes_url": f"https://downloads.example/device-handler/releases/{version}/notes.html",
-        "files": files,
+        "files": files, **extra,
     }).encode()
 
 
