@@ -397,7 +397,12 @@ async def deactivate(request: Request) -> dict:
         )
     # PET-1728 — the browsers paired to sign for this till go with it: a shop
     # that switches offline mode on again approves its browsers again.
-    request.app.state.fiscal_pairings.forget_product(product)
+    try:
+        request.app.state.fiscal_pairings.forget_product(product)
+    except fiscal_pairing.PairingRefused:
+        # The till's secrets are already gone, so switching off goes on; the
+        # pairings stay listed on the manager page, where they can be revoked.
+        log.warning("offline switch-off (%s): its browser pairings could not be removed", product)
     try:
         if svc is not None:
             await svc.stop_service()
@@ -527,8 +532,9 @@ OPEN, PAIRED = "open", "paired"
 _FISCAL_ROUTES: tuple[tuple[str, dict[str, str]], ...] = (
     # The registers of this computer and what state each one is in.
     ("", {"GET": OPEN}),
-    # What the tax service has registered for the owner of a key.
-    ("/lookup", {"POST": OPEN}),
+    # What the tax service has registered for the owner of a key: the
+    # service signs its request to the tax service with that key.
+    ("/lookup", {"POST": PAIRED}),
     # Add a register; save or remove one by its id.
     ("/registers", {"POST": OPEN}),
     (rf"/registers/{_REGISTER_ID}", {"PUT": OPEN, "PATCH": OPEN, "DELETE": PAIRED}),
@@ -718,7 +724,7 @@ async def _own_page_only(request: Request) -> None:
     )
     raise HTTPException(status_code=403, detail={
         "code": "own_page_only",
-        "message": "Цю дію можна виконати лише на сторінці Девайс менеджера на цьому комп'ютері.",
+        "message": "Цю дію можна виконати лише на сторінці Девайс менеджера на цьому компʼютері.",
     })
 
 
@@ -800,7 +806,12 @@ async def list_pairings(request: Request) -> dict:
 
 @router.delete("/pairings/{pairing_id}", dependencies=[Depends(_own_page_only)])
 async def revoke_pairing(pairing_id: str, request: Request) -> dict:
-    if not _pairings(request).revoke(pairing_id):
+    try:
+        revoked = _pairings(request).revoke(pairing_id)
+    except fiscal_pairing.PairingRefused as e:
+        log.warning("offline pairing: revoke of %s not saved: %s", pairing_id[:64], e.detail["code"])
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    if not revoked:
         log.warning("offline pairing: revoke of unknown pairing %s", pairing_id[:64])
         raise HTTPException(status_code=404, detail={
             "code": "fiscal_pairing_unknown_id", "message": "Підтвердження доступу не знайдено.",
@@ -812,4 +823,8 @@ async def revoke_pairing(pairing_id: str, request: Request) -> dict:
 async def revoke_all_pairings(request: Request) -> dict:
     """Revoke every pairing, or every pairing of `?product=` when it is given."""
     product = _product(request) if request.query_params.get("product") else None
-    return {"removed": _pairings(request).forget_product(product)}
+    try:
+        return {"removed": _pairings(request).forget_product(product)}
+    except fiscal_pairing.PairingRefused as e:
+        log.warning("offline pairing: revoking all (%s) not saved: %s", product or "all products", e.detail["code"])
+        raise HTTPException(status_code=e.status, detail=e.detail)

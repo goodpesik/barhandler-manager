@@ -66,19 +66,51 @@ def test_a_request_expires_and_no_more_than_three_wait(tmp_path):
     clock = Clock()
     store = _store(tmp_path, clock)
     first = store.request("petshandler", PAGE, "", verifier_of(SECRET))
-    store.request("petshandler", PAGE, "", verifier_of(SECRET))
-    store.request("petshandler", PAGE, "", verifier_of(SECRET))
+    store.request("petshandler", "https://app.petshandler.com", "", verifier_of(SECRET))
+    store.request("fitstudiocrm", "https://work.fitshandler.com", "", verifier_of(SECRET))
     with pytest.raises(PairingRefused) as refused:
-        store.request("petshandler", PAGE, "", verifier_of(SECRET))
+        store.request("petshandler", "https://admin.petshandler.com", "", verifier_of(SECRET))
     assert refused.value.status == 429
     clock.now += fiscal_pairing.PENDING_TTL_S
     assert store.request_state(first.id, PAGE) == fiscal_pairing.EXPIRED
     with pytest.raises(PairingRefused):
         store.approve(first.id)
     # Expired requests no longer count against the cap.
-    store.request("petshandler", PAGE, "", verifier_of(SECRET))
+    store.request("petshandler", "https://admin.petshandler.com", "", verifier_of(SECRET))
     # Another page is told nothing about a request it did not make.
     assert store.request_state(first.id, "https://app.petshandler.com") is None
+
+
+def test_a_page_holds_one_place_in_the_queue_its_newer_request_replaces_the_older(tmp_path):
+    store = _store(tmp_path)
+    older = store.request("petshandler", PAGE, "", verifier_of(SECRET))
+    newer = store.request("fitstudiocrm", PAGE, "", verifier_of(SECRET))
+    assert store.request_state(older.id, PAGE) == fiscal_pairing.EXPIRED
+    assert [r["id"] for r in store.waiting()] == [newer.id]
+    with pytest.raises(PairingRefused):
+        store.approve(older.id)
+    # Another page still finds room beside it.
+    other = store.request("petshandler", "https://app.petshandler.com", "", verifier_of(SECRET))
+    assert {r["id"] for r in store.waiting()} == {newer.id, other.id}
+
+
+@pytest.mark.parametrize("revoke_all", [False, True], ids=["revoke-one", "switch-product-off"])
+def test_a_removal_that_cannot_be_saved_is_refused_and_the_pairing_kept(tmp_path, monkeypatch, revoke_all):
+    store = _store(tmp_path)
+    header = _paired(store)
+    pairing_id = header.split(".")[0]
+    monkeypatch.setattr(fiscal_pairing.os, "replace", _fail_write)
+    with pytest.raises(PairingRefused) as refused:
+        store.forget_product("petshandler") if revoke_all else store.revoke(pairing_id)
+    assert refused.value.status == 500
+    assert refused.value.detail["code"] == "fiscal_pairing_save_failed"
+    # Memory matches the file: the pairing a restart would load still checks.
+    assert store.check(header, "petshandler", PAGE).refusal is None
+    assert _store(tmp_path).check(header, "petshandler", PAGE).refusal is None
+
+
+def _fail_write(*_args):
+    raise OSError("disk full")
 
 
 def test_only_the_verifier_is_kept_on_disk_readable_by_this_user_only(tmp_path):

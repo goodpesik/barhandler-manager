@@ -101,13 +101,14 @@ registration matching the role implied by the endpoint
 The register routes under `/offline/fiscal…` that sign with the shop's key or
 remove data need a pairing of the calling browser, approved by a person on the
 manager's own page (`http://localhost:9999`). The rest of the register routes
-(list, lookup, add/save/PATCH a register, `cashier-key/prepare`, GET/PUT
+(list, add/save/PATCH a register, `cashier-key/prepare`, GET/PUT
 registration) need only `X-Api-Key` and an allowed page, as before.
 
 Routes that need a pairing (`?product=` as for every register route):
 
 | Method | Path below `/offline/fiscal` |
 |---|---|
+| `POST` | `/lookup` |
 | `DELETE` | `/registers/{id}` |
 | `POST` | `/registers/{id}/cashier-key/check` |
 | `POST` | `/registers/{id}/grant` |
@@ -133,7 +134,9 @@ Pairing, from the app:
    Answer `200 {"id", "code", "expiresIn"}`: `code` is 6 digits, the request
    waits `expiresIn` seconds (300). Only the products' admin pages may ask
    (403 `fiscal_pairing_origin_not_allowed` from any other page); at most 3
-   requests wait at once (429 `fiscal_pairing_too_many`).
+   requests wait at once (429 `fiscal_pairing_too_many`), one per page: a new
+   request from the same page replaces its older one, which then reads
+   `expired`.
 3. Show the code and ask the person to open `http://localhost:9999` and
    approve it there. Poll `GET /offline/pairing/{id}?product=<product>` from
    the same page: `{"status": "pending" | "approved" | "refused" | "expired"}`;

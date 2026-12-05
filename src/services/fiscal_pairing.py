@@ -44,6 +44,9 @@ PENDING_TTL_S = 5 * 60
 #: Requests waiting at once; a page asking for more is refused, so a script
 #: cannot bury the real request under a pile of codes.
 MAX_PENDING = 3
+#: Requests waiting at once from one page: a new one from the same page
+#: replaces its older one, so no single page holds every place in the queue.
+MAX_PENDING_PER_PAGE = 1
 #: Pairings kept per product; past it the one used longest ago goes.
 MAX_PAIRINGS_PER_PRODUCT = 20
 LABEL_MAX = 60
@@ -58,7 +61,7 @@ REQUIRED = {
     "code": "fiscal_pairing_required",
     "message": (
         "Підписання фіскальних документів із цієї сторінки не підтверджено на цьому "
-        "комп'ютері. Оновіть сторінку застосунку й підтвердьте доступ у Девайс менеджері."
+        "компʼютері. Оновіть сторінку застосунку й підтвердьте доступ у Девайс менеджері."
     ),
 }
 UNKNOWN = {
@@ -67,6 +70,12 @@ UNKNOWN = {
         "Підтвердження доступу для цієї сторінки не знайдено в Девайс менеджері. "
         "Підтвердьте доступ ще раз."
     ),
+}
+
+
+SAVE_FAILED = {
+    "code": "fiscal_pairing_save_failed",
+    "message": "Не вдалося зберегти зміни дозволів на цьому компʼютері. Спробуйте ще раз.",
 }
 
 
@@ -137,6 +146,7 @@ class FiscalPairings:
         if not isinstance(verifier, str) or not _VERIFIER.fullmatch(verifier):
             raise PairingRefused(400, {"code": "bad_request", "message": "Некоректний запит."})
         self._prune()
+        self._make_room_for_page(origin)
         waiting = [r for r in self._requests.values() if r.state == PENDING]
         if len(waiting) >= MAX_PENDING:
             raise PairingRefused(429, {
@@ -207,10 +217,17 @@ class FiscalPairings:
         return [p.public() for p in self._pairings.values()]
 
     def revoke(self, pairing_id: str) -> bool:
+        """Remove a pairing; PairingRefused(500) when the file cannot be written.
+
+        On a failed write the pairing is put back, so what the manager checks
+        is what it would load after a restart.
+        """
         gone = self._pairings.pop(pairing_id, None)
         if gone is None:
             return False
-        self._save()
+        if not self._save():
+            self._pairings[gone.id] = gone
+            raise PairingRefused(500, SAVE_FAILED)
         log.info("fiscal pairing %s revoked on the manager page (%s from %s)",
                  gone.id, gone.product, gone.origin)
         return True
@@ -222,7 +239,9 @@ class FiscalPairings:
             return 0
         for p in gone:
             del self._pairings[p.id]
-        self._save()
+        if not self._save():
+            self._pairings.update((p.id, p) for p in gone)
+            raise PairingRefused(500, SAVE_FAILED)
         log.info("fiscal pairings removed: %d (%s)", len(gone), product or "all products")
         return len(gone)
 
@@ -279,6 +298,16 @@ class FiscalPairings:
             if now >= r.expires_at + PENDING_TTL_S:
                 del self._requests[r.id]
 
+    def _make_room_for_page(self, origin: str) -> None:
+        """Retire this page's oldest waiting requests past its share of the queue."""
+        own = sorted(
+            (r for r in self._requests.values() if r.state == PENDING and r.origin == origin),
+            key=lambda r: r.expires_at,
+        )
+        for old in own[: max(0, len(own) - MAX_PENDING_PER_PAGE + 1)]:
+            old.state = EXPIRED
+            log.info("fiscal pairing request %s (%s) replaced by a newer one from %s", old.id, old.product, origin)
+
     def _make_room(self, product: str) -> None:
         own = [p for p in self._pairings.values() if p.product == product]
         if len(own) < MAX_PAIRINGS_PER_PRODUCT:
@@ -306,8 +335,11 @@ class FiscalPairings:
             and _VERIFIER.fullmatch(p.verifier)
         }
 
-    def _save(self) -> None:
-        """Write the pairings readable by this user only, replacing the file whole."""
+    def _save(self) -> bool:
+        """Write the pairings readable by this user only, replacing the file whole.
+
+        False when the file could not be written; the caller decides what that means.
+        """
         body = json.dumps({"pairings": [asdict(p) for p in self._pairings.values()]}, ensure_ascii=False)
         tmp = self.path.with_name(self.path.name + ".tmp")
         try:
@@ -318,6 +350,8 @@ class FiscalPairings:
             os.replace(tmp, self.path)
         except OSError as e:
             log.warning("fiscal pairings could not be saved to %s: %r", self.path, e)
+            return False
+        return True
 
 
 def verifier_of(secret: str) -> str:

@@ -366,7 +366,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
         <span id="uplink-detected" class="muted">—</span>
       </label>
       <p id="uplink-hint" class="modal-desc" data-i18n="uplink_hint" style="margin-top:8px;">
-        Щоб активувати з'єднання, відкрий свій POS-додаток
+        Щоб активувати зʼєднання, відкрий свій POS-додаток
         (BarHandler / FitStudio / PetsHandler) у браузері — менеджер
         автоматично визначить tenant з домену клієнта.
       </p>
@@ -566,7 +566,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       updated_label: "оновлено",
       btn_update: "⬆ Оновити",
       btn_uninstall: "🗑 Видалити менеджер",
-      uninstall_confirm: "Зняти менеджер пристроїв із цього комп'ютера?",
+      uninstall_confirm: "Зняти менеджер пристроїв із цього компʼютера?",
       uninstall_purge: "Видалити й налаштування разом із переліком пристроїв?\n\nСкасувати — лишити їх на місці.",
       uninstall_started: "Менеджер знімається",
       uninstall_error: "Не вдалося зняти: {err}",
@@ -666,7 +666,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       uplink_desc2: "і дозволяє підтримці запускати безпечні діагностичні команди (USB-сканування, перевірка мережі, перевірка терміналу, тест підключення). Без чутливих даних — api-key редактиться.",
       uplink_status_label: "Статус підключення",
       uplink_detected_label: "Виявлений клієнт",
-      uplink_hint: "Щоб активувати з'єднання, відкрий свій POS-додаток (BarHandler / FitStudio / PetsHandler) у браузері — менеджер автоматично визначить tenant з домену клієнта.",
+      uplink_hint: "Щоб активувати зʼєднання, відкрий свій POS-додаток (BarHandler / FitStudio / PetsHandler) у браузері — менеджер автоматично визначить tenant з домену клієнта.",
       btn_close: "Закрити",
       uplink_disable: "Вимкнути",
       uplink_enable: "Підключити",

@@ -1821,8 +1821,10 @@ SECRET = "a" * 43
 def test_every_register_route_is_classified_and_signing_ones_need_a_pairing():
     needs = [need for _, methods in offline_routes._FISCAL_ROUTES for need in methods.values()]
     assert set(needs) == {offline_routes.OPEN, offline_routes.PAIRED}
-    assert len(PAIRED_ROUTES) == 13 and len(OPEN_ROUTES) == 8
+    assert len(PAIRED_ROUTES) == 14 and len(OPEN_ROUTES) == 7
     assert ("POST", "/offline/fiscal/registers/r-1/shift/close") in PAIRED_ROUTES
+    # The lookup signs its request to the tax service with the key.
+    assert ("POST", "/offline/fiscal/lookup") in PAIRED_ROUTES
     assert ("PUT", "/offline/fiscal/registers/r-1") in OPEN_ROUTES
 
 
@@ -1921,6 +1923,23 @@ def test_switching_offline_mode_off_removes_the_pairings_of_that_till(strict, cl
     )
     assert r.status_code == 403 and r.json()["detail"]["code"] == "fiscal_pairing_unknown"
     assert _forwarded(svc) == 0
+
+
+def test_a_revoke_that_cannot_be_saved_answers_an_error_and_keeps_the_pairing(strict, client_for, monkeypatch):
+    svc, c = _activated(client_for)
+    header = _pair(c)
+    store = c.app.state.fiscal_pairings
+    real_save, disk_full = store._save, [True]
+    monkeypatch.setattr(store, "_save", lambda: False if disk_full[0] else real_save())
+    r = c.delete(f"/offline/pairings/{header.split('.')[0]}", headers={**KEY, **OWN_PAGE})
+    assert r.status_code == 500 and r.json()["detail"]["code"] == "fiscal_pairing_save_failed", r.text
+    disk_full[0] = False
+    ok = c.post(
+        "/offline/fiscal/registers/r-1/grant", json={},
+        headers={**KEY, "Origin": OUR_PAGE, "X-Fiscal-Pairing": header},
+    )
+    assert ok.status_code == 200, ok.text
+    assert _forwarded(svc) == 1
 
 
 def test_the_dashboard_cannot_be_framed(client_for):
