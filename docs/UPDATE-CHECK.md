@@ -61,8 +61,11 @@ update.
   `release_verify.version_rejection`, used by the update check, the update
   route and the `release_verify.py` CLI the installers and
   `update.sh` / `update.ps1` call. A fresh install is unaffected.
-- Until the real public keys replace the placeholders in
-  `src/release_keys.py`, every manifest is rejected (fail closed).
+- Trusted keys live in `src/release_keys.py`: `dh-ci-1` signs every normal
+  release in CI; `dh-recovery-1` is kept offline and is used only to sign an
+  emergency release that rotates the CI key. Both keys verify any manifest.
+  A table entry that does not decode to 32 bytes rejects every manifest
+  (fail closed).
 
 ## Endpoints
 

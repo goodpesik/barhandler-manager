@@ -11,8 +11,8 @@ exact published `manifest.json` bytes; nobody re-serialises before checking.
 `manifest.json.sig` is JSON: {"key_id": "<id>", "sig": "<base64 of 64 bytes>"}.
 
 Acceptance rules (every failure raises ReleaseRejected and nothing is used):
-1. the signature is valid under a TRUSTED key_id (placeholder keys are never
-   trusted, so a build that still carries them refuses every manifest);
+1. the signature is valid under a TRUSTED key_id (a table value that does not
+   decode to a 32-byte public key is never trusted);
 2. product and channel match;
 3. the version is strictly newer than the installed one, when the caller
    passes `installed_version` (install/update paths: no downgrade, even with a
@@ -157,7 +157,7 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
 
 def decode_public_key(value: str) -> Optional[bytes]:
     """Base64 of exactly 32 raw bytes -> the bytes.
-    Anything else (a placeholder, a typo, a wrong length) -> None, which makes
+    Anything else (a typo, a wrong length) -> None, which makes
     every signature under that key_id fail."""
     try:
         raw = base64.b64decode(value, validate=True)
@@ -172,7 +172,7 @@ def trusted_key(keys: Mapping[str, str], key_id: str) -> bytes:
     raw = decode_public_key(keys[key_id])
     if raw is None:
         raise ReleaseRejected(
-            f"trusted key {key_id!r} is not a valid public key (placeholder build refuses every release)",
+            f"trusted key {key_id!r} is not a valid public key",
         )
     return raw
 

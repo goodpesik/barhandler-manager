@@ -101,11 +101,26 @@ def test_unknown_key_id_is_rejected():
         rv.verify_manifest(m, key.sig_doc(m, key_id="dh-ci-9"), key.table())
 
 
-def test_embedded_placeholder_keys_refuse_every_manifest():
+def test_embedded_keys_are_valid_ed25519_points():
+    assert set(TRUSTED_KEYS) == {"dh-ci-1", "dh-recovery-1"}
+    for value in TRUSTED_KEYS.values():
+        raw = rv.decode_public_key(value)
+        assert raw is not None and len(raw) == 32
+        assert rv._decode_point(raw) is not None
+
+
+def test_embedded_keys_refuse_a_manifest_signed_by_any_other_key():
     key, m = Key(), manifest_bytes()
     for key_id in TRUSTED_KEYS:
-        with pytest.raises(ReleaseRejected, match="not a valid public key"):
+        with pytest.raises(ReleaseRejected, match="does not verify"):
             rv.verify_manifest(m, key.sig_doc(m, key_id=key_id), TRUSTED_KEYS)
+
+
+def test_a_table_value_that_is_not_a_public_key_refuses_every_manifest():
+    key, m = Key(), manifest_bytes()
+    for bad in ("not-a-key", base64.b64encode(bytes(31)).decode()):
+        with pytest.raises(ReleaseRejected, match="not a valid public key"):
+            rv.verify_manifest(m, key.sig_doc(m), {"dh-ci-1": bad})
 
 
 @pytest.mark.parametrize("kwargs", [{"channel": "beta"}, {"product": "other"}])
