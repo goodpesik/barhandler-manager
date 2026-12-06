@@ -120,7 +120,6 @@ import yaml
     "workflow,windows,mac",
     [
         (".github/workflows/publish.yml", "build-windows-exe", "build-macos-app"),
-        (".github/workflows/build-exe-dev.yml", "build-windows", "build-macos"),
     ],
 )
 def test_both_installers_carry_the_runtime_when_its_secrets_are_set(workflow, windows, mac):
@@ -156,6 +155,17 @@ def test_both_installers_carry_the_runtime_when_its_secrets_are_set(workflow, wi
     assert mac_names.index("Offline runtime") < mac_names.index(sign)
     runtime = next(s for s in mac_steps if s.get("name") == "Offline runtime")
     assert runtime["with"]["out"].startswith("dist/Device Handler.app/Contents/Resources/offline-runtime/")
+
+
+def test_the_nightly_build_reaches_no_secrets():
+    # Any branch can run the nightly workflow, so it must not see the
+    # private-repo token or the signing secrets; its builds carry no
+    # offline runtime.
+    text = (ROOT / ".github/workflows/build-exe-dev.yml").read_text()
+    assert "secrets." not in text
+    jobs = yaml.safe_load(text)["jobs"]
+    for job in jobs.values():
+        assert not [s for s in job["steps"] if s.get("uses") == "./.github/actions/offline-runtime"]
 
 
 def _app_env_check(app_env: str, required: str | None) -> subprocess.CompletedProcess:
