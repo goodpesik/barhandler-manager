@@ -3,6 +3,9 @@
 POST /system/update  — spawns update.sh as a detached process and returns
                        immediately. The manager will restart itself within
                        a few seconds as the installer replaces the code.
+                       Anything downloaded for it is verified against the
+                       signed release manifest first.
+GET  /system/update/installer — the verified Windows installer, as a download.
 GET  /system/uplink  — current uplink config + live connection status.
 POST /system/uplink  — write a new uplink block into config.yaml and
                        SIGTERM self so the service manager respawns with
@@ -14,8 +17,10 @@ from __future__ import annotations
 import asyncio
 import datetime as _dt
 import os
+import logging
 import platform
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -23,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 router = APIRouter()
@@ -36,6 +42,10 @@ FROZEN = bool(getattr(sys, "frozen", False))
 from src.config import APP_DIR
 from src.version import installed_version
 from src.services.busy import busy_refusal
+from src.services import release_download, update_check
+from src.release_verify import ReleaseRejected
+
+logger = logging.getLogger(__name__)
 
 # Встановлений мак-застосунок (.dmg/.pkg), а не скриптова інсталяція й не вінда.
 IS_MAC_APP_INSTALL = bool(getattr(sys, "frozen", False)) and sys.platform == "darwin"
@@ -57,20 +67,23 @@ WIN_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 WIN_DETACHED_PROCESS = 0x00000008
 
 
-# BH-176 — на вінді оновлення качає БРАУЗЕР, а не ми.
-#
-# Ми пробували зробити це самі: завантажити інсталятор і відкрити його з
-# нашого процесу. Цей шлях щоразу ламався по-різному — то беззвучний режим і
-# невидимий діалог SmartScreen (BH-161), то дитина, що вмирала разом із нами
-# (BH-174), то новий процес не міг зайняти порт, бо старий ще тримав його, і
-# дашборд далі показував стару версію.
-#
-# Той самий інсталятор, завантажений людиною з браузера й запущений руками,
-# ставиться без жодної з цих пригод. Тож кнопка «Оновити» тепер просто віддає
-# браузеру адресу файла: далі все робить сама людина, як вона й робила б.
-WIN_INSTALLER_URL = (
-    "https://github.com/goodpesik/barhandler-manager"
-    "/releases/latest/download/device-handler-setup.exe"
+# BH-176: on Windows the PERSON runs the installer; the manager never starts
+# it. Starting it ourselves broke every time (silent mode hid the SmartScreen
+# dialog, BH-161; the child died with the manager, BH-174; the new process
+# could not take the port). PET-1736: the manager downloads the installer,
+# verifies it against the signed release manifest, and the dashboard saves it
+# from INSTALLER_ROUTE. Only a file that passed verification is ever served.
+WIN_INSTALLER_NAME = "device-handler-setup.exe"
+INSTALLER_ROUTE = "/system/update/installer"
+# Verified release files live in the manager's own data folder.
+_UPDATE_CACHE = APP_DIR / "updates"
+# One update or installer download at a time: both write the same cache, and
+# the file one of them verified must not change before it is used.
+_update_lock = asyncio.Lock()
+_UPDATE_IN_PROGRESS = "Оновлення вже виконується. Дочекайтеся його завершення."
+_UPDATE_NOT_VERIFIED = (
+    "Оновлення не встановлено: не вдалося завантажити або перевірити нову версію. "
+    "Спробуйте пізніше; якщо помилка повториться, зверніться до служби підтримки."
 )
 
 
@@ -78,9 +91,9 @@ def install_facts() -> dict:
     """PET-1117 — what the dashboard needs to know about THIS installation.
 
     BH-150: whether it is the installed mac app — the uninstall button is shown
-    only where it really removes something. BH-176: where the Windows installer
-    is downloaded from — empty where the manager updates itself (mac, the
-    script install).
+    only where it really removes something. BH-176: where the dashboard saves
+    the verified Windows installer from (INSTALLER_ROUTE) — empty where the
+    manager updates itself (mac, the script install).
 
     These used to be answered by a `GET /version` of this router, which is
     mounted under `/system` and so lived at `/system/version`, where nobody
@@ -90,7 +103,7 @@ def install_facts() -> dict:
     """
     return {
         "mac_app_install": IS_MAC_APP_INSTALL,
-        "update_download_url": WIN_INSTALLER_URL if (IS_WIN and FROZEN) else None,
+        "update_download_url": INSTALLER_ROUTE if (IS_WIN and FROZEN) else None,
     }
 
 
@@ -148,7 +161,9 @@ def _win_launcher(body: str) -> str:
     `trigger_update`) — замість `DETACHED_PROCESS`, який консоль і забирав.
     """
     script = _win_script_path()
-    script.write_text(body, encoding="utf-8")
+    # With a BOM: Windows PowerShell 5.1 reads a BOM-less script in the ANSI
+    # code page, and the body holds paths that may be non-ASCII (user name).
+    script.write_text(body, encoding="utf-8-sig")
     inner = (
         f'powershell -NoProfile -ExecutionPolicy Bypass -File "{script}"'
         f' >> "{_UPDATE_LOG}" 2>&1'
@@ -165,125 +180,170 @@ def _win_launcher(body: str) -> str:
     return f'cmd.exe /c "{inner}"' 
 
 
-def _build_update_argv() -> tuple[list[str], str]:
-    """Return the (argv, human-readable description) for the update
-    command on this OS. POSIX runs update.sh via bash; Windows runs
-    update.ps1 via powershell. Each falls back to pulling the upstream
-    installer directly when the on-disk helper is missing (e.g. a dev
-    checkout that was never `install`-ed).
+# PowerShell reads each of these as a single quote, not only the ASCII one.
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
+def _ps_quote(path: Path) -> str:
+    """A PowerShell single-quoted literal of `path`: every character
+    PowerShell takes for a single quote is doubled, so a profile folder like
+    O\u2019Neil cannot end the literal early."""
+    text = str(path)
+    for quote in _PS_SINGLE_QUOTES:
+        text = text.replace(quote, quote * 2)
+    return "'" + text + "'"
+
+
+def _ps_run_verified(path: Path, expected_sha256: str, *args: str) -> str:
+    """PowerShell that reads script `path` once, runs it only if the SHA-256
+    of exactly those bytes is `expected_sha256` (from the verified manifest),
+    and runs it from its UTF-8 text (a leading BOM dropped), the way the
+    installer-written update.ps1 runs the verified install.ps1: run as a file
+    without BOM, Windows PowerShell 5.1 would read it in the ANSI code page.
+    A mismatch (the file changed after the manager checked it) exits 1 and
+    runs nothing."""
+    run = " ".join([
+        "& ([scriptblock]::Create([System.Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF)))",
+        *args,
+    ])
+    return "; ".join([
+        f"$bytes = [System.IO.File]::ReadAllBytes({_ps_quote(path)})",
+        "$actual = [System.BitConverter]::ToString("
+        "[System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '')",
+        f"if ($actual -ne '{expected_sha256}') "
+        "{ Write-Host 'update: the installer changed after verification - nothing was run'; exit 1 }",
+        run,
+    ])
+
+
+def _update_payload_name() -> Optional[str]:
+    """The release file this installation updates from, or None when an
+    installed update helper (update.sh / update.ps1, written by the
+    installer) does the whole job itself."""
+    if IS_MAC_APP_INSTALL:
+        # BH-150: the mac app updates with ITS package, never with the script
+        # install; the architecture is the machine's, see _mac_host_arch().
+        return f"device-handler-{_mac_host_arch()}.pkg"
+    if IS_WIN:
+        return None if (_INSTALL_DIR / "update.ps1").exists() else "install.ps1"
+    return None if (_INSTALL_DIR / "update.sh").exists() else "install.sh"
+
+
+def _build_update_argv(
+    verified: Optional[Path] = None, expected_sha256: Optional[str] = None,
+) -> tuple[list[str] | str, str]:
+    """Return the (argv, human-readable description) for the update command
+    on this OS.
+
+    `verified` is the file _update_payload_name() named, already checked
+    against the signed manifest (see _verified_release_file); without it only
+    the installed helper script runs. Nothing downloaded is executed here
+    unless it went through that check first. On Windows the generated command
+    also re-hashes the bytes it runs against `expected_sha256` (the manifest
+    hash), closing the gap between the last check here and the read there.
 
     The 2-second sleep gives the HTTP response time to reach the browser
     before the manager restarts out from under it.
     """
-    if IS_WIN and FROZEN:
-        # Standalone .exe: завантажити інсталятор і ВІДКРИТИ його — так само,
-        # як це робить мак-збірка зі своїм .pkg.
-        #
-        # BH-161. Доти ми запускали його з `/VERYSILENT /SUPPRESSMSGBOXES`, і
-        # саме тиша все й зіпсувала. Наш інсталятор не підписаний, а файл,
-        # завантажений через `Invoke-WebRequest`, несе мітку Mark-of-the-Web —
-        # SmartScreen таку пару блокує діалогом. У беззвучному режимі той
-        # діалог невидимий: `-Wait` висить, у лозі ані рядка, менеджер живий зі
-        # старим pid. Рівно те, що ми бачили в клієнта, і розібрати це було
-        # нічим. Репутація SmartScreen рахується за хешем файлу, тож черговий
-        # реліз може почати блокуватись, хоч ми в цьому шляху нічого не міняли.
-        #
-        # Відкритий інсталятор робить помилку видимою людині: майстер показує
-        # і попередження SmartScreen, і запит прав. Вона натискає — і воно йде.
-        # Мінус у тому, що оновлення перестало бути автоматичним; плюс — воно
-        # перестало мовчки не відбуватись.
-        #
-        # Ім'я активу нове (BH-148/BH-149), і саме тому реліз публікує ще й
-        # КОПІЮ під старим ім'ям barhandler-setup.exe: копії, вже встановлені
-        # в полі, тягнуть старе ім'я цим самим кодом зі СВОЄЇ версії. Прибрати
-        # старий актив можна буде тоді, коли таких інсталяцій не лишиться.
-        inner = (
-            "$ErrorActionPreference = 'Stop'; "
-            "Start-Sleep -Seconds 2; "
-            "$u = 'https://github.com/goodpesik/barhandler-manager"
-            "/releases/latest/download/device-handler-setup.exe'; "
-            "$tmp = Join-Path $env:TEMP 'device-handler-setup.exe'; "
-            "try { "
-            "Write-Host \"update: downloading $u\"; "
-            "Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri $u -OutFile $tmp; "
-            "$len = (Get-Item $tmp).Length; "
-            "Write-Host \"update: downloaded $len bytes to $tmp\"; "
-            "if ($len -lt 100000) { "
-            "Write-Host 'update: installer download too small - nothing changed'; exit 1 }; "
-            # Мітку знімаємо все одно: менше причин для зайвого попередження.
-            "Unblock-File -Path $tmp -ErrorAction SilentlyContinue; "
-            "Write-Host 'update: opening installer for the operator'; "
-            # БЕЗ -Wait і без беззвучних прапорців: майстер відкривається перед
-            # людиною, а ця команда на нього не чекає — інакше вона висіла б
-            # рівно стільки, скільки людина його не бачить.
-            "Start-Process -FilePath $tmp; "
-            "Write-Host 'update: installer opened' "
-            "} catch { "
-            "Write-Host \"update: FAILED - $($_.Exception.Message)\"; exit 1 }"
-        )
-        return _win_launcher(inner), inner
-
     if IS_WIN:
-        script = _INSTALL_DIR / "update.ps1"
-        if script.exists():
-            inner = f"Start-Sleep -Seconds 2; & '{script}'"
+        if verified is None:
+            inner = f"Start-Sleep -Seconds 2; & {_ps_quote(_INSTALL_DIR / 'update.ps1')}"
         else:
-            # Fallback: pull install.ps1 and run it in upgrade mode.
-            # Invoke-WebRequest throws on a failed download (unlike a
-            # silent `curl|bash`), so a network blip surfaces in the log.
-            inner = (
-                "Start-Sleep -Seconds 2; "
-                "$r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri "
-                "'https://github.com/goodpesik/barhandler-manager"
-                "/releases/latest/download/install.ps1'; "
-                "if (-not $r.Content -or $r.Content.Length -lt 100) { "
-                "Write-Host 'update: empty installer downloaded — nothing changed'; exit 1 }; "
-                'Invoke-Expression "& { $($r.Content) } -Force"'
-            )
+            if not expected_sha256:
+                raise ValueError("a verified installer runs only with its manifest hash")
+            inner = f"Start-Sleep -Seconds 2; {_ps_run_verified(verified, expected_sha256, '-Force')}"
         return _win_launcher(inner), inner
 
     if IS_MAC_APP_INSTALL:
-        # BH-150 — мак-застосунок оновлюється СВОЇМ інсталятором, а не
-        # скриптом. Знайдено ревʼю: доти ця гілка провалювалась у POSIX-шлях
-        # нижче, тобто `curl | bash install.sh`, і та команда ставила поруч
-        # СКРИПТОВУ інсталяцію — інший спосіб установки, який ще й воює за
-        # порт 9999. Тобто кнопка «Оновити» в мак-застосунку не оновлювала
-        # його ніколи.
-        #
-        # `open` віддає пакет системному інсталятору: там і прогрес, і
-        # запит прав адміністратора, який агент користувача сам дати не
-        # може. Архітектуру беремо з МАШИНИ — див. _mac_host_arch().
-        arch = _mac_host_arch()
-        asset = f"device-handler-{arch}.pkg"
-        cmd = (
-            "sleep 2 && set -o pipefail && "
-            'TMP="$(mktemp -d "${TMPDIR:-/tmp}/bhm-pkg.XXXXXX")" && '
-            f'curl -fsSL https://github.com/goodpesik/barhandler-manager/releases/latest/download/{asset} '
-            f'-o "$TMP/{asset}" && '
-            f'{{ [ -s "$TMP/{asset}" ] || {{ echo "✗ update: порожній пакет — нічого не змінено" >&2; exit 1; }}; }} && '
-            f'open "$TMP/{asset}"'
-        )
+        if verified is None:
+            raise ValueError("the mac app updates only from a verified package")
+        # `open` hands the package to the system installer: progress and the
+        # administrator prompt the user agent cannot give itself.
+        cmd = f"sleep 2 && open {shlex.quote(str(verified))}"
         return ["bash", "-c", cmd], cmd
 
-    script = _INSTALL_DIR / "update.sh"
-    if not script.exists():
-        # Fallback: inline the update command directly. Download to a
-        # temp file and verify it's non-empty BEFORE running it — a
-        # piped `curl | bash` turns a transient GitHub failure into an
-        # empty script that bash runs as a silent no-op (exit 0, nothing
-        # changed). Here a failed download exits non-zero and lands in
-        # update.log instead of pretending success.
-        cmd = (
-            "sleep 2 && set -o pipefail && "
-            'TMP="$(mktemp "${TMPDIR:-/tmp}/bhm-install.XXXXXX")" && '
-            "curl -fsSL https://github.com/goodpesik/barhandler-manager"
-            '/releases/latest/download/install.sh -o "$TMP" && '
-            '{ [ -s "$TMP" ] || { echo "✗ update: empty installer downloaded — nothing changed" >&2; rm -f "$TMP"; exit 1; }; } && '
-            'bash "$TMP" --force; rc=$?; rm -f "$TMP"; exit $rc'
-        )
+    if verified is None:
+        cmd = f"sleep 2 && bash {shlex.quote(str(_INSTALL_DIR / 'update.sh'))}"
     else:
-        cmd = f"sleep 2 && bash {script}"
+        cmd = f"sleep 2 && bash {shlex.quote(str(verified))} --force"
     return ["bash", "-c", cmd], cmd
+
+
+def _accepted_sequence(request: Any) -> int:
+    """The last manifest sequence the update checker accepted (0 without one),
+    so the install path never takes a manifest older than the banner's."""
+    state = getattr(getattr(request, "app", None), "state", None)
+    sequence = getattr(getattr(state, "update_checker", None), "last_sequence", 0)
+    return sequence if isinstance(sequence, int) else 0
+
+
+def _update_channel(request: Any) -> str:
+    """The release channel the update checker follows (stable or beta), so
+    the update installs from the same channel the banner showed."""
+    state = getattr(getattr(request, "app", None), "state", None)
+    channel = getattr(getattr(state, "update_checker", None), "channel", None)
+    if isinstance(channel, str):
+        return channel
+    config = getattr(state, "config", None)
+    return update_check.configured_channel(config if isinstance(config, dict) else None)
+
+
+def _note_install_started(request: Any, manifest: dict) -> None:
+    """Tell the update checker which verified manifest is about to be
+    installed, so the version it installs raises the rollback floor on its
+    first start (see UpdateChecker.note_install_started)."""
+    state = getattr(getattr(request, "app", None), "state", None)
+    checker = getattr(state, "update_checker", None)
+    if checker is not None:
+        checker.note_install_started(manifest)
+
+
+def _note_update_log(line: str) -> None:
+    try:
+        with _UPDATE_LOG.open("a") as fh:
+            fh.write(f"{_dt.datetime.now().isoformat()} {line}\n")
+    except OSError:
+        pass
+
+
+def _not_verified(name: str, e: ReleaseRejected) -> HTTPException:
+    logger.warning("update refused: %s is not verified (%s)", name, e)
+    _note_update_log(f"update: refused, {name} not verified - {e}")
+    return HTTPException(
+        status_code=502,
+        detail={"code": "update_not_verified", "message": _UPDATE_NOT_VERIFIED},
+    )
+
+
+async def _decided_manifest(request: Any, name: str) -> dict:
+    """The manifest fetched now that passed every acceptance rule for this
+    installation: the release the update will install. Otherwise 502 (see
+    _not_verified, `name` is what the refusal names)."""
+    try:
+        return await release_download.verified_manifest(
+            installed_version(), min_sequence=_accepted_sequence(request),
+            channel=_update_channel(request),
+        )
+    except ReleaseRejected as e:
+        raise _not_verified(name, e) from None
+
+
+async def _verified_release_file(request: Any, name: str) -> tuple[Path, dict, dict]:
+    """Download (or reuse) release file `name` and return it with the verified
+    manifest and the file's entry, only after a manifest fetched now passed
+    every acceptance rule and the file matched it. Otherwise 502: nothing is
+    run or offered, and the reason goes to the manager log and update.log.
+    The caller checks the file against the entry again right before use."""
+    manifest = await _decided_manifest(request, name)
+    try:
+        path = await release_download.verified_file(manifest, name, _UPDATE_CACHE)
+    except ReleaseRejected as e:
+        raise _not_verified(name, e) from None
+    logger.info(
+        "update file verified: %s of version %s (installed %s)", name, manifest["version"], installed_version(),
+    )
+    _note_install_started(request, manifest)
+    return path, manifest, manifest["files"][name]
 
 
 def _update_is_interactive() -> bool:
@@ -332,7 +392,7 @@ async def trigger_update(request: Request) -> dict:
         breakaway (CreateProcess fails); we retry without it in that case.
 
     stdout+stderr go to update.log (NOT DEVNULL) so a silent failure —
-    GitHub unreachable, launchctl/systemd refusing the reload, a missing
+    an installer failing, launchctl/systemd refusing the reload, a missing
     dep — leaves the operator something to read instead of a frozen
     "Перезапуск…" button. Append-mode preserves earlier attempts.
     """
@@ -340,19 +400,62 @@ async def trigger_update(request: Request) -> dict:
     if busy is not None:
         raise HTTPException(status_code=409, detail=busy)
 
-    # BH-176 — на вінді ми інсталятор НЕ запускаємо: браузер качає файл, людина
-    # запускає його сама (див. WIN_INSTALLER_URL). Дашборд сюди вже не
-    # звертається, але стара відкрита вкладка може — тоді відповідаємо
-    # адресою, а не мовчазною спробою, яка однаково не спрацює.
+    # BH-176: on Windows the manager starts nothing. It answers with the
+    # address of the verified installer (see download_installer); the
+    # dashboard saves it and the person runs it.
     if IS_WIN and FROZEN:
         return {
             "started": False,
             "interactive": True,
-            "download_url": WIN_INSTALLER_URL,
+            "download_url": INSTALLER_ROUTE,
             "message": "Завантажте інсталятор і запустіть його — менеджер оновиться",
         }
 
-    argv, desc = _build_update_argv()
+    # A second press while an update (or an installer download) runs would
+    # download into the same cache and start a second installer: refuse it.
+    _refuse_while_updating("update")
+    async with _update_lock:
+        return await _start_update(request)
+
+
+def _refuse_while_updating(what: str) -> None:
+    """409 at once while another update or installer download holds
+    _update_lock. No await stands between this check and the acquire."""
+    if _update_lock.locked():
+        logger.warning("%s refused: another update or installer download is running", what)
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "update_in_progress", "message": _UPDATE_IN_PROGRESS},
+        )
+
+
+async def _start_update(request: Request) -> dict:
+    """The body of trigger_update, run under _update_lock."""
+    # Guard: whatever will be run is downloaded and verified against the
+    # signed manifest BEFORE any process starts; a failure answers 502.
+    verified: Optional[Path] = None
+    expected_sha256: Optional[str] = None
+    payload = _update_payload_name()
+    if payload is not None:
+        verified, manifest, entry = await _verified_release_file(request, payload)
+        # The download can take minutes: ask again right before the restart.
+        busy = busy_refusal(request)
+        if busy is not None:
+            raise HTTPException(status_code=409, detail=busy)
+        # Guard: the file is checked once more right before it is started.
+        try:
+            await release_download.recheck(verified, entry, payload)
+        except ReleaseRejected as e:
+            raise _not_verified(payload, e) from None
+        expected_sha256 = entry["sha256"]
+    else:
+        # The installed helper fetches the release itself; it is pinned below
+        # to the manifest decided here.
+        manifest = await _decided_manifest(request, "release manifest")
+        _note_install_started(request, manifest)
+    target_version = manifest["version"]
+
+    argv, desc = _build_update_argv(verified, expected_sha256=expected_sha256)
 
     try:
         _INSTALL_DIR.mkdir(parents=True, exist_ok=True)
@@ -401,6 +504,24 @@ async def trigger_update(request: Request) -> dict:
                 ),
             }
 
+        # The installer and the update helpers refuse a signed manifest with
+        # a lower sequence than the one this manager accepted last. This is
+        # the current floor, not the target's sequence: a rollback needs a
+        # sequence strictly above it. The target's sequence becomes the floor
+        # when the installed version starts (promote_pending_install).
+        popen_kwargs["env"] = {
+            **popen_kwargs.get("env", os.environ),
+            "BHM_MIN_SEQUENCE": str(_accepted_sequence(request)),
+            # Pin: the installer and helpers take only these manifest bytes,
+            # so a stale or replayed manifest served meanwhile is refused.
+            "BHM_EXPECT_MANIFEST_SHA256": manifest[release_download.MANIFEST_SHA256],
+            # The channel the decided manifest came from (a beta machine may
+            # take a stable release): the installer and helpers read that
+            # manifest, and the pin above only matches it. This does not
+            # change the channel saved in config.yaml.
+            "BHM_CHANNEL": manifest.get("channel") or _update_channel(request),
+        }
+
         # BH-174 — на вінді дескриптор лога дитині НЕ віддаємо (вище стоїть
         # DEVNULL, а пише в лог сам `cmd`); цей рядок доти перекривав його
         # назад, скасовуючи те, що зробили трьома рядками вище.
@@ -444,6 +565,10 @@ async def trigger_update(request: Request) -> dict:
             detail=f"оновлення не запустилось (код {rc}) — подивіться {_UPDATE_LOG}",
         )
 
+    logger.info(
+        "update started: installed %s, target %s", installed_version(),
+        target_version or "the installed update helper",
+    )
     message = _update_started_message()
     return {
         "status": "updating",
@@ -454,6 +579,69 @@ async def trigger_update(request: Request) -> dict:
         "interactive": _update_is_interactive(),
         "log": str(_UPDATE_LOG),
     }
+
+
+def _stream_and_close(handle):
+    try:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            yield chunk
+    finally:
+        handle.close()
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """Closes the served file as soon as the response ends, also when the
+    client disconnects or the request is cancelled. Left to garbage
+    collection, the open handle would block Windows from replacing the cached
+    installer on the next download."""
+
+    def __init__(self, handle, **kwargs):
+        super().__init__(_stream_and_close(handle), **kwargs)
+        self._handle = handle
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._handle.close()
+
+
+@router.get("/update/installer")
+async def download_installer(request: Request) -> StreamingResponse:
+    """PET-1736: the Windows installer, served only after it matched a
+    manifest that was downloaded and verified for this very request (a cached
+    copy is checked again each time, a changed one is downloaded anew).
+    Elsewhere the manager updates itself, so there is nothing to offer."""
+    if not (IS_WIN and FROZEN):
+        logger.warning("installer download refused: only the Windows app updates through a download")
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "installer_not_available",
+                "message": "Інсталятор для завантаження доступний лише у Windows-версії менеджера.",
+            },
+        )
+    # Same answer as /system/update while another download or update runs:
+    # refused at once instead of a request that hangs until the lock frees.
+    _refuse_while_updating("installer download")
+    async with _update_lock:
+        path, manifest, entry = await _verified_release_file(request, WIN_INSTALLER_NAME)
+        version = manifest["version"]
+        # Served from the very handle that was hashed: a file swapped under
+        # the name afterwards does not change what the person gets.
+        try:
+            handle = await release_download.open_verified(path, entry, WIN_INSTALLER_NAME)
+        except ReleaseRejected as e:
+            raise _not_verified(WIN_INSTALLER_NAME, e) from None
+    logger.info("verified installer of version %s offered for download", version)
+    return _ClosingStreamingResponse(
+        handle,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{WIN_INSTALLER_NAME}"',
+            "Content-Length": str(entry["size"]),
+        },
+    )
 
 
 # BH-150 — видалення мак-збірки.

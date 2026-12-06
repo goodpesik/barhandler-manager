@@ -15,7 +15,7 @@ def test_root_returns_dashboard_html(client: TestClient) -> None:
     # Sanity check that the template actually rendered (caught a stale
     # __API_KEY__ placeholder bug during early development).
     assert "<table" in body
-    assert "barhandler-manager" in body
+    assert "Handler Device Manager" in body
     assert "POS-термінали" in body
 
 
@@ -109,7 +109,9 @@ def test_the_dashboard_shows_a_refusal_text_not_a_status_code() -> None:
     карткою, спробуйте за хвилину»). Доти `api()` викидав тіло відповіді й
     показував «/system/update → 409»."""
     js = _dashboard_js()
-    body = js.split("async function api(", 1)[1].split("\n  }", 1)[0]
+    api = js.split("async function api(", 1)[1].split("\n  }", 1)[0]
+    assert "refusalText(res, path)" in api, "api() no longer reads the refusal text"
+    body = js.split("async function refusalText(", 1)[1].split("\n  }", 1)[0]
     assert "detail.message" in body, "текст відмови не читається з detail.message"
     assert "res.status" in body, "фолбек на код відповіді має лишитись"
 

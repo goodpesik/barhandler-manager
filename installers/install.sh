@@ -18,7 +18,6 @@
 
 set -euo pipefail
 
-REPO="goodpesik/barhandler-manager"
 INSTALL_DIR="${HOME}/.barhandler-manager"
 SERVICE_NAME="barhandler-manager"
 PY_MIN="3.11"
@@ -34,6 +33,9 @@ done
 say() { printf '\033[1;36m▸\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m⚠\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31m✗\033[0m %s\n' "$*" >&2; exit 1; }
+
+# --- verified release download (filled in when the release is staged) --
+# @@RELEASE_FETCH_SH@@
 
 is_running() {
     curl -fsS --max-time 1 http://localhost:9999/health >/dev/null 2>&1
@@ -243,15 +245,24 @@ fi
 mkdir -p "$INSTALL_DIR"
 cd "$INSTALL_DIR"
 
-say "fetching latest release"
+say "fetching and verifying the current release"
 # The release asset, not the branch archive: it is the published release.
 # Its files sit at the archive root, so it is unpacked into its own folder.
-TARBALL_URL="https://github.com/${REPO}/releases/latest/download/barhandler-manager.tar.gz"
+# It is unpacked only after the verifier accepted the signed manifest and the
+# archive's size and SHA-256 (see fetch_verified).
 TMP="$(mktemp -d)"
-curl -fsSL "$TARBALL_URL" -o "$TMP/src.tar.gz" || die "couldn't fetch release tarball"
+mkdir -p "$TMP/verify"
+write_release_verifier "$TMP/verify"
+RELEASE_VERIFY=("$PYTHON" -I "$TMP/verify/release_verify.py" --keys "$TMP/verify/release_keys.py")
+RELEASE_FLOOR=""
+if is_installed; then
+    RELEASE_FLOOR="$(tr -d '[:space:]' < "$INSTALL_DIR/VERSION" 2>/dev/null || true)"
+fi
+fetch_verified barhandler-manager.tar.gz "$TMP" \
+    || die "the release could not be verified (reason above) — nothing was installed or changed"
 SRC_ROOT="$TMP/src"
 mkdir -p "$SRC_ROOT"
-tar -xzf "$TMP/src.tar.gz" -C "$SRC_ROOT"
+tar -xzf "$TMP/barhandler-manager.tar.gz" -C "$SRC_ROOT"
 
 # Preserve user config across re-installs — but only EXCLUDE files
 # from rsync when they actually exist in $INSTALL_DIR. The previous
@@ -274,6 +285,9 @@ rsync -a "${RSYNC_EXCLUDES[@]}" "$SRC_ROOT/" "$INSTALL_DIR/"
 for keep in config.yaml printers.json terminals.json; do
     [ -f "$TMP/$keep.bak" ] && cp -a "$TMP/$keep.bak" "$INSTALL_DIR/$keep"
 done
+# The channel chosen with --channel (or the beta installer's own), written
+# before the service starts so the manager reads it on boot.
+save_release_channel
 
 rm -rf "$TMP"
 
@@ -616,39 +630,13 @@ else
 fi
 EOF
 
-# update.sh: fetches the upstream installer with --force so the
-# operator doesn't have to remember the URL.
-cat > "$INSTALL_DIR/update.sh" <<EOF
-#!/usr/bin/env bash
-# Pull the latest barhandler-manager release. Re-runs install.sh in
-# upgrade mode (config.yaml / printers.json preserved, code + venv
-# refreshed). Equivalent to:
-#   curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | bash -s -- --force
-#
-# When triggered from the dashboard's Update button this script runs
-# inside a launchd-spawned subprocess whose PATH does NOT include
-# Homebrew. Prepend it explicitly so the downstream install.sh can
-# find brew/python3 — otherwise it dies with "Homebrew not installed"
-# even when brew is sitting right there in /opt/homebrew.
-export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:\$PATH"
-# Download to a temp file FIRST, then run it. Piping \`curl | bash\`
-# means a transient GitHub failure (rate-limit, DNS blip, 5xx) feeds an
-# EMPTY script into bash, which exits 0 having done nothing — a silent
-# "update succeeded but changed nothing". Verify we actually received a
-# non-empty installer before executing it, and leave a readable line in
-# update.log when the download fails so the operator isn't staring at a
-# frozen "Перезапуск…" with no clue why.
-set -o pipefail
-TMP="\$(mktemp "\${TMPDIR:-/tmp}/bhm-install.XXXXXX")" || exit 1
-trap 'rm -f "\$TMP"' EXIT
-if ! curl -fsSL "https://github.com/${REPO}/releases/latest/download/install.sh" -o "\$TMP" || [ ! -s "\$TMP" ]; then
-    echo "✗ update: could not download install.sh from GitHub (network / rate-limit?) — nothing changed" >&2
-    exit 1
-fi
-exec bash "\$TMP" --force
-EOF
-
-chmod +x "$INSTALL_DIR/start.sh" "$INSTALL_DIR/stop.sh" "$INSTALL_DIR/status.sh" "$INSTALL_DIR/update.sh"
+# update.sh: downloads the installer, verifies it with this install's own
+# verifier, and only then runs it with --force (see write_update_helper).
+# Homebrew prefixes: the dashboard's Update button starts it from launchd,
+# whose PATH has no Homebrew, and install.sh needs brew/python3.
+write_update_helper "$INSTALL_DIR/update.sh" install.sh '#!/usr/bin/env bash' \
+    "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin"
+chmod +x "$INSTALL_DIR/start.sh" "$INSTALL_DIR/stop.sh" "$INSTALL_DIR/status.sh"
 
 # --- smoke test -------------------------------------------------------
 # Poll for up to 2 minutes for the NEW version specifically — a stale

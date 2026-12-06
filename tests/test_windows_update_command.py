@@ -8,6 +8,7 @@ update.log містив лише наші власні заголовки. Це 
 """
 
 import asyncio
+from pathlib import Path
 
 from unittest.mock import patch
 
@@ -16,71 +17,27 @@ import pytest
 from src.routes import system as system_routes
 
 
+# The Windows script install running a verified install.ps1. (The frozen
+# exe's own download-and-open branch was removed in PET-1736: the exe starts
+# nothing, see test_windows_update_is_a_download.py.)
+_VERIFIED_PS1 = Path("C:/ProgramData/Device Handler/updates/install.ps1")
+_MANIFEST_SHA256 = "ab" * 32
+
+
 def _win_argv() -> tuple[list, str]:
     with patch.object(system_routes, "IS_WIN", True), \
-         patch.object(system_routes, "FROZEN", True):
-        return system_routes._build_update_argv()
+         patch.object(system_routes, "FROZEN", False):
+        return system_routes._build_update_argv(_VERIFIED_PS1, expected_sha256=_MANIFEST_SHA256)
 
 
-def test_the_installer_is_opened_for_the_operator_not_run_silently():
-    """Суть фікса. Беззвучний режим і зробив ваду невидимою: наш інсталятор
-    не підписаний, файл із `Invoke-WebRequest` несе Mark-of-the-Web, і
-    SmartScreen блокує таку пару діалогом. У беззвучному режимі той діалог
-    невидимий — команда висить, у лозі ані рядка. Відкритий майстер показує
-    і попередження, і запит прав людині, яка може їх натиснути.
+def _helper_installed(monkeypatch, tmp_path) -> None:
+    """The installer-written update.ps1 is present, so only the manifest is
+    decided here and the helper downloads the release."""
+    from tests._release_signing import decided_manifest_stub
 
-    Так само поводиться мак-збірка зі своїм .pkg.
-    """
-    _argv, cmd = _win_argv()
-    assert "/VERYSILENT" not in cmd, "беззвучний режим ховає діалог SmartScreen"
-    assert "/SUPPRESSMSGBOXES" not in cmd
-    assert "Start-Process -FilePath $tmp;" in cmd, "інсталятор має просто відкритись"
-
-
-def test_the_command_does_not_wait_for_the_operator():
-    """`-Wait` тут означав би «висіти рівно стільки, скільки людина не бачить
-    майстра» — тобто нескінченно, якщо вона відійшла."""
-    _argv, cmd = _win_argv()
-    assert "-Wait" not in cmd
-
-
-def test_the_mark_of_the_web_is_cleared_before_opening():
-    """Мітку знімаємо все одно — менше причин для зайвого попередження."""
-    _argv, cmd = _win_argv()
-    assert "Unblock-File" in cmd
-    assert cmd.index("Unblock-File") < cmd.index("Start-Process"), (
-        "мітку треба знімати ДО відкриття, інакше вона не допоможе"
-    )
-
-
-def test_a_failure_leaves_a_message_not_silence():
-    _argv, cmd = _win_argv()
-    assert "$ErrorActionPreference = 'Stop'" in cmd, (
-        "без Stop частина помилок не переривають скрипт і зникають"
-    )
-    assert "catch" in cmd and "FAILED" in cmd
-
-
-def test_every_step_says_what_it_did():
-    """Щоб наступний такий випадок читався з лога, а не вгадувався."""
-    _argv, cmd = _win_argv()
-    for marker in ("downloading", "downloaded", "opening installer", "installer opened"):
-        assert marker in cmd, marker
-
-
-def test_the_size_guard_survived():
-    """Порожня чи обрізана закачка не має запускатись як інсталятор."""
-    _argv, cmd = _win_argv()
-    assert "-lt 100000" in cmd
-    assert "too small" in cmd
-
-
-def test_the_legacy_asset_name_is_still_the_one_fetched():
-    """Копії в полі тягнуть адресу СВОЄЮ версією коду; ми міняємо лише те,
-    що виконується тут. Актив лишається тим самим."""
-    _argv, cmd = _win_argv()
-    assert "device-handler-setup.exe" in cmd
-    assert "/releases/latest/download/" in cmd
+    (tmp_path / "update.ps1").write_text("# helper", encoding="utf-8")
+    monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
+    decided_manifest_stub(monkeypatch)
 
 
 def test_non_windows_is_untouched():
@@ -89,7 +46,6 @@ def test_non_windows_is_untouched():
          patch.object(system_routes, "FROZEN", False), \
          patch.object(system_routes, "IS_MAC_APP_INSTALL", False):
         _argv, cmd = system_routes._build_update_argv()
-    assert "Unblock-File" not in cmd
     assert "PowerShell" not in cmd and "powershell" not in cmd
 
 
@@ -122,6 +78,117 @@ def test_the_powershell_text_stays_ascii():
     _argv, cmd = _win_argv()
     non_ascii = sorted({c for c in cmd if ord(c) > 127})
     assert non_ascii == [], f"не-ASCII у команді PowerShell: {non_ascii}"
+
+
+def test_the_verified_installer_runs_from_its_utf8_text_not_as_a_file():
+    """Without update.ps1 the verified install.ps1 runs as a script block
+    built from its UTF-8 bytes: as a BOM-less file, Windows PowerShell 5.1
+    would read it in the ANSI code page."""
+    _argv, cmd = _win_argv()
+    quoted = system_routes._ps_quote(_VERIFIED_PS1)
+    assert f"$bytes = [System.IO.File]::ReadAllBytes({quoted})" in cmd
+    assert (
+        "& ([scriptblock]::Create([System.Text.Encoding]::UTF8.GetString($bytes)"
+        ".TrimStart([char]0xFEFF))) -Force"
+    ) in cmd
+    assert f"& {quoted}" not in cmd
+
+
+def test_the_installer_runs_only_if_the_bytes_read_match_the_manifest_hash():
+    """The file is read once; the SHA-256 of THOSE bytes is compared with the
+    manifest hash before the script block is built, and a mismatch exits."""
+    _argv, cmd = _win_argv()
+    read = cmd.index("$bytes = [System.IO.File]::ReadAllBytes(")
+    hashed = cmd.index("ComputeHash($bytes)")
+    compare = cmd.index(f"if ($actual -ne '{_MANIFEST_SHA256}') {{")
+    create = cmd.index("[scriptblock]::Create(")
+    assert read < hashed < compare < create
+    assert "exit 1 }" in cmd[compare:create]
+
+
+def test_a_verified_installer_without_its_hash_is_not_run():
+    with patch.object(system_routes, "IS_WIN", True), \
+         patch.object(system_routes, "FROZEN", False), \
+         pytest.raises(ValueError):
+        system_routes._build_update_argv(_VERIFIED_PS1)
+
+
+def test_the_manifest_hash_reaches_the_update_command(monkeypatch):
+    """The hash in the command is the one of the manifest entry the file was
+    verified against."""
+    from types import SimpleNamespace
+
+    class _Stop(Exception):
+        pass
+
+    async def _verified(_request, _name):
+        return _VERIFIED_PS1, {"version": "3.0.0"}, {"sha256": _MANIFEST_SHA256, "size": 1}
+
+    async def _recheck(*_a):
+        return None
+
+    built: list = []
+
+    def _build(verified=None, expected_sha256=None):
+        built.append((verified, expected_sha256))
+        raise _Stop
+
+    monkeypatch.setattr(system_routes, "_update_payload_name", lambda: "install.ps1")
+    monkeypatch.setattr(system_routes, "_verified_release_file", _verified)
+    monkeypatch.setattr(system_routes, "busy_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(system_routes.release_download, "recheck", _recheck)
+    monkeypatch.setattr(system_routes, "_build_update_argv", _build)
+    with pytest.raises(_Stop):
+        asyncio.run(system_routes._start_update(SimpleNamespace(app=None)))
+    assert built == [(_VERIFIED_PS1, _MANIFEST_SHA256)]
+
+
+@pytest.mark.parametrize("quote", ["'", "\u2018", "\u2019", "\u201a", "\u201b"])
+def test_every_powershell_single_quote_in_a_path_is_doubled(quote):
+    """PowerShell ends a single-quoted literal at any of these characters, so
+    a profile folder like O\u2019Neil must not break the command."""
+    path = Path(f"C:/Users/O{quote}Neil/AppData/install.ps1")
+    assert system_routes._ps_quote(path) == f"'C:/Users/O{quote}{quote}Neil/AppData/install.ps1'"
+
+
+def test_the_update_process_gets_the_last_accepted_sequence(monkeypatch, tmp_path):
+    """The installer and update helpers refuse a manifest older than the one
+    the manager accepted last; they learn it from BHM_MIN_SEQUENCE. They are
+    pinned to the exact manifest the manager verified for this update
+    through BHM_EXPECT_MANIFEST_SHA256, and read the channel that manifest
+    came from (BHM_CHANNEL)."""
+    from types import SimpleNamespace
+
+    asked: list = []
+
+    async def _decided(installed, *, min_sequence, channel):
+        asked.append((min_sequence, channel))
+        return {"version": "3.0.0", "sequence": 100, "channel": "stable", "manifest_sha256": "cd" * 32}
+
+    spawned: list = []
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            spawned.append(kw)
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(system_routes.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
+    monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    monkeypatch.setattr(system_routes, "IS_WIN", False)
+    monkeypatch.setattr(system_routes, "FROZEN", False)
+    (tmp_path / "update.sh").write_text("# helper")
+    monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
+    monkeypatch.setattr(system_routes.release_download, "verified_manifest", _decided)
+    checker = SimpleNamespace(last_sequence=42, channel="beta", note_install_started=lambda m: None)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(update_checker=checker)))
+    asyncio.run(system_routes.trigger_update(request))
+    assert asked == [(42, "beta")]
+    assert spawned and spawned[0]["env"]["BHM_MIN_SEQUENCE"] == "42"
+    assert spawned[0]["env"]["BHM_EXPECT_MANIFEST_SHA256"] == "cd" * 32
+    # A beta machine taking a stable release reads the stable manifest.
+    assert spawned[0]["env"]["BHM_CHANNEL"] == "stable"
 
 
 # --- ознака для тих, хто викликає endpoint ---------------------------------
@@ -185,6 +252,12 @@ def test_the_endpoint_returns_the_flag(monkeypatch, tmp_path):
     monkeypatch.setattr(system_routes.subprocess, "Popen", _FakePopen)
     monkeypatch.setattr(system_routes, "_mac_host_arch", lambda: "silicon")
     monkeypatch.setattr(system_routes, "_UPDATE_LOG", tmp_path / "update.log")
+
+    from tests._release_signing import decided_manifest_stub, verified_stub
+    monkeypatch.setattr(system_routes, "_verified_release_file", verified_stub(tmp_path))
+    decided_manifest_stub(monkeypatch)
+    (tmp_path / "update.sh").write_text("# helper")
+    monkeypatch.setattr(system_routes, "_INSTALL_DIR", tmp_path)
 
     from types import SimpleNamespace
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
@@ -261,8 +334,8 @@ def test_the_body_lands_in_a_file_the_launcher_points_at(tmp_path, monkeypatch):
     script = tmp_path / "update-cmd.ps1"
     assert script.exists(), "тіло оновлення не записалось у файл"
     assert str(script) in cmdline, "запускають не той файл, який написали"
-    assert "device-handler-setup.exe" in script.read_text(encoding="utf-8")
-    assert desc.startswith("$ErrorActionPreference"), "опис має лишитись тілом команди"
+    assert str(_VERIFIED_PS1) in script.read_text(encoding="utf-8")
+    assert desc.startswith("Start-Sleep"), "the description must stay the command body"
 
 
 def test_the_child_keeps_a_console_so_powershell_survives(tmp_path, monkeypatch):
@@ -285,6 +358,7 @@ def test_the_child_keeps_a_console_so_powershell_survives(tmp_path, monkeypatch)
     monkeypatch.setattr(system_routes, "IS_WIN", True)
     monkeypatch.setattr(system_routes, "FROZEN", False)
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    _helper_installed(monkeypatch, tmp_path)
 
     from types import SimpleNamespace
 
@@ -318,6 +392,7 @@ def test_a_launcher_that_dies_at_once_is_not_reported_as_started(tmp_path, monke
     monkeypatch.setattr(system_routes, "IS_WIN", True)
     monkeypatch.setattr(system_routes, "FROZEN", False)
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    _helper_installed(monkeypatch, tmp_path)
 
     from types import SimpleNamespace
 
@@ -365,6 +440,7 @@ def test_the_log_handle_is_not_handed_to_the_child_on_windows(tmp_path, monkeypa
     monkeypatch.setattr(system_routes, "IS_WIN", True)
     monkeypatch.setattr(system_routes, "FROZEN", False)
     monkeypatch.setattr(system_routes, "IS_MAC_APP_INSTALL", False)
+    _helper_installed(monkeypatch, tmp_path)
     monkeypatch.setattr(system_routes, "_DEAD_CHILD_GRACE_SECONDS", 0)
 
     from types import SimpleNamespace

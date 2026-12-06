@@ -39,7 +39,9 @@ from src.services import work_journal as work_journal_service
 from src.services.charge_claim import ChargeClaims
 from src.services.terminals import printec
 from src.services.work_journal import WorkJournal
-from src.services.update_check import UpdateChecker
+from src.services.update_check import (
+    UpdateChecker, configured_channel as configured_update_channel, default_state_path as default_update_state_path,
+)
 from src.version import installed_version
 
 # Firebase Hosting sites our admin apps are deployed to (dev and production of
@@ -186,7 +188,11 @@ def create_app(config: dict) -> FastAPI:
             else None
         )
 
-        update_checker = UpdateChecker(current_version=current_version)
+        update_checker = UpdateChecker(
+            current_version=current_version, state_path=default_update_state_path(),
+            channel=configured_update_channel(config),
+        )
+        logger.info("update check: release channel %s", update_checker.channel)
         app.state.update_checker = update_checker
         update_task = asyncio.create_task(
             update_checker.run_forever(), name="update-check",
@@ -275,7 +281,7 @@ def create_app(config: dict) -> FastAPI:
         work_journal_service.set_active(None)
         await registry.disconnect_all()
 
-    app = FastAPI(title="Handler Device Manager", version="2.2.1", lifespan=lifespan)
+    app = FastAPI(title="Handler Device Manager", version=installed_version(default="unknown"), lifespan=lifespan)
 
     # CORS — the browser drives this service directly from the
     # BarHandler/FitStudio web apps (and from any future local web UI).

@@ -71,10 +71,13 @@ async def test_the_update_log_header_names_the_version(monkeypatch, tmp_path):
     monkeypatch.setattr(
         system_routes.subprocess, "Popen", lambda *a, **k: _Proc()
     )
+    monkeypatch.setattr(system_routes, "_update_payload_name", lambda: None)
     monkeypatch.setattr(
-        system_routes, "_build_update_argv", lambda: ([], "cmd")
+        system_routes, "_build_update_argv", lambda verified=None, expected_sha256=None: ([], "cmd")
     )
     monkeypatch.setattr(system_routes, "busy_refusal", lambda *a, **k: None)
+    from tests._release_signing import decided_manifest_stub
+    decided_manifest_stub(monkeypatch)
 
     class _Req:
         app = None
